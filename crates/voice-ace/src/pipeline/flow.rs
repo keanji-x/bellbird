@@ -775,22 +775,21 @@ pub fn render_multi_window_latents(
 ) -> Result<Vec<f32>, TtsError> {
     render_multi_window_latents_streaming(
         model, assets, cfg, prompt_proj, lyrics_proj, music_tokens, seed,
-        None, on_progress, &mut |_, _, _| Ok(()), cancel,
+        on_progress, &mut |_, _, _| Ok(()), cancel,
     )
 }
 
 /// Callback invoked after each DiT window with the immutable finalized latent prefix.
 pub type WindowFinalizedCallback<'a> = &'a mut dyn FnMut(&[f32], usize, bool) -> Result<(), TtsError>;
 
-/// Streaming variant of [`render_multi_window_latents`] with optional `initial_reference`
-/// (for Rolling Latent continuation) and per-window finalized latent callback.
+/// Streaming variant of [`render_multi_window_latents`] with per-window finalized latent callback.
 ///
 /// After each non-final window ending at `end`, frames `[0 .. end - window_redo(frames))` are
 /// immutable and passed to `on_window_finalized`; the final window commits all `total_frames`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_multi_window_latents_streaming(
     model: &Flash, assets: &AceAssets, cfg: &AceConfig, prompt_proj: &[f32], lyrics_proj: &[f32],
-    music_tokens: &[usize], seed: u64, initial_reference: Option<&[f32]>,
+    music_tokens: &[usize], seed: u64,
     on_progress: Option<&mut dyn FnMut(usize, usize)>,
     on_window_finalized: WindowFinalizedCallback<'_>,
     cancel: &CancelToken,
@@ -807,7 +806,7 @@ pub fn render_multi_window_latents_streaming(
     };
     let mut callbacks = FlowCallbacks { on_progress, on_step: None };
     render_multi_window_latents_streaming_with_shards(
-        &target, music_tokens, seed, initial_reference, &mut callbacks, on_window_finalized, 0, cancel,
+        &target, music_tokens, seed, &mut callbacks, on_window_finalized, 0, cancel,
     )
 }
 
@@ -981,7 +980,6 @@ pub(crate) fn render_multi_window_latents_streaming_with_shards(
     target: &FlowRenderTarget<'_>,
     music_tokens: &[usize],
     seed: u64,
-    initial_reference: Option<&[f32]>,
     callbacks: &mut FlowCallbacks<'_, '_>,
     on_window_finalized: WindowFinalizedCallback<'_>,
     seg_id: u64,
@@ -1004,21 +1002,8 @@ pub(crate) fn render_multi_window_latents_streaming_with_shards(
     if !prompt_proj.len().is_multiple_of(h) || !lyrics_proj.len().is_multiple_of(h) || p_len.checked_add(l_len).is_none_or(|s| s > eff_text_budget) {
         return Err(invalid("projected prompt/lyrics exceed text_budget or misaligned"));
     }
-    let (mut retained, mut rendered) = match initial_reference {
-        Some(ref_lat) => {
-            if !ref_lat.len().is_multiple_of(LATENT_DIM) || ref_lat.iter().any(|v| !v.is_finite()) {
-                return Err(invalid("initial_reference must be finite and aligned to LATENT_DIM"));
-            }
-            let ref_frames = ref_lat.len() / LATENT_DIM;
-            if ref_frames >= total_frames {
-                return Err(invalid(format!("initial_reference frames ({ref_frames}) must be < total_frames ({total_frames})")));
-            }
-            let mut v = Vec::with_capacity(checked_buf(total_frames, LATENT_DIM)?);
-            v.extend_from_slice(ref_lat);
-            (v, ref_frames)
-        }
-        None => (Vec::with_capacity(checked_buf(total_frames, LATENT_DIM)?), 0usize),
-    };
+    let mut retained = Vec::with_capacity(checked_buf(total_frames, LATENT_DIM)?);
+    let mut rendered = 0usize;
     let (pad_left, max_overlap, redo_cap) = (eff_text_budget - (p_len + l_len), window_overlap(frames), window_redo(frames));
     let (mut r, mut total_windows) = (rendered, 0usize);
     while r < total_frames { r = (r - r.min(max_overlap) + frames).min(total_frames); total_windows += 1; }

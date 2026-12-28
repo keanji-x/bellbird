@@ -1,6 +1,5 @@
 //! Pull-mode 48 kHz stereo music generation stream and progress state for `voice-service`.
 
-use std::collections::{BTreeMap, BTreeSet};
 #[cfg(any(feature = "ace", test))]
 use std::sync::Arc;
 
@@ -13,511 +12,8 @@ pub const MUSIC_FRAME_BYTES: usize = 4; // 2 channels * 2 bytes (PCM16 LE)
 pub const MAX_MUSIC_REQUEST_JSON_BYTES: usize = 64 * 1024;
 pub const MAX_DIT_STEPS: usize = 64;
 pub const MUSIC_CHANNEL_DEPTH: usize = 8;
-pub const ROLLING_REF_FRAMES: usize = 64;
-pub const ROLLING_LATENT_DIM: usize = 128;
-pub const MAX_ROLLING_SESSION_ID_BYTES: usize = 128;
 pub const SELF_CHECK_CAPTION: &str =
     "warm ambient lofi piano, soft vinyl crackle, relaxing study beat";
-
-/// Lightweight trailing latent anchor cached across segments for Rolling Latent continuation.
-/// At most `ROLLING_REF_FRAMES * ROLLING_LATENT_DIM` floats (32 KiB).
-#[derive(Debug, Clone, PartialEq)]
-pub struct RollingLatentAnchor {
-    pub session_id: String,
-    pub latents: Vec<f32>,
-    pub frames: usize,
-}
-
-impl RollingLatentAnchor {
-    pub fn is_valid(&self) -> bool {
-        self.frames > 0
-            && self.frames <= ROLLING_REF_FRAMES
-            && self.latents.len() == self.frames.saturating_mul(ROLLING_LATENT_DIM)
-            && self.latents.iter().all(|v| v.is_finite())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AnchorNodeKind {
-    RollingSet,
-    ClearOnEof,
-    Neutral,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum AnchorNodeState {
-    InFlight,
-    Pending(RollingLatentAnchor),
-    PendingClear,
-    ReadyToCommit(RollingLatentAnchor),
-    Cleared,
-    Committed,
-    RolledBack,
-}
-
-#[derive(Debug, Clone)]
-struct AnchorNode {
-    session_id: Option<String>,
-    dep_seq: Option<u64>,
-    cancel: CancelToken,
-    kind: AnchorNodeKind,
-    state: AnchorNodeState,
-}
-
-/// Sequence-aware dual-slot Rolling Latent store with transitive dependency rollback,
-/// strict `seq` promotion ordering, and cancellation-aware reference resolution.
-#[derive(Debug, Default)]
-pub struct RollingAnchorStore {
-    next_seq: u64,
-    committed: Option<(u64, RollingLatentAnchor)>,
-    last_cleared_seq: u64,
-    nodes: BTreeMap<u64, AnchorNode>,
-}
-
-impl RollingAnchorStore {
-    pub fn clear(&mut self) {
-        self.committed = None;
-        self.last_cleared_seq = self.next_seq;
-        for node in self.nodes.values_mut() {
-            if matches!(
-                node.state,
-                AnchorNodeState::InFlight
-                    | AnchorNodeState::Pending(_)
-                    | AnchorNodeState::PendingClear
-                    | AnchorNodeState::ReadyToCommit(_)
-            ) {
-                node.state = AnchorNodeState::RolledBack;
-            }
-        }
-        self.gc_nodes();
-    }
-
-    fn register_stream(
-        &mut self,
-        session_id: Option<String>,
-        cancel: CancelToken,
-        kind: AnchorNodeKind,
-    ) -> u64 {
-        self.next_seq = self.next_seq.checked_add(1).expect("rolling anchor seq overflow");
-        let seq = self.next_seq;
-        self.nodes.insert(
-            seq,
-            AnchorNode {
-                session_id,
-                dep_seq: None,
-                cancel,
-                kind,
-                state: AnchorNodeState::InFlight,
-            },
-        );
-        seq
-    }
-
-    fn ancestors_healthy(&self, mut seq: u64) -> bool {
-        loop {
-            let Some(node) = self.nodes.get(&seq) else {
-                return false;
-            };
-            match node.state {
-                AnchorNodeState::RolledBack => return false,
-                AnchorNodeState::InFlight
-                | AnchorNodeState::Pending(_)
-                | AnchorNodeState::PendingClear => {
-                    if node.cancel.is_cancelled() {
-                        return false;
-                    }
-                }
-                AnchorNodeState::ReadyToCommit(_)
-                | AnchorNodeState::Committed
-                | AnchorNodeState::Cleared => {}
-            }
-            match node.dep_seq {
-                None => return true,
-                Some(parent) => seq = parent,
-            }
-        }
-    }
-
-    /// Resolve the reference latent for `my_seq` (called only after acquiring the NPU gate).
-    ///
-    /// Ignores `cancel.is_cancelled()` on nodes that cleanly consumed EOF (`ReadyToCommit`,
-    /// `Committed`, `Cleared`) because `MusicStreamHandle::drop()` unconditionally cancels the
-    /// stream token even after normal EOF completion.
-    fn resolve_reference(&mut self, my_seq: u64) -> Option<Vec<f32>> {
-        let sid = {
-            let me = self.nodes.get(&my_seq)?;
-            if matches!(me.state, AnchorNodeState::RolledBack) || me.cancel.is_cancelled() {
-                return None;
-            }
-            me.session_id.as_deref()?.to_owned()
-        };
-
-        let mut picked_dep: Option<u64> = None;
-        let mut picked_latents: Option<Vec<f32>> = None;
-
-        for (&seq, node) in self.nodes.range(..my_seq).rev() {
-            match &node.state {
-                AnchorNodeState::RolledBack | AnchorNodeState::InFlight => continue,
-                AnchorNodeState::PendingClear => {
-                    if !node.cancel.is_cancelled() {
-                        return None;
-                    }
-                }
-                AnchorNodeState::Cleared => return None,
-                AnchorNodeState::Committed => {
-                    if node.session_id.as_deref() != Some(sid.as_str()) {
-                        return None;
-                    }
-                    break;
-                }
-                AnchorNodeState::ReadyToCommit(anchor) => {
-                    if !self.ancestors_healthy(seq) {
-                        continue;
-                    }
-                    if node.session_id.as_deref() != Some(sid.as_str()) {
-                        return None;
-                    }
-                    if anchor.is_valid() {
-                        picked_dep = Some(seq);
-                        picked_latents = Some(anchor.latents.clone());
-                        break;
-                    }
-                }
-                AnchorNodeState::Pending(anchor) => {
-                    if node.cancel.is_cancelled() || !self.ancestors_healthy(seq) {
-                        continue;
-                    }
-                    if node.session_id.as_deref() != Some(sid.as_str()) {
-                        return None;
-                    }
-                    if anchor.is_valid() {
-                        picked_dep = Some(seq);
-                        picked_latents = Some(anchor.latents.clone());
-                        break;
-                    }
-                }
-            }
-        }
-
-        if let Some(latents) = picked_latents {
-            if let Some(me) = self.nodes.get_mut(&my_seq) {
-                me.dep_seq = picked_dep;
-            }
-            return Some(latents);
-        }
-        if let Some((c_seq, c_anchor)) = self.committed.as_ref() {
-            if *c_seq < my_seq
-                && *c_seq > self.last_cleared_seq
-                && c_anchor.session_id == sid
-                && c_anchor.is_valid()
-            {
-                let blocked_after_committed = self
-                    .nodes
-                    .range((c_seq.saturating_add(1))..my_seq)
-                    .any(|(_, n)| match &n.state {
-                        AnchorNodeState::Cleared => true,
-                        AnchorNodeState::PendingClear => !n.cancel.is_cancelled(),
-                        AnchorNodeState::RolledBack | AnchorNodeState::InFlight => false,
-                        AnchorNodeState::Pending(_) => {
-                            !n.cancel.is_cancelled()
-                                && n.session_id.as_deref() != Some(sid.as_str())
-                        }
-                        AnchorNodeState::ReadyToCommit(_) | AnchorNodeState::Committed => {
-                            n.session_id.as_deref() != Some(sid.as_str())
-                        }
-                    });
-                if !blocked_after_committed {
-                    return Some(c_anchor.latents.clone());
-                }
-            }
-        }
-        None
-    }
-
-    fn publish_pending(&mut self, my_seq: u64, anchor: RollingLatentAnchor) {
-        if !anchor.is_valid() {
-            return;
-        }
-        if !self.ancestors_healthy(my_seq) {
-            self.rollback(my_seq);
-            return;
-        }
-        let Some(node) = self.nodes.get_mut(&my_seq) else {
-            return;
-        };
-        if node.cancel.is_cancelled() || !matches!(node.state, AnchorNodeState::InFlight) {
-            return;
-        }
-        if node.kind == AnchorNodeKind::RollingSet {
-            node.state = AnchorNodeState::Pending(anchor);
-        }
-    }
-
-    fn publish_pending_clear(&mut self, my_seq: u64) {
-        let Some(node) = self.nodes.get_mut(&my_seq) else {
-            return;
-        };
-        if node.cancel.is_cancelled() || !matches!(node.state, AnchorNodeState::InFlight) {
-            return;
-        }
-        if node.kind == AnchorNodeKind::ClearOnEof {
-            node.state = AnchorNodeState::PendingClear;
-        }
-    }
-
-    fn rollback(&mut self, root_seq: u64) {
-        let mut stack = vec![root_seq];
-        let mut visited = BTreeSet::new();
-        while let Some(target) = stack.pop() {
-            if !visited.insert(target) {
-                continue;
-            }
-            if let Some(node) = self.nodes.get_mut(&target) {
-                if !matches!(node.state, AnchorNodeState::Committed | AnchorNodeState::Cleared) {
-                    node.state = AnchorNodeState::RolledBack;
-                }
-            }
-            for (&seq, node) in self.nodes.range((target.saturating_add(1))..) {
-                if node.dep_seq == Some(target) {
-                    stack.push(seq);
-                }
-            }
-        }
-        self.gc_nodes();
-    }
-
-    fn mark_committed_and_detach(&mut self, seq: u64) {
-        if let Some(node) = self.nodes.get_mut(&seq) {
-            node.state = AnchorNodeState::Committed;
-            node.dep_seq = None;
-        }
-        // Detach direct children once the parent is permanently committed so older
-        // ancestors can be GC'd immediately and long rolling chains stay O(1).
-        for child in self.nodes.values_mut() {
-            if child.dep_seq == Some(seq) {
-                child.dep_seq = None;
-            }
-        }
-    }
-
-    /// Commit EOF atomically while holding the store lock, re-checking cancellation so a
-    /// concurrent cancel racing between `read_pcm_into` and lock acquisition rolls back cleanly
-    /// instead of publishing `Cleared` / `ReadyToCommit`.
-    fn commit_eof(
-        &mut self,
-        my_seq: u64,
-        tail_candidate: Option<RollingLatentAnchor>,
-        cancel: &CancelToken,
-    ) -> Result<(), TtsError> {
-        let Some((kind, node_cancelled)) = self
-            .nodes
-            .get(&my_seq)
-            .map(|n| (n.kind, n.cancel.is_cancelled()))
-        else {
-            return if cancel.is_cancelled() {
-                Err(TtsError::Cancelled)
-            } else {
-                Ok(())
-            };
-        };
-        if cancel.is_cancelled() || node_cancelled {
-            self.rollback(my_seq);
-            return Err(TtsError::Cancelled);
-        }
-        match kind {
-            AnchorNodeKind::ClearOnEof => {
-                if let Some(node) = self.nodes.get_mut(&my_seq) {
-                    if matches!(node.state, AnchorNodeState::RolledBack) {
-                        return Ok(());
-                    }
-                    node.state = AnchorNodeState::Cleared;
-                    node.dep_seq = None;
-                }
-                if my_seq > self.last_cleared_seq {
-                    self.last_cleared_seq = my_seq;
-                }
-                if self.committed.as_ref().is_some_and(|(c_seq, _)| *c_seq < my_seq) {
-                    self.committed = None;
-                }
-                self.drain_promotable();
-                self.gc_nodes();
-            }
-            AnchorNodeKind::Neutral => {
-                if self
-                    .nodes
-                    .get(&my_seq)
-                    .is_some_and(|n| !matches!(n.state, AnchorNodeState::RolledBack))
-                {
-                    self.mark_committed_and_detach(my_seq);
-                }
-                self.drain_promotable();
-                self.gc_nodes();
-            }
-            AnchorNodeKind::RollingSet => {
-                if !self.ancestors_healthy(my_seq) {
-                    self.rollback(my_seq);
-                    return Ok(());
-                }
-                let candidate = tail_candidate
-                    .filter(RollingLatentAnchor::is_valid)
-                    .or_else(|| {
-                        self.nodes.get(&my_seq).and_then(|n| match &n.state {
-                            AnchorNodeState::Pending(a) | AnchorNodeState::ReadyToCommit(a) => {
-                                Some(a.clone())
-                            }
-                            _ => None,
-                        })
-                    });
-                let is_rolled_back = self
-                    .nodes
-                    .get(&my_seq)
-                    .is_none_or(|n| matches!(n.state, AnchorNodeState::RolledBack));
-                if is_rolled_back {
-                    return Ok(());
-                }
-                match candidate {
-                    Some(anchor) => {
-                        if let Some(node) = self.nodes.get_mut(&my_seq) {
-                            node.state = AnchorNodeState::ReadyToCommit(anchor);
-                        }
-                    }
-                    None => self.mark_committed_and_detach(my_seq),
-                }
-                self.drain_promotable();
-                self.gc_nodes();
-            }
-        }
-        Ok(())
-    }
-
-    fn drain_promotable(&mut self) {
-        let seqs: Vec<u64> = self.nodes.keys().copied().collect();
-        for seq in seqs {
-            let (dep_seq, ready_anchor) = match self.nodes.get(&seq) {
-                Some(n) => match &n.state {
-                    AnchorNodeState::ReadyToCommit(a) => (n.dep_seq, a.clone()),
-                    _ => continue,
-                },
-                None => continue,
-            };
-            let parent_ready = match dep_seq {
-                None => true,
-                Some(p) => match self.nodes.get(&p).map(|pn| &pn.state) {
-                    Some(AnchorNodeState::Committed) => true,
-                    Some(AnchorNodeState::RolledBack) | None => {
-                        self.rollback(seq);
-                        continue;
-                    }
-                    _ => false,
-                },
-            };
-            if !parent_ready {
-                continue;
-            }
-            self.mark_committed_and_detach(seq);
-            let newer_than_clear = seq > self.last_cleared_seq;
-            let newer_than_committed = self.committed.as_ref().is_none_or(|(c_seq, _)| seq > *c_seq);
-            if newer_than_clear && newer_than_committed && ready_anchor.is_valid() {
-                self.committed = Some((seq, ready_anchor));
-            }
-        }
-    }
-
-    fn gc_nodes(&mut self) {
-        let mut keep = BTreeSet::new();
-        let mut stack = Vec::new();
-        for (&seq, node) in &self.nodes {
-            if matches!(
-                node.state,
-                AnchorNodeState::InFlight
-                    | AnchorNodeState::Pending(_)
-                    | AnchorNodeState::PendingClear
-                    | AnchorNodeState::ReadyToCommit(_)
-            ) {
-                stack.push(seq);
-            }
-        }
-        while let Some(seq) = stack.pop() {
-            if !keep.insert(seq) {
-                continue;
-            }
-            if let Some(p) = self.nodes.get(&seq).and_then(|n| n.dep_seq) {
-                stack.push(p);
-            }
-        }
-        if let Some((c_seq, _)) = &self.committed {
-            keep.insert(*c_seq);
-        }
-        if self.last_cleared_seq > 0 && self.nodes.contains_key(&self.last_cleared_seq) {
-            keep.insert(self.last_cleared_seq);
-        }
-        self.nodes.retain(|seq, _| keep.contains(seq));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn committed_ref(&self) -> Option<&RollingLatentAnchor> {
-        self.committed.as_ref().map(|(_, a)| a)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn latest_pending_ref(&self) -> Option<&RollingLatentAnchor> {
-        self.nodes.values().rev().find_map(|n| match &n.state {
-            AnchorNodeState::Pending(a) => Some(a),
-            _ => None,
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_any_pending(&self) -> bool {
-        self.nodes
-            .values()
-            .any(|n| matches!(n.state, AnchorNodeState::Pending(_)))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn node_count(&self) -> usize {
-        self.nodes.len()
-    }
-}
-
-/// Trailing latent slice returned by a [`MusicRunner`] after a successful generation.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct RollingLatentTail {
-    pub(crate) latents: Vec<f32>,
-    pub(crate) frames: usize,
-}
-
-impl RollingLatentTail {
-    pub(crate) fn from_full_latents(
-        latents: &[f32],
-        info_frames: usize,
-        window_frames: Option<usize>,
-    ) -> Option<Self> {
-        if !latents.len().is_multiple_of(ROLLING_LATENT_DIM) || info_frames == 0 {
-            return None;
-        }
-        let available_frames = (latents.len() / ROLLING_LATENT_DIM).min(info_frames);
-        let max_by_window = window_frames.map_or(ROLLING_REF_FRAMES, |wf| wf / 2);
-        let keep_frames = ROLLING_REF_FRAMES.min(available_frames).min(max_by_window);
-        if keep_frames == 0 {
-            return None;
-        }
-        let start_elem = (available_frames - keep_frames).checked_mul(ROLLING_LATENT_DIM)?;
-        let end_elem = available_frames.checked_mul(ROLLING_LATENT_DIM)?;
-        let tail = latents.get(start_elem..end_elem)?;
-        if tail.iter().any(|v| !v.is_finite()) {
-            return None;
-        }
-        Some(Self {
-            latents: tail.to_vec(),
-            frames: keep_frames,
-        })
-    }
-}
-
-fn normalized_rolling_session_id(raw: Option<&str>) -> Option<&str> {
-    raw.map(str::trim).filter(|s| !s.is_empty())
-}
 
 pub const MUSIC_STAGE_ENCODING_TEXT: u8 = 0;
 pub const MUSIC_STAGE_COMPOSING_LM: u8 = 1;
@@ -708,10 +204,6 @@ pub struct MusicRequestParams {
     #[serde(default)]
     pub loop_depth: Option<usize>,
     #[serde(default)]
-    pub continue_rolling: bool,
-    #[serde(default)]
-    pub rolling_session_id: Option<String>,
-    #[serde(default)]
     pub warmup_only: bool,
     #[serde(default)]
     pub is_background: bool,
@@ -776,13 +268,6 @@ impl MusicRequestParams {
                 return Err(TtsError::InvalidArgument("loop_depth must be 1 or 2".into()));
             }
         }
-        if let Some(sid) = &self.rolling_session_id {
-            if sid.len() > MAX_ROLLING_SESSION_ID_BYTES {
-                return Err(TtsError::InvalidArgument(format!(
-                    "rolling_session_id exceeds {MAX_ROLLING_SESSION_ID_BYTES} bytes"
-                )));
-            }
-        }
         Ok(())
     }
 
@@ -805,8 +290,6 @@ impl MusicRequestParams {
             dit_steps: None,
             dit_cache: None,
             loop_depth: None,
-            continue_rolling: false,
-            rolling_session_id: None,
             warmup_only: false,
             is_background: false,
         }
@@ -841,7 +324,6 @@ pub fn f32_stereo_to_pcm16_le(samples: &[f32], out: &mut Vec<u8>) {
     }
 }
 
-pub(crate) type DeferredRefFn<'a> = &'a mut dyn FnMut() -> Option<Vec<f32>>;
 pub(crate) type SliceCallback<'a> = &'a mut dyn FnMut(&[f32]);
 
 pub(crate) type LyricAlignCallback<'a> =
@@ -852,7 +334,6 @@ pub(crate) type LyricAlignCallback<'a> =
 pub(crate) struct MusicStreamHooks<'a> {
     pub(crate) on_progress: &'a mut dyn FnMut(u8, u32, u32),
     pub(crate) on_pcm_f32: SliceCallback<'a>,
-    pub(crate) resolve_reference: Option<DeferredRefFn<'a>>,
     pub(crate) on_npu_released: Option<SliceCallback<'a>>,
     pub(crate) on_decoder_mode_256: Option<&'a mut dyn FnMut(bool)>,
     pub(crate) on_lyric_alignment: Option<LyricAlignCallback<'a>>,
@@ -866,19 +347,10 @@ impl<'a> MusicStreamHooks<'a> {
         Self {
             on_progress,
             on_pcm_f32,
-            resolve_reference: None,
             on_npu_released: None,
             on_decoder_mode_256: None,
             on_lyric_alignment: None,
         }
-    }
-
-    pub(crate) fn with_deferred_ref(
-        mut self,
-        resolve_reference: &'a mut dyn FnMut() -> Option<Vec<f32>>,
-    ) -> Self {
-        self.resolve_reference = Some(resolve_reference);
-        self
     }
 
     pub(crate) fn with_npu_released(mut self, on_npu_released: &'a mut dyn FnMut(&[f32])) -> Self {
@@ -910,7 +382,7 @@ pub(crate) trait MusicRunner: Send + Sync {
         params: &MusicRequestParams,
         cancel: &CancelToken,
         hooks: &mut MusicStreamHooks<'_>,
-    ) -> Result<Option<RollingLatentTail>, TtsError>;
+    ) -> Result<(), TtsError>;
 
     fn warmup(
         &self,
@@ -921,10 +393,6 @@ pub(crate) trait MusicRunner: Send + Sync {
             return Err(TtsError::Cancelled);
         }
         Ok(())
-    }
-
-    fn window_frames(&self) -> Option<usize> {
-        None
     }
 
     fn decoder_supports_256(&self) -> bool {
@@ -982,7 +450,6 @@ fn params_to_ace_request(params: &MusicRequestParams) -> Result<voice_ace::Music
         dit_steps: params.dit_steps,
         dit_cache: params.dit_cache,
         loop_depth: params.loop_depth,
-        initial_reference_latents: None,
         is_background: params.is_background,
     })
 }
@@ -997,8 +464,7 @@ impl MusicRunner for AceRunnerAdapter {
         params: &MusicRequestParams,
         cancel: &CancelToken,
         hooks: &mut MusicStreamHooks<'_>,
-    ) -> Result<Option<RollingLatentTail>, TtsError> {
-        let window_frames = self.0.window_frames();
+    ) -> Result<(), TtsError> {
         let req = params_to_ace_request(params)?;
         let on_progress = &mut *hooks.on_progress;
         let mut prog_cb = |p: voice_ace::MusicProgress| {
@@ -1015,21 +481,6 @@ impl MusicRunner for AceRunnerAdapter {
             );
         };
         let mut ace_hooks = voice_ace::AceStreamHooks::new(&mut prog_cb, hooks.on_pcm_f32);
-        let mut validate_ref;
-        if let Some(resolve_reference) = hooks.resolve_reference.as_deref_mut() {
-            validate_ref = || -> Option<Vec<f32>> {
-                let ref_lat = resolve_reference()?;
-                if !ref_lat.len().is_multiple_of(ROLLING_LATENT_DIM) || ref_lat.is_empty() {
-                    return None;
-                }
-                let ref_frames = ref_lat.len() / ROLLING_LATENT_DIM;
-                if ref_frames > ROLLING_REF_FRAMES || ref_lat.iter().any(|v| !v.is_finite()) {
-                    return None;
-                }
-                Some(ref_lat)
-            };
-            ace_hooks.resolve_reference = Some(&mut validate_ref);
-        }
         if let Some(cb) = hooks.on_npu_released.as_deref_mut() {
             ace_hooks.on_npu_released = Some(cb);
         }
@@ -1039,17 +490,11 @@ impl MusicRunner for AceRunnerAdapter {
         if let Some(cb) = hooks.on_lyric_alignment.as_deref_mut() {
             ace_hooks = ace_hooks.with_lyric_alignment(cb);
         }
-        let info = self.0.generate_streaming(&req, cancel, &mut ace_hooks)?;
+        self.0.generate_streaming(&req, cancel, &mut ace_hooks)?;
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
-        let tail = if normalized_rolling_session_id(params.rolling_session_id.as_deref()).is_some()
-        {
-            RollingLatentTail::from_full_latents(&info.latents, info.frames, window_frames)
-        } else {
-            None
-        };
-        Ok(tail)
+        Ok(())
     }
 
     fn warmup(
@@ -1059,10 +504,6 @@ impl MusicRunner for AceRunnerAdapter {
     ) -> Result<(), TtsError> {
         let req = params_to_ace_request(params)?;
         self.0.warmup(&req, cancel)
-    }
-
-    fn window_frames(&self) -> Option<usize> {
-        self.0.window_frames()
     }
 
     fn decoder_supports_256(&self) -> bool {

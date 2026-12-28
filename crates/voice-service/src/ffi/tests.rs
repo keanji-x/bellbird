@@ -1645,7 +1645,7 @@ fn render_music_stream_to_wav_atomic_publish_cancel_and_health_gates() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use voice_contract::CancelToken;
-    use crate::music::{MusicRequestParams, MusicRunner, MusicStreamHandle, MusicStreamHooks, RollingLatentTail};
+    use crate::music::{MusicRequestParams, MusicRunner, MusicStreamHandle, MusicStreamHooks};
 
     struct ScriptedRunner {
         chunks: Vec<Vec<f32>>,
@@ -1658,7 +1658,7 @@ fn render_music_stream_to_wav_atomic_publish_cancel_and_health_gates() {
             _params: &MusicRequestParams,
             cancel: &CancelToken,
             hooks: &mut MusicStreamHooks<'_>,
-        ) -> Result<Option<RollingLatentTail>, TtsError> {
+        ) -> Result<(), TtsError> {
             for (idx, chunk) in self.chunks.iter().enumerate() {
                 if cancel.is_cancelled() {
                     return Err(TtsError::Cancelled);
@@ -1669,7 +1669,7 @@ fn render_music_stream_to_wav_atomic_publish_cancel_and_health_gates() {
             if let Some(ref err) = self.fail_after {
                 return Err(err.clone());
             }
-            Ok(None)
+            Ok(())
         }
     }
 
@@ -1697,7 +1697,7 @@ fn render_music_stream_to_wav_atomic_publish_cancel_and_health_gates() {
         chunks: vec![sine_chunk(2_400), sine_chunk(2_400)],
         fail_after: None,
     });
-    let stream = MusicStreamHandle::spawn(runner, MusicRequestParams::self_check(), cancel.clone(), None, None).unwrap();
+    let stream = MusicStreamHandle::spawn(runner, MusicRequestParams::self_check(), cancel.clone(), None).unwrap();
     let mut snapshots = Vec::new();
     let summary = render_music_stream_to_wav(&stream, &ok_path, &cancel, |p| {
         snapshots.push(*p);
@@ -1730,7 +1730,7 @@ fn render_music_stream_to_wav_atomic_publish_cancel_and_health_gates() {
     let pre_cancel = CancelToken::new();
     pre_cancel.cancel();
     let runner_c = Arc::new(ScriptedRunner { chunks: vec![sine_chunk(512)], fail_after: None });
-    let stream_c = MusicStreamHandle::spawn(runner_c, MusicRequestParams::self_check(), CancelToken::new(), None, None).unwrap();
+    let stream_c = MusicStreamHandle::spawn(runner_c, MusicRequestParams::self_check(), CancelToken::new(), None).unwrap();
     assert_eq!(
         render_music_stream_to_wav(&stream_c, &cancel_path, &pre_cancel, |_| {}).unwrap_err(),
         VoiceStatus::ErrCancelled
@@ -1743,7 +1743,7 @@ fn render_music_stream_to_wav_atomic_publish_cancel_and_health_gates() {
         chunks: vec![sine_chunk(512)],
         fail_after: Some(TtsError::Internal("boom".into())),
     });
-    let stream_e = MusicStreamHandle::spawn(runner_e, MusicRequestParams::self_check(), CancelToken::new(), None, None).unwrap();
+    let stream_e = MusicStreamHandle::spawn(runner_e, MusicRequestParams::self_check(), CancelToken::new(), None).unwrap();
     assert_eq!(
         render_music_stream_to_wav(&stream_e, &err_path, &CancelToken::new(), |_| {}).unwrap_err(),
         VoiceStatus::ErrInternal
@@ -1756,7 +1756,7 @@ fn render_music_stream_to_wav_atomic_publish_cancel_and_health_gates() {
         chunks: vec![vec![0.0f32; 1024]],
         fail_after: None,
     });
-    let stream_s = MusicStreamHandle::spawn(runner_s, MusicRequestParams::self_check(), CancelToken::new(), None, None).unwrap();
+    let stream_s = MusicStreamHandle::spawn(runner_s, MusicRequestParams::self_check(), CancelToken::new(), None).unwrap();
     assert_eq!(
         render_music_stream_to_wav(&stream_s, &silent_path, &CancelToken::new(), |_| {}).unwrap_err(),
         VoiceStatus::ErrInternal
@@ -1769,7 +1769,7 @@ fn render_music_stream_to_wav_atomic_publish_cancel_and_health_gates() {
         chunks: vec![vec![1.0f32; 1024]],
         fail_after: None,
     });
-    let stream_cl = MusicStreamHandle::spawn(runner_cl, MusicRequestParams::self_check(), CancelToken::new(), None, None).unwrap();
+    let stream_cl = MusicStreamHandle::spawn(runner_cl, MusicRequestParams::self_check(), CancelToken::new(), None).unwrap();
     assert_eq!(
         render_music_stream_to_wav(&stream_cl, &clip_path, &CancelToken::new(), |_| {}).unwrap_err(),
         VoiceStatus::ErrInternal
@@ -1779,7 +1779,7 @@ fn render_music_stream_to_wav_atomic_publish_cancel_and_health_gates() {
     // 6. Empty EOF stream rejected and no temp files left behind.
     let empty_path = tmp_dir.join("empty.wav");
     let runner_em = Arc::new(ScriptedRunner { chunks: vec![], fail_after: None });
-    let stream_em = MusicStreamHandle::spawn(runner_em, MusicRequestParams::self_check(), CancelToken::new(), None, None).unwrap();
+    let stream_em = MusicStreamHandle::spawn(runner_em, MusicRequestParams::self_check(), CancelToken::new(), None).unwrap();
     assert_eq!(
         render_music_stream_to_wav(&stream_em, &empty_path, &CancelToken::new(), |_| {}).unwrap_err(),
         VoiceStatus::ErrInternal
@@ -1793,7 +1793,7 @@ fn render_music_stream_to_wav_atomic_publish_cancel_and_health_gates() {
         chunks: vec![sine_chunk(2_400)],
         fail_after: None,
     });
-    let stream_lc = MusicStreamHandle::spawn(runner_lc, MusicRequestParams::self_check(), late_cancel.clone(), None, None).unwrap();
+    let stream_lc = MusicStreamHandle::spawn(runner_lc, MusicRequestParams::self_check(), late_cancel.clone(), None).unwrap();
     let lc_calls = AtomicUsize::new(0);
     let saw_done_on_third = AtomicBool::new(false);
     assert_eq!(
@@ -1861,12 +1861,12 @@ fn ffi_music_stream_lyric_alignment_json_null_unavailable_and_ready() {
             _params: &MusicRequestParams,
             _cancel: &CancelToken,
             hooks: &mut MusicStreamHooks<'_>,
-        ) -> Result<Option<crate::music::RollingLatentTail>, TtsError> {
+        ) -> Result<(), TtsError> {
             if let (Some(tl), Some(cb)) = (&self.0, hooks.on_lyric_alignment.as_deref_mut()) {
                 cb(tl);
             }
             (hooks.on_pcm_f32)(&[0.1f32; 8]);
-            Ok(None)
+            Ok(())
         }
     }
 
@@ -1875,7 +1875,6 @@ fn ffi_music_stream_lyric_alignment_json_null_unavailable_and_ready() {
         Arc::new(OptionalAlignRunner(None)),
         MusicRequestParams::self_check(),
         CancelToken::new(),
-        None,
         None,
     )
     .unwrap();
@@ -1900,7 +1899,6 @@ fn ffi_music_stream_lyric_alignment_json_null_unavailable_and_ready() {
         }))),
         MusicRequestParams { lyrics: "Sky".into(), ..MusicRequestParams::self_check() },
         with_align_cancel.clone(),
-        None,
         None,
     )
     .unwrap();

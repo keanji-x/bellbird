@@ -26,7 +26,7 @@ use super::{
     music,
     npu_decoder::NpuAceDecoder,
     residency::{NpuGroupSlot, NpuStageGuard, PipelineReentrantGuard},
-    text_cache::{choose_flow_group, resolve_effective_reference},
+    text_cache::choose_flow_group,
     AceDecoderBackend, AceMusicPipeline, AceStreamHooks, ActiveNpuDecoderBytesGuard,
     GeneratedSongInfo, MusicProgress, MusicRequest, MusicStage, StageTimings,
 };
@@ -263,8 +263,6 @@ struct SequentialDecoderState<'a> {
     sink: SequentialSink<'a>,
     emitted: Cell<usize>,
     decode_ms: Cell<f64>,
-    remaining_skip: Cell<usize>,
-    skip_applied: Cell<bool>,
 }
 
 impl<'a> SequentialDecoderState<'a> {
@@ -281,8 +279,6 @@ impl<'a> SequentialDecoderState<'a> {
             },
             emitted: Cell::new(0),
             decode_ms: Cell::new(0.0),
-            remaining_skip: Cell::new(0),
-            skip_applied: Cell::new(false),
         }
     }
 
@@ -304,8 +300,6 @@ impl<'a> SequentialDecoderState<'a> {
             },
             emitted: Cell::new(0),
             decode_ms: Cell::new(0.0),
-            remaining_skip: Cell::new(0),
-            skip_applied: Cell::new(false),
         }
     }
 
@@ -330,7 +324,6 @@ impl<'a> SequentialDecoderState<'a> {
         &self,
         latents: &[f32],
         is_final: bool,
-        skip_opt: Option<usize>,
         total_samples: usize,
         dec_perf: voice_runtime::PerfHint,
         tail_perf: voice_runtime::PerfHint,
@@ -347,23 +340,13 @@ impl<'a> SequentialDecoderState<'a> {
                 cb_err = Some(TtsError::Cancelled);
                 return;
             }
-            let rem = self.remaining_skip.get();
-            let slice = if rem >= chunk.len() {
-                self.remaining_skip.set(rem - chunk.len());
-                return;
-            } else if rem > 0 {
-                self.remaining_skip.set(0);
-                &chunk[rem..]
-            } else {
-                chunk
-            };
-            if slice.is_empty() {
+            if chunk.is_empty() {
                 return;
             }
             // Notify actual external decoder mode strictly BEFORE emitting the first PCM chunk.
             self.sync_mode();
-            on_pcm(slice);
-            let next_emitted = self.emitted.get() + slice.len();
+            on_pcm(chunk);
+            let next_emitted = self.emitted.get() + chunk.len();
             self.emitted.set(next_emitted);
             if cancel.is_cancelled() {
                 cb_err = Some(TtsError::Cancelled);
@@ -382,19 +365,9 @@ impl<'a> SequentialDecoderState<'a> {
                 flash.set_perf_hint(dec_perf);
                 let mut dec = decoder.borrow_mut();
                 dec.set_stage_perf_hints(dec_perf, tail_perf);
-                if let Some(skip) = skip_opt {
-                    if !self.skip_applied.replace(true) {
-                        dec.set_initial_skip_samples(skip);
-                    }
-                }
                 dec.push_finalized_latents(&**flash, latents, is_final, cancel, &mut emit_chunk)
             }
             SequentialSink::External { decoder, assets, .. } => {
-                if let Some(skip) = skip_opt {
-                    if !self.skip_applied.replace(true) {
-                        self.remaining_skip.set(skip);
-                    }
-                }
                 let mut dec = decoder.borrow_mut();
                 dec.push_finalized_latents(
                     latents,
@@ -454,7 +427,6 @@ struct FlowSlotRequest<'a> {
     use_short_dit: bool,
     music_tokens: &'a [usize],
     seed: u64,
-    effective_ref: Option<&'a [f32]>,
     flow_perf: voice_runtime::PerfHint,
     seg_id: u64,
 }
@@ -530,7 +502,6 @@ impl AceMusicPipeline {
                     &target,
                     flow_req.music_tokens,
                     flow_req.seed,
-                    flow_req.effective_ref,
                     &mut callbacks,
                     &mut on_win,
                     flow_req.seg_id,
@@ -600,14 +571,8 @@ impl AceMusicPipeline {
         cancel: &CancelToken,
         hooks: &mut AceStreamHooks<'_>,
     ) -> Result<GeneratedSongInfo, TtsError> {
-        let mut default_ref = || req.initial_reference_latents.clone();
         let mut noop_npu = |_: &[f32]| {};
         let mut noop_mode = |_: bool| {};
-        let resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>> =
-            match hooks.resolve_reference.as_deref_mut() {
-                Some(f) => f,
-                None => &mut default_ref,
-            };
         let on_progress: &mut dyn FnMut(MusicProgress) = &mut *hooks.on_progress;
         let on_pcm_chunk: &mut dyn FnMut(&[f32]) = &mut *hooks.on_pcm_chunk;
         let on_npu_released: &mut dyn FnMut(&[f32]) = match hooks.on_npu_released.as_deref_mut() {
@@ -628,7 +593,6 @@ impl AceMusicPipeline {
         let _reentrant = PipelineReentrantGuard::enter(self)?;
         let mut npu_guard = Some(self.npu_gate.acquire(cancel)?);
         let gpu_ticket = self.gpu_gate.allocate_ticket();
-        let resolved_reference = resolve_reference();
         let (t_total, cfg) = (Instant::now(), self.effective_config(req)?);
         req.sample_params.validate()?;
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
@@ -708,7 +672,7 @@ impl AceMusicPipeline {
         if can_stream_intra_song {
             let markov = markov_opt.expect("markov checked when dspark is enabled");
             let (_use_short_dit, flow_shards, flow_frames, dit_seq, eff_text_budget) =
-                choose_flow_group(&cfg, p_len, l_len, None, resolved_reference.as_deref());
+                choose_flow_group(&cfg, p_len, l_len, None);
             let flow_shard_refs = flow_shards.as_refs();
             let resident_group = if let Some(ref npu_meta) = npu_meta_opt {
                 let dec_perf = select_decoder_perf_hint(req.is_background, self.current_thermal());
@@ -772,7 +736,6 @@ impl AceMusicPipeline {
                             &self,
                             latents: &[f32],
                             is_final: bool,
-                            skip_opt: Option<usize>,
                             total_samples: usize,
                             dec_perf: voice_runtime::PerfHint,
                             tail_perf: voice_runtime::PerfHint,
@@ -782,7 +745,7 @@ impl AceMusicPipeline {
                         ) -> Result<(), TtsError> {
                             match self {
                                 Self::AsyncGpu(bridge) => bridge.send_latent_msg(
-                                    Some((latents.to_vec(), is_final, skip_opt)),
+                                    Some((latents.to_vec(), is_final)),
                                     total_samples,
                                     on_prog,
                                     on_pcm,
@@ -790,7 +753,6 @@ impl AceMusicPipeline {
                                 Self::Sequential(state) => state.push_window(
                                     latents,
                                     is_final,
-                                    skip_opt,
                                     total_samples,
                                     dec_perf,
                                     tail_perf,
@@ -843,7 +805,7 @@ impl AceMusicPipeline {
                     let stream_out = match (dec_flash_opt, npu_meta_opt.as_ref(), ext_decoder_opt.as_ref()) {
                         (Some(dec_flash), Some(npu_meta), _) => {
                             on_decoder_mode_256(false);
-                            let mut npu_dec = NpuAceDecoder::new(npu_meta.clone(), 0)?;
+                            let mut npu_dec = NpuAceDecoder::new(npu_meta.clone())?;
                             npu_dec.set_seg_id(seg_id);
                             let bytes_guard = ActiveNpuDecoderBytesGuard::acquire(
                                 &self.active_npu_decoder_bytes,
@@ -919,23 +881,8 @@ impl AceMusicPipeline {
                         }
                         w
                     };
-                    // Tentative rolling ref length (bounded against target_frames) solely to pick Window 1's LM target.
-                    let tentative_ref = resolve_effective_reference(
-                        resolved_reference.as_deref(),
-                        prepared.target_frames,
-                        flow_frames,
-                        redo_cap,
-                    )
-                    .map(|(_, f)| f)
-                    .unwrap_or(0);
-                    let tentative_ov = tentative_ref.min(max_overlap);
-                    let first_want_end = (tentative_ref - tentative_ov + flow_frames).min(prepared.target_frames);
-                    // For oversized public refs (e.g. ref=255), ensure LM reaches 2 * tentative_ref (or EOS)
-                    // before resolving skip_frames so intra-song streaming matches monolithic parity.
-                    let first_lm_target = first_want_end
-                        .max(tentative_ref.saturating_mul(2))
-                        .min(prepared.target_frames);
-                    let est_windows = count_remaining_windows(tentative_ref, prepared.target_frames);
+                    let first_lm_target = flow_frames.min(prepared.target_frames);
+                    let est_windows = count_remaining_windows(0, prepared.target_frames);
                     let nfe_per_window = match cfg.effective_solver().and_then(|s| s.nfe_per_window()) {
                         Ok(v) => v,
                         Err(err) => {
@@ -972,14 +919,10 @@ impl AceMusicPipeline {
                     let mut dit_in = vec![0.0f32; dit_in_len];
                     let mut retained: Vec<f32> = Vec::with_capacity(prepared.target_frames.saturating_mul(LATENT_DIM));
                     let mut rendered = 0usize;
-                    let mut skip_frames = 0usize;
-                    let mut initial_skip_samples = 0usize;
-                    let mut initial_skip_sent = false;
                     let mut first_window = true;
                     let mut lm_done = lm_session.is_finished();
                     let mut lyric_alignment: Option<voice_align::lyric_align::LyricAlignmentTimeline> = None;
-                    let mut emit_align_if_done = |sess: &mut crate::dspark::DsparkSession,
-                                                    eff_skip: usize|
+                    let mut emit_align_if_done = |sess: &mut crate::dspark::DsparkSession|
                      -> Result<(), TtsError> {
                         if lyric_alignment.is_none() {
                             if let (Some(col), Some(la), Some(meta)) = (
@@ -990,7 +933,7 @@ impl AceMusicPipeline {
                                 if cancel.is_cancelled() {
                                     return Err(TtsError::Cancelled);
                                 }
-                                lyric_alignment = col.finish_with_skip(la, meta, eff_skip);
+                                lyric_alignment = col.finish(la, meta);
                                 if cancel.is_cancelled() {
                                     return Err(TtsError::Cancelled);
                                 }
@@ -1065,37 +1008,22 @@ impl AceMusicPipeline {
                                 loop_err = Some(invalid("music LM emitted fewer than 2 tokens"));
                                 break;
                             }
-                            // P2 #1: Bound actual rolling ref against lm_len (NOT target_frames)
-                            // so keep_frames <= final_tokens / 2 even on oversized ref + early EOS.
-                            if let Some((ref_slice, ref_frames)) = resolve_effective_reference(
-                                resolved_reference.as_deref(),
-                                lm_len,
-                                flow_frames,
-                                redo_cap,
-                            ) {
-                                retained.extend_from_slice(ref_slice);
-                                rendered = ref_frames;
-                                skip_frames = ref_frames;
-                            }
-                            initial_skip_samples = skip_frames.saturating_mul(samples_per_latent_f32);
                             let est_total = if lm_done { lm_len } else { prepared.target_frames };
-                            target_samples_cell.set(est_total.saturating_sub(skip_frames).saturating_mul(samples_per_latent_f32));
+                            target_samples_cell.set(est_total.saturating_mul(samples_per_latent_f32));
                             if lm_done {
-                                if let Err(err) = emit_align_if_done(&mut lm_session, skip_frames) {
+                                if let Err(err) = emit_align_if_done(&mut lm_session) {
                                     loop_err = Some(err);
                                     break;
                                 }
                                 ctx.total_nfe_steps = done_nfe_steps + count_remaining_windows(rendered, lm_len) * nfe_per_window;
-                            } else if rendered != tentative_ref {
-                                ctx.total_nfe_steps = done_nfe_steps + count_remaining_windows(rendered, prepared.target_frames) * nfe_per_window;
                             }
                             on_progress(MusicProgress { stage: MusicStage::RenderingFlow, current: 0, total: ctx.total_nfe_steps });
                         } else if lm_done {
-                            if let Err(err) = emit_align_if_done(&mut lm_session, skip_frames) {
+                            if let Err(err) = emit_align_if_done(&mut lm_session) {
                                 loop_err = Some(err);
                                 break;
                             }
-                            target_samples_cell.set(lm_len.saturating_sub(skip_frames).saturating_mul(samples_per_latent_f32));
+                            target_samples_cell.set(lm_len.saturating_mul(samples_per_latent_f32));
                             // P2 #2: EOS at exact window boundary (0 new tokens) -> skip redundant DiT render.
                             if lm_len <= rendered {
                                 ctx.total_nfe_steps = done_nfe_steps.max(1);
@@ -1104,11 +1032,6 @@ impl AceMusicPipeline {
                                     current: done_nfe_steps,
                                     total: ctx.total_nfe_steps,
                                 });
-                                let skip_opt = if !initial_skip_sent {
-                                    Some(initial_skip_samples)
-                                } else {
-                                    None
-                                };
                                 let cur_th = self.current_thermal();
                                 let dec_perf = select_decoder_perf_hint(req.is_background, cur_th);
                                 let tail_perf = select_decoder_tail_perf_hint(
@@ -1118,7 +1041,6 @@ impl AceMusicPipeline {
                                 if let Err(err) = stream_out.push_window(
                                     &retained[..lm_len * LATENT_DIM],
                                     true,
-                                    skip_opt,
                                     target_samples_cell.get(),
                                     dec_perf,
                                     tail_perf,
@@ -1185,12 +1107,6 @@ impl AceMusicPipeline {
                         let is_final = lm_done && end == lm_tokens.len();
                         let finalized_frames = if is_final { lm_tokens.len() } else { end.saturating_sub(redo_cap) };
                         if is_final || finalized_frames > 0 {
-                            let skip_opt = if !initial_skip_sent {
-                                initial_skip_sent = true;
-                                Some(initial_skip_samples)
-                            } else {
-                                None
-                            };
                             let cur_th = self.current_thermal();
                             let dec_perf = select_decoder_perf_hint(req.is_background, cur_th);
                             let tail_perf = select_decoder_tail_perf_hint(
@@ -1200,7 +1116,6 @@ impl AceMusicPipeline {
                             if let Err(err) = stream_out.push_window(
                                 &retained[..finalized_frames * LATENT_DIM],
                                 is_final,
-                                skip_opt,
                                 target_samples_cell.get(),
                                 dec_perf,
                                 tail_perf,
@@ -1240,8 +1155,7 @@ impl AceMusicPipeline {
                     retained.truncate(music_tokens.len() * LATENT_DIM);
                     let final_target_samples = music_tokens
                         .len()
-                        .checked_sub(skip_frames)
-                        .and_then(|n| n.checked_mul(samples_per_latent_f32))
+                        .checked_mul(samples_per_latent_f32)
                         .ok_or_else(|| invalid("target_samples overflow"))?;
 
                     let mut emit_release = |lat: &[f32]| {
@@ -1359,23 +1273,13 @@ impl AceMusicPipeline {
         if music_tokens.len() < 2 { return Err(invalid("music LM emitted fewer than 2 tokens")); }
 
         // Stage 3: RenderingFlow (NPU) || DecodingAudio (GPU Vulkan 48 kHz Stereo iSTFT).
-        let (use_short_dit, flow_shards, flow_frames, _dit_seq, _eff_text_budget) =
-            choose_flow_group(&cfg, p_len, l_len, Some(music_tokens.len()), resolved_reference.as_deref());
+        let (use_short_dit, flow_shards, _flow_frames, _dit_seq, _eff_text_budget) =
+            choose_flow_group(&cfg, p_len, l_len, Some(music_tokens.len()));
         let flow_shard_refs = flow_shards.as_refs();
-        let redo_frames = flow::window_overlap(flow_frames).min(flow::window_redo(flow_frames));
-        let (effective_ref, skip_frames) = match resolve_effective_reference(
-            resolved_reference.as_deref(),
-            music_tokens.len(),
-            flow_frames,
-            redo_frames,
-        ) {
-            Some((slice, frames)) => (Some(slice), frames),
-            None => (None, 0),
-        };
         let lyric_alignment = match (raw_align_col, prepared.lyric_align.as_ref(), cfg.align_attn.as_ref()) {
             (Some(col), Some(la), Some(meta)) => {
                 if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-                let tl = col.finish_with_skip(la, meta, skip_frames);
+                let tl = col.finish(la, meta);
                 if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
                 if let Some(ref timeline) = tl {
                     on_lyric_alignment(timeline);
@@ -1384,12 +1288,9 @@ impl AceMusicPipeline {
             }
             _ => None,
         };
-        let initial_skip_samples = skip_frames
+        let target_samples = music_tokens
+            .len()
             .checked_mul(samples_per_latent_f32)
-            .ok_or_else(|| invalid("skip_samples overflow"))?;
-        let target_samples = music_tokens.len()
-            .checked_sub(skip_frames)
-            .and_then(|n| n.checked_mul(samples_per_latent_f32))
             .ok_or_else(|| invalid("target_samples overflow"))?;
 
         let (_, flow_perf) = select_stage_perf_hints(req.is_background, self.current_thermal());
@@ -1402,7 +1303,6 @@ impl AceMusicPipeline {
             use_short_dit,
             music_tokens: &music_tokens,
             seed: req.seed,
-            effective_ref,
             flow_perf,
             seg_id,
         };
@@ -1426,7 +1326,7 @@ impl AceMusicPipeline {
             let dec_perf = select_decoder_perf_hint(req.is_background, cur_th);
             let tail_perf = select_decoder_tail_perf_hint(npu_meta.tail.micro_kernel.is_some(), cur_th as u8);
             let dec_ids = npu_meta.subgraph_ids();
-            let mut npu_dec = NpuAceDecoder::new(npu_meta.clone(), initial_skip_samples)?;
+            let mut npu_dec = NpuAceDecoder::new(npu_meta.clone())?;
             npu_dec.set_seg_id(seg_id);
             npu_dec.set_stage_perf_hints(dec_perf, tail_perf);
             let _npu_dec_bytes_guard = ActiveNpuDecoderBytesGuard::acquire(
@@ -1497,7 +1397,6 @@ impl AceMusicPipeline {
             let ext_decoder = ext_decoder_opt.expect("checked is_some");
             let sync_dec =
                 SequentialDecoderState::new_external(ext_decoder, &self.assets, on_decoder_mode_256);
-            let initial_skip_sent = Cell::new(false);
             let t_flow_only = Instant::now();
             let mut on_win = |finalized: &[f32],
                               _fin_frames: usize,
@@ -1505,11 +1404,9 @@ impl AceMusicPipeline {
                               prog: &mut dyn FnMut(MusicProgress),
                               pcm: &mut dyn FnMut(&[f32])|
              -> Result<(), TtsError> {
-                let skip_opt = (!initial_skip_sent.replace(true)).then_some(initial_skip_samples);
                 sync_dec.push_window(
                     finalized,
                     is_final,
-                    skip_opt,
                     target_samples,
                     voice_runtime::PerfHint::Balanced,
                     voice_runtime::PerfHint::Balanced,
@@ -1557,7 +1454,6 @@ impl AceMusicPipeline {
                 let mut bridge = GpuDrainBridge::spawn(
                     scope, ext_decoder, self.gpu_gate.clone(), gpu_ticket, seg_id, self.assets.clone(), cancel, on_decoder_mode_256,
                 );
-                let initial_skip_sent = Cell::new(false);
                 let t_flow_only = Instant::now();
                 let mut on_win = |finalized: &[f32],
                                   _fin_frames: usize,
@@ -1565,9 +1461,8 @@ impl AceMusicPipeline {
                                   prog: &mut dyn FnMut(MusicProgress),
                                   pcm: &mut dyn FnMut(&[f32])|
                  -> Result<(), TtsError> {
-                    let skip_opt = (!initial_skip_sent.replace(true)).then_some(initial_skip_samples);
                     bridge.send_latent_msg(
-                        Some((finalized.to_vec(), is_final, skip_opt)),
+                        Some((finalized.to_vec(), is_final)),
                         target_samples,
                         prog,
                         pcm,

@@ -1,4 +1,4 @@
-//! Stage 1 text conditioning LRU cache, rolling reference clamping, and flow group routing.
+//! Stage 1 text conditioning LRU cache and flow group routing.
 
 use std::{collections::VecDeque, sync::Arc};
 use voice_contract::{CancelToken, TtsError};
@@ -9,7 +9,7 @@ use crate::{
     frontend::PreparedSong,
     invalid, wall_ms,
 };
-use super::{flow, AceMusicPipeline, MusicProgress, MusicStage};
+use super::{AceMusicPipeline, MusicProgress, MusicStage};
 
 pub(super) const TEXT_COND_CACHE_CAP: usize = 4;
 
@@ -45,45 +45,11 @@ impl TextCondCache {
     }
 }
 
-/// Clamp or drop `initial_reference_latents` against the actual LM token count `total_frames`
-/// and window width `window_frames` so early EOS never fails flow rendering and at least 50%
-/// of each segment is fresh audio.
-///
-/// Always retains a contiguous trailing suffix of the previous segment's tail.
-pub fn resolve_effective_reference(
-    initial_reference: Option<&[f32]>,
-    total_frames: usize,
-    window_frames: usize,
-    redo_frames: usize,
-) -> Option<(&[f32], usize)> {
-    let ref_lat = initial_reference?;
-    if ref_lat.is_empty() || !ref_lat.len().is_multiple_of(crate::config::LATENT_DIM) {
-        return None;
-    }
-    if ref_lat.iter().any(|v| !v.is_finite()) {
-        return None;
-    }
-    if window_frames <= 1 {
-        return None;
-    }
-    // Unconditionally cap reference latents to <= 50% of actual LM tokens and < window width,
-    // guaranteeing at least half of emitted PCM is fresh audio (never 1 frame / 40 ms).
-    let max_ref = (total_frames / 2).min(window_frames.saturating_sub(1));
-    if max_ref == 0 || max_ref <= redo_frames {
-        return None;
-    }
-    let ref_frames = ref_lat.len() / crate::config::LATENT_DIM;
-    let keep_frames = ref_frames.min(max_ref);
-    let start_elem = (ref_frames - keep_frames) * crate::config::LATENT_DIM;
-    Some((&ref_lat[start_elem..], keep_frames))
-}
-
 pub(super) fn choose_flow_group(
     cfg: &AceConfig,
     p_len: usize,
     l_len: usize,
     music_tokens_len: Option<usize>,
-    resolved_reference: Option<&[f32]>,
 ) -> (bool, FlowShards, usize, usize, usize) {
     let use_short_dit = cfg.short_dit.as_ref().is_some_and(|sd| {
         if sd.frames < 4 || p_len.checked_add(l_len).is_none_or(|s| s > sd.effective_text_budget(cfg)) {
@@ -96,18 +62,7 @@ pub(super) fn choose_flow_group(
         let Some(tok_len) = music_tokens_len else {
             return false;
         };
-        if tok_len > sd.frames {
-            return false;
-        }
-        if resolved_reference.is_none() {
-            return true;
-        }
-        let sd_redo = flow::window_overlap(sd.frames).min(flow::window_redo(sd.frames));
-        let long_redo = flow::window_overlap(cfg.frames).min(flow::window_redo(cfg.frames));
-        let short_ref = resolve_effective_reference(resolved_reference, tok_len, sd.frames, sd_redo);
-        let long_ref = resolve_effective_reference(resolved_reference, tok_len, cfg.frames, long_redo);
-        matches!((short_ref, long_ref), (None, None))
-            || matches!((short_ref, long_ref), (Some((_, sn)), Some((_, ln))) if sn == ln)
+        tok_len <= sd.frames
     });
     match (&cfg.short_dit, use_short_dit) {
         (Some(sd), true) => (

@@ -100,7 +100,7 @@ fn mock_pipeline_runs_end_to_end_multi_window_cancel_and_validation() {
     let req = MusicRequest {
         prompt: SongPrompt { caption: "ambient lofi beat".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 5.5, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 7, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
     let (mut stages, mut chunks, mut streamed) = (Vec::new(), 0usize, Vec::new());
     let mut on_prog = |p| stages.push(p);
@@ -155,126 +155,6 @@ fn mock_pipeline_runs_end_to_end_multi_window_cancel_and_validation() {
 }
 
 #[test]
-fn resolve_effective_reference_handles_early_eos_and_trailing_clamp() {
-    let mut ref_60 = vec![0.0f32; 60 * LATENT_DIM];
-    for f in 0..60 {
-        ref_60[f * LATENT_DIM] = f as f32;
-    }
-    // Normal fit: ref (60) < total (120) and < window (72).
-    let (s, n) = resolve_effective_reference(Some(&ref_60), 120, 72, 16).unwrap();
-    assert_eq!((n, s[0]), (60, 0.0));
-
-    // Early EOS: total=80, ref=100 (>= total) -> clamp to trailing allowed = min(80/2, 71) = 40.
-    let mut ref_100 = vec![0.0f32; 100 * LATENT_DIM];
-    for f in 0..100 {
-        ref_100[f * LATENT_DIM] = f as f32;
-    }
-    let (s2, n2) = resolve_effective_reference(Some(&ref_100), 80, 72, 16).unwrap();
-    assert_eq!((n2, s2[0]), (40, 60.0));
-
-    // R2 P1-3: t = ref_frames + 1 (129 vs 128) MUST clamp unconditionally to t / 2 = 64
-    // (never keep 128 frames leaving only 1 frame / 40 ms of fresh audio).
-    let mut ref_128 = vec![0.0f32; 128 * LATENT_DIM];
-    for f in 0..128 {
-        ref_128[f * LATENT_DIM] = f as f32;
-    }
-    let (s3, n3) = resolve_effective_reference(Some(&ref_128), 129, 768, 16).unwrap();
-    assert_eq!((n3, s3[0]), (64, 64.0));
-    assert!(129 - n3 >= 129 / 2);
-
-    // When t = ref_frames + 1 yields max_ref <= redo (e.g. t = 33, max_ref = 16 == redo), drop.
-    assert!(resolve_effective_reference(Some(&ref_128[..32 * LATENT_DIM]), 33, 768, 16).is_none());
-
-    // Early EOS where allowed (32/2 = 16) <= redo (16) -> drop reference.
-    assert!(resolve_effective_reference(Some(&ref_100), 32, 72, 16).is_none());
-    // Very short EOS (total <= redo + 1) -> drop reference.
-    assert!(resolve_effective_reference(Some(&ref_60), 17, 72, 16).is_none());
-    // Non-finite reference -> drop cleanly.
-    ref_60[3] = f32::NAN;
-    assert!(resolve_effective_reference(Some(&ref_60), 120, 72, 16).is_none());
-}
-
-#[test]
-fn pipeline_skips_reference_prefix_pcm_and_survives_oversized_ref_on_short_generation() {
-    let tmp = crate::TempTestDir::new("pipe_roll");
-    let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
-    let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
-    let cfg = AceConfig {
-        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
-        tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
-    };
-    write_audits(&tmp.0, &cfg);
-    let pipe = AceMusicPipeline::with_backend_and_decoder(
-        assets,
-        tmp.0.clone(),
-        cfg,
-        Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
-        Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
-
-    // 1. 5.5s (137 tokens) with 30-frame reference -> emits exact (137 - 30) frames PCM,
-    //    progress reaches target_samples, and info.latents keeps all 137 frames.
-    let mut ref_30 = vec![0.0f32; 30 * LATENT_DIM];
-    for (i, v) in ref_30.iter_mut().enumerate() {
-        *v = (i % 7) as f32 * 0.01;
-    }
-    let req = MusicRequest {
-        prompt: SongPrompt { caption: "ambient lofi".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 5.5, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
-        seed: 7, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: Some(ref_30), is_background: false,
-    };
-    let (mut streamed, mut last_dec) = (Vec::new(), None);
-    let mut on_prog = |p: MusicProgress| if p.stage == MusicStage::DecodingAudio { last_dec = Some((p.current, p.total)); };
-    let mut on_pcm = |c: &[f32]| streamed.extend_from_slice(c);
-    let info = pipe.generate_streaming(
-        &req,
-        &CancelToken::new(),
-        &mut AceStreamHooks::new(&mut on_prog, &mut on_pcm),
-    ).unwrap();
-    let expected_emitted = (137 - 30) * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS;
-    assert_eq!(info.frames, 137);
-    assert_eq!(info.latents.len(), 137 * LATENT_DIM);
-    assert_eq!(info.total_samples, expected_emitted);
-    assert_eq!(streamed.len(), expected_emitted);
-    assert_eq!(last_dec, Some((expected_emitted, expected_emitted)));
-
-    // 2. Short generation (2.0s -> 50 tokens) with oversized 60-frame reference -> clamps to
-    //    trailing 25 frames (> redo=16), succeeds cleanly, emits exact (50 - 25) frames PCM!
-    let ref_60 = vec![0.05f32; 60 * LATENT_DIM];
-    let short_req = MusicRequest {
-        prompt: SongPrompt { caption: "ambient lofi".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
-        seed: 8, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: Some(ref_60), is_background: false,
-    };
-    let mut short_pcm = Vec::new();
-    let mut on_short_pcm = |c: &[f32]| short_pcm.extend_from_slice(c);
-    let mut noop_prog = |_| {};
-    let short_info = pipe.generate_streaming(&short_req, &CancelToken::new(), &mut AceStreamHooks::new(&mut noop_prog, &mut on_short_pcm)).unwrap();
-    let expected_short = (50 - 25) * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS;
-    assert_eq!(short_info.frames, 50);
-    assert_eq!(short_info.total_samples, expected_short);
-    assert_eq!(short_pcm.len(), expected_short);
-
-    // 3. R2 P1-3 end-to-end: t = ref_frames + 1 (50 tokens vs 49-frame ref) MUST clamp to
-    //    t / 2 = 25 frames, emitting 25 fresh frames (>= 50%), never 1 frame / 40 ms.
-    let ref_49 = vec![0.05f32; 49 * LATENT_DIM];
-    let tight_req = MusicRequest {
-        prompt: SongPrompt { caption: "ambient lofi".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
-        seed: 9, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: Some(ref_49), is_background: false,
-    };
-    let mut tight_pcm = Vec::new();
-    let mut on_tight_pcm = |c: &[f32]| tight_pcm.extend_from_slice(c);
-    let mut noop_prog = |_| {};
-    let tight_info = pipe.generate_streaming(&tight_req, &CancelToken::new(), &mut AceStreamHooks::new(&mut noop_prog, &mut on_tight_pcm)).unwrap();
-    assert_eq!(tight_info.frames, 50);
-    assert_eq!(tight_info.total_samples, expected_short);
-    assert_eq!(tight_pcm.len(), expected_short);
-}
-
-#[test]
 fn text_conditioning_lru_cache_hits_evicts_and_matches_output() {
     let mut lru = TextCondCache::new(4);
     for i in 0..4u32 {
@@ -310,7 +190,7 @@ fn text_conditioning_lru_cache_hits_evicts_and_matches_output() {
     let mk_req = |caption: &str| MusicRequest {
         prompt: SongPrompt { caption: caption.into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 3.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 11, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
     let req_a = mk_req("ambient rain piano");
     let s1 = pipe.generate_song(&req_a, &CancelToken::new(), &mut |_| {}).unwrap();
@@ -405,7 +285,7 @@ fn concurrent_gpu_decoder_overlaps_npu_matches_sequential_cancels_and_propagates
     let req = MusicRequest {
         prompt: SongPrompt { caption: "ambient overlap".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 10.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 5, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
     let song = pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
     assert_eq!(song.frames, 250);
@@ -486,7 +366,7 @@ fn single_window_dit_reports_monotonic_per_nfe_progress() {
     let req = MusicRequest {
         prompt: SongPrompt { caption: "solo piano".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(80), keyscale: Some("C major".into()), timesignature: Some("4/4".into()), language: None },
         seed: 3, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
     let mut flow_prog = Vec::new();
     pipe.generate_song(&req, &CancelToken::new(), &mut |p| {
@@ -577,7 +457,7 @@ fn power_grid_and_taylorseer_report_exact_nfe_and_shard_counts_single_and_stream
         let req = MusicRequest {
             prompt: SongPrompt { caption: "solo piano".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(80), keyscale: Some("C major".into()), timesignature: Some("4/4".into()), language: None },
             seed: 5, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-            quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+            quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
         };
         let mut flow_prog = Vec::new();
         pipe.generate_song(&req, &CancelToken::new(), &mut |p| {
@@ -611,7 +491,7 @@ fn power_grid_and_taylorseer_report_exact_nfe_and_shard_counts_single_and_stream
     let req = MusicRequest {
         prompt: SongPrompt { caption: "taylor stream".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 30.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 7, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
     let prefix_len = prepare_song(&req.prompt, assets.tokenizer(), assets.special_tokens(), &cfg, cap).unwrap().lm_prefix_ids.len();
     let counts = Arc::new(Mutex::new(HashMap::new()));
@@ -658,7 +538,7 @@ fn pipeline_selects_short_or_long_dit_shards_and_fails_fast_without_dspark_marko
     let mk_req = |dur: f32| MusicRequest {
         prompt: SongPrompt { caption: "short vs long".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: dur, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 4, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
     // 2.0s -> 50 tokens <= sd_frames (56) -> picks *_s56 shards.
     pipe.generate_song(&mk_req(2.0), &CancelToken::new(), &mut |_| {}).unwrap();
@@ -686,17 +566,6 @@ fn pipeline_selects_short_or_long_dit_shards_and_fails_fast_without_dspark_marko
     assert!(err.to_string().contains("markov_blob"), "got: {err}");
     assert!(!opened.lock().unwrap().iter().any(|s| s == "music0"));
 
-    // Short-window with non-empty initial_reference_latents selects *_s56 and emits exact trimmed PCM.
-    let ref_20 = vec![0.02f32; 20 * LATENT_DIM];
-    let mut ref_req = mk_req(2.0); // 50 tokens <= sd_frames (56), ref_20 <= 50/2=25 (> redo=16)
-    ref_req.initial_reference_latents = Some(ref_20);
-    opened.lock().unwrap().clear();
-    let ref_song = pipe.generate_song(&ref_req, &CancelToken::new(), &mut |_| {}).unwrap();
-    assert!(opened.lock().unwrap().iter().any(|s| s == &format!("dit0_s{sd_frames}")));
-    assert!(!opened.lock().unwrap().iter().any(|s| s == "dit0"));
-    assert_eq!(ref_song.frames, 50);
-    assert_eq!(ref_song.pcm_stereo.len(), (50 - 20) * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS);
-
     // prefix_len + 8 > capacity (with valid Markov blob) falls back cleanly to standard stateful LM ("head").
     let fb_dir = tmp.0.join("fb");
     std::fs::create_dir_all(&fb_dir).unwrap();
@@ -723,7 +592,7 @@ fn pipeline_selects_short_or_long_dit_shards_and_fails_fast_without_dspark_marko
         Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: opened.clone() }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
     ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
-    let fb_song = fb_pipe.generate_song(&MusicRequest { prompt: probe_prompt, seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() }, quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false }, &CancelToken::new(), &mut |_| {}).unwrap();
+    let fb_song = fb_pipe.generate_song(&MusicRequest { prompt: probe_prompt, seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() }, quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false }, &CancelToken::new(), &mut |_| {}).unwrap();
     assert_eq!(fb_song.frames, probe.target_frames);
     let fb_opened = opened.lock().unwrap();
     assert!(fb_opened.iter().any(|s| s == "head") && !fb_opened.iter().any(|s| s == "dspark_draft" || s == "head_raw"));
@@ -766,15 +635,13 @@ fn cross_segment_npu_gate_allows_npu_gpu_overlap_and_prompt_wait_cancel() {
     write_audits(&tmp.0, &cfg);
 
     // Stream 1 blocks in GPU decode waiting on s2_npu_done_gate; Stream 2 MUST acquire NPU,
-    // resolve Stream 1's published latent via deferred_ref, complete its NPU stage, and open
-    // s2_npu_done_gate BEFORE Stream 1's GPU decode can finish.
+    // complete its NPU stage, and open s2_npu_done_gate BEFORE Stream 1's GPU decode can finish.
     let s2_npu_done_gate = Arc::new(WaitGate::new());
     let stream1_in_gpu = Arc::new(AtomicBool::new(false));
     let stream2_npu_while_stream1_gpu = Arc::new(AtomicBool::new(false));
     let dec_calls = Arc::new(AtomicUsize::new(0));
     let stream1_release_count = Arc::new(AtomicUsize::new(0));
     let s1_gpu_done = Arc::new(AtomicBool::new(false));
-    let published_ref = Arc::new(Mutex::new(None::<Vec<f32>>));
 
     struct CrossDec {
         calls: Arc<AtomicUsize>,
@@ -811,23 +678,21 @@ fn cross_segment_npu_gate_allows_npu_gpu_overlap_and_prompt_wait_cancel() {
     let req = MusicRequest {
         prompt: SongPrompt { caption: "cross segment overlap".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 21, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
 
     let s1_released_tx = Arc::new(AtomicBool::new(false));
-    let (p1, r1, rel1, rel_cnt1, pub1) = (
+    let (p1, r1, rel1, rel_cnt1) = (
         pipe.clone(),
         req.clone(),
         s1_released_tx.clone(),
         stream1_release_count.clone(),
-        published_ref.clone(),
     );
     let t1 = std::thread::spawn(move || {
         let mut noop_prog = |_| {};
         let mut noop_pcm = |_: &[f32]| {};
         let mut on_rel = |lat: &[f32]| {
             assert_eq!(lat.len(), 50 * LATENT_DIM);
-            *pub1.lock().unwrap() = Some(lat[..20 * LATENT_DIM].to_vec());
             rel_cnt1.fetch_add(1, Ordering::SeqCst);
             rel1.store(true, Ordering::Release);
         };
@@ -842,22 +707,15 @@ fn cross_segment_npu_gate_allows_npu_gpu_overlap_and_prompt_wait_cancel() {
         std::thread::yield_now();
     }
 
-    // Stream 2 runs concurrently: deferred_ref sees Stream 1's published anchor after acquiring NPU gate.
-    let (p2, r2, s1_done_c, s2_gate, ov_c, pub2) = (
+    // Stream 2 runs concurrently while Stream 1 is blocked in GPU decode.
+    let (p2, r2, s1_done_c, s2_gate, ov_c) = (
         pipe.clone(),
         req.clone(),
         s1_gpu_done.clone(),
         s2_npu_done_gate,
         stream2_npu_while_stream1_gpu.clone(),
-        published_ref,
     );
     let t2 = std::thread::spawn(move || {
-        let mut saw_ref = false;
-        let mut resolve_ref = || {
-            let r = pub2.lock().unwrap().clone();
-            saw_ref = r.is_some();
-            r
-        };
         let mut noop_prog = |_| {};
         let mut noop_pcm = |_: &[f32]| {};
         let mut on_rel = |_: &[f32]| {
@@ -867,11 +725,8 @@ fn cross_segment_npu_gate_allows_npu_gpu_overlap_and_prompt_wait_cancel() {
             s2_gate.open();
         };
         let mut hooks = AceStreamHooks::new(&mut noop_prog, &mut noop_pcm)
-            .with_deferred_ref(&mut resolve_ref)
             .with_npu_released(&mut on_rel);
-        let info = p2.generate_streaming(&r2, &CancelToken::new(), &mut hooks).unwrap();
-        assert!(saw_ref, "deferred_ref must observe stream 1 published anchor");
-        info
+        p2.generate_streaming(&r2, &CancelToken::new(), &mut hooks).unwrap()
     });
 
     let info1 = t1.join().unwrap();
@@ -980,7 +835,7 @@ fn multi_window_invokes_on_npu_released_once_after_final_dit_window_and_park() {
     let req = MusicRequest {
         prompt: SongPrompt { caption: "multi window release".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 5.5, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 9, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
     let mut release_events = Vec::new();
     let last_flow_prog = Cell::new(None);
@@ -1068,7 +923,7 @@ fn dual_residency_reuses_lm_and_dit_and_falls_back_cleanly() {
     let req = MusicRequest {
         prompt: SongPrompt { caption: "dual residency reuse".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 3, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
 
     // 1. Dual residency enabled: 2 consecutive songs open LM & DiT subgraphs ONCE total.
@@ -1250,7 +1105,7 @@ fn intra_song_streaming_emits_pcm_before_last_lm_window_and_matches_monolithic()
     let req = MusicRequest {
         prompt: SongPrompt { caption: "intra song stream".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 8.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 13, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
     let prefix_len = prepare_song(&req.prompt, assets.tokenizer(), assets.special_tokens(), &cfg, cap).unwrap().lm_prefix_ids.len();
     let threshold_pos = prefix_len + 184;
@@ -1341,7 +1196,7 @@ fn ace_v3_dual_text_short_dit_routes_by_effective_text_budget() {
     let short_req = MusicRequest {
         prompt: SongPrompt { caption: "short text".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 5.5, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
     let short_prep = prepare_song(&short_req.prompt, pipe.assets.tokenizer(), pipe.assets.special_tokens(), pipe.config(), 640).unwrap();
     assert!(short_prep.prompt_ids.len() + short_prep.lyrics_ids.len() <= short_tb);
@@ -1366,7 +1221,7 @@ fn ace_v3_dual_text_short_dit_routes_by_effective_text_budget() {
             bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None,
         },
         seed: 2, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
     let long_prep = prepare_song(&long_req.prompt, pipe.assets.tokenizer(), pipe.assets.special_tokens(), pipe.config(), 640).unwrap();
     assert!(long_prep.prompt_ids.len() + long_prep.lyrics_ids.len() > short_tb);
@@ -1468,7 +1323,7 @@ fn ace_loaded_model_park_npu_releases_live_graph_handles_across_owners() {
     let req = MusicRequest {
         prompt: SongPrompt { caption: "park test".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
     // A -> park -> B -> park -> A
     owner_a.pipeline().generate_streaming(&req, &CancelToken::new(), &mut AceStreamHooks::new(&mut |_| {}, &mut |_| {})).unwrap();
@@ -1546,7 +1401,7 @@ fn ephemeral_text_cache_miss_parks_resident_on_single_and_tight_dual_capacity() 
     let mk_req = |c: &str| MusicRequest {
         prompt: SongPrompt { caption: c.into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
 
     // 1. Tight dual-group capacity (max_groups=2: LM+DiT fits, LM+DiT+text fails -> parks LM+DiT, KEEPS dual_residency_enabled=true).
@@ -1618,7 +1473,7 @@ fn resident_slot_evicts_failed_and_poisoned_handles_and_recovers() {
     let req = MusicRequest {
         prompt: SongPrompt { caption: "retry recover".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
 
     // 1. Verify ResidentNpuGroups::matches rejects an explicitly poisoned Flash handle and reopens fresh.
@@ -1790,7 +1645,7 @@ fn intra_song_step_until_on_step_drains_pcm_before_window_lm_finishes() {
     let req = MusicRequest {
         prompt: SongPrompt { caption: "on step drain".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 8.8, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 5, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
     let prefix_len = prepare_song(&req.prompt, assets.tokenizer(), assets.special_tokens(), &cfg, cap).unwrap().lm_prefix_ids.len();
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
@@ -1824,7 +1679,7 @@ fn intra_song_step_until_on_step_drains_pcm_before_window_lm_finishes() {
 }
 
 #[test]
-fn intra_song_rolling_latent_matches_monolithic_and_caps_oversized_ref_on_early_eos() {
+fn intra_song_early_eos_align_attn_and_reconciled_cancel() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct RollDsSg {
@@ -1892,7 +1747,7 @@ fn intra_song_rolling_latent_matches_monolithic_and_caps_oversized_ref_on_early_
         }
     }
 
-    let tmp = crate::TempTestDir::new("pipe_v3_roll256");
+    let tmp = crate::TempTestDir::new("pipe_v3_eos256");
     let (cap, frames, pmax, lmax, budget, fp) = (1152, 256, 128, 128, 250, [0x88; 16]);
     let assets = Arc::new(crate::assets::tests::open_synth_assets_with_markov(
         &tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp, Some(&make_markov_blob()),
@@ -1908,68 +1763,13 @@ fn intra_song_rolling_latent_matches_monolithic_and_caps_oversized_ref_on_early_
     write_audits(&tmp.0, &cfg);
     write_dspark_test_audits(&tmp.0, &cfg);
 
-    // 1. frames=256, ref=128, overlap=16, redo=8, target=520 (20.8s): streaming == monolithic bit-for-bit.
-    let mut ref_128 = vec![0.0f32; 128 * LATENT_DIM];
-    for (i, v) in ref_128.iter_mut().enumerate() { *v = ((i % 13) as f32) * 0.01; }
-    let req = MusicRequest {
-        prompt: SongPrompt { caption: "rolling 256".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 20.8, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
-        seed: 42, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: Some(ref_128), is_background: false,
-    };
-    let prefix_len = prepare_song(&req.prompt, assets.tokenizer(), assets.special_tokens(), &cfg, cap).unwrap().lm_prefix_ids.len();
-
-    let s_pipe = AceMusicPipeline::with_backend_and_decoder(
-        assets.clone(), tmp.0.clone(), cfg.clone(),
-        Arc::new(RollDsBe { health: Arc::new(AccelBackendHealth::new()), eos_after_tokens: None, prefix_len, tail_calls: Arc::new(AtomicUsize::new(0)) }),
-        Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
-    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
-    let m_pipe = AceMusicPipeline::with_backend_and_decoder(
-        assets.clone(), tmp.0.clone(), cfg.clone(),
-        Arc::new(RollDsBe { health: Arc::new(AccelBackendHealth::new()), eos_after_tokens: None, prefix_len, tail_calls: Arc::new(AtomicUsize::new(0)) }),
-        Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
-    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
-    m_pipe.resident.lock().unwrap().dual_residency_enabled = false;
-    let s_song = s_pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
-    let m_song = m_pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
-    assert_eq!(s_song.frames, 520);
-    assert_eq!(s_song.music_tokens, m_song.music_tokens);
-    assert_eq!(s_song.latents, m_song.latents);
-    assert_eq!(s_song.pcm_stereo, m_song.pcm_stereo);
-
-    // 2. Oversized ref=255 (frames=256, overlap=16, redo=8, target=520) parity:
-    //    (a) without EOS: BOTH streaming and monolithic keep 255 frames and match bit-for-bit.
-    let ref_255 = vec![0.02f32; 255 * LATENT_DIM];
-    let full_ref_req = MusicRequest {
-        prompt: SongPrompt { caption: "rolling 256".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 20.8, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
-        seed: 42, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: Some(ref_255.clone()), is_background: false,
-    };
-    let rs_pipe = AceMusicPipeline::with_backend_and_decoder(
-        assets.clone(), tmp.0.clone(), cfg.clone(),
-        Arc::new(RollDsBe { health: Arc::new(AccelBackendHealth::new()), eos_after_tokens: None, prefix_len, tail_calls: Arc::new(AtomicUsize::new(0)) }),
-        Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
-    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
-    let rm_pipe = AceMusicPipeline::with_backend_and_decoder(
-        assets.clone(), tmp.0.clone(), cfg.clone(),
-        Arc::new(RollDsBe { health: Arc::new(AccelBackendHealth::new()), eos_after_tokens: None, prefix_len, tail_calls: Arc::new(AtomicUsize::new(0)) }),
-        Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
-    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
-    rm_pipe.resident.lock().unwrap().dual_residency_enabled = false;
-    let rs_song = rs_pipe.generate_song(&full_ref_req, &CancelToken::new(), &mut |_| {}).unwrap();
-    let rm_song = rm_pipe.generate_song(&full_ref_req, &CancelToken::new(), &mut |_| {}).unwrap();
-    let rs_skip = rs_song.frames - (rs_song.pcm_stereo.len() / (ACE_SAMPLES_PER_LATENT * ACE_CHANNELS));
-    let rm_skip = rm_song.frames - (rm_song.pcm_stereo.len() / (ACE_SAMPLES_PER_LATENT * ACE_CHANNELS));
-    assert_eq!((rs_skip, rm_skip), (255, 255));
-    assert_eq!(rs_song.music_tokens, rm_song.music_tokens);
-    assert_eq!(rs_song.latents, rm_song.latents);
-    assert_eq!(rs_song.pcm_stereo, rm_song.pcm_stereo);
-
-    //    (b) with early EOS at 260: BOTH streaming and monolithic cap skip to 130 and match bit-for-bit.
+    // 1. Intra-song early EOS at 260 (520 target): streaming == monolithic bit-for-bit.
     let eos_req = MusicRequest {
-        prompt: SongPrompt { caption: "rolling 256".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 20.8, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "early eos 256".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 20.8, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 42, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: Some(ref_255), is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
+    let prefix_len = prepare_song(&eos_req.prompt, assets.tokenizer(), assets.special_tokens(), &cfg, cap).unwrap().lm_prefix_ids.len();
     let eos_s_pipe = AceMusicPipeline::with_backend_and_decoder(
         assets.clone(), tmp.0.clone(), cfg.clone(),
         Arc::new(RollDsBe { health: Arc::new(AccelBackendHealth::new()), eos_after_tokens: Some(259), prefix_len, tail_calls: Arc::new(AtomicUsize::new(0)) }),
@@ -1983,16 +1783,14 @@ fn intra_song_rolling_latent_matches_monolithic_and_caps_oversized_ref_on_early_
     eos_m_pipe.resident.lock().unwrap().dual_residency_enabled = false;
     let eos_s = eos_s_pipe.generate_song(&eos_req, &CancelToken::new(), &mut |_| {}).unwrap();
     let eos_m = eos_m_pipe.generate_song(&eos_req, &CancelToken::new(), &mut |_| {}).unwrap();
-    let s_skip = eos_s.frames - (eos_s.pcm_stereo.len() / (ACE_SAMPLES_PER_LATENT * ACE_CHANNELS));
-    let m_skip = eos_m.frames - (eos_m.pcm_stereo.len() / (ACE_SAMPLES_PER_LATENT * ACE_CHANNELS));
     assert_eq!(eos_s.frames, 260);
-    assert_eq!((s_skip, m_skip), (130, 130));
+    assert_eq!(eos_s.pcm_stereo.len(), 260 * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS);
     assert_eq!(eos_s.music_tokens, eos_m.music_tokens);
     assert_eq!(eos_s.latents, eos_m.latents);
     assert_eq!(eos_s.pcm_stereo, eos_m.pcm_stereo);
 
-    // 3. Intra-song DSpark rolling early-EOS (520 target -> 260 emitted -> skip clamped to 130 -> 5200 ms)
-    //    with align_attn enabled and vocal lyrics: rebases timeline and suppresses callback on reconciled cancel.
+    // 2. Intra-song DSpark early-EOS (520 target -> 260 emitted -> 10400 ms)
+    //    with align_attn enabled and vocal lyrics: emits full timeline and suppresses callback on reconciled cancel.
     let cw = cfg.ctrl_width().unwrap();
     let (gr, tr) = (crate::dspark::DSPARK_GDN_ROWS_PER_SHARD, crate::dspark::DSPARK_TRACE_ROWS_PER_SHARD);
     std::fs::write(tmp.0.join("music4.audit.json"), format!(
@@ -2023,13 +1821,13 @@ fn intra_song_rolling_latent_matches_monolithic_and_caps_oversized_ref_on_early_
         &mut AceStreamHooks::new(&mut noop_al_prog, &mut on_al_pcm).with_lyric_alignment(&mut on_al),
     ).unwrap();
     assert_eq!(al_info.frames, 260);
-    assert_eq!(al_pcm.len(), 130 * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS);
+    assert_eq!(al_pcm.len(), 260 * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS);
     let tl = al_info.lyric_alignment.expect("intra-song lyric_alignment present");
     assert_eq!(hook_tl.as_ref(), Some(&tl));
-    assert_eq!(tl.duration_ms, 5200);
+    assert_eq!(tl.duration_ms, 10_400);
     assert_eq!(tl.lines.len(), 2);
     for l in tl.lines.iter().filter(|l| l.sung) {
-        assert!(l.start_ms < l.end_ms && l.end_ms <= 5200);
+        assert!(l.start_ms < l.end_ms && l.end_ms <= 10_400);
         for w in &l.words {
             assert!(l.start_ms <= w.start_ms && w.start_ms < w.end_ms && w.end_ms <= l.end_ms);
         }
@@ -2129,7 +1927,7 @@ fn intra_song_early_eos_at_boundary_and_mid_window_reconciles_nfe_progress() {
     let req = MusicRequest {
         prompt: SongPrompt { caption: "early eos nfe".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 30.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 7, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
     let prefix_len = prepare_song(&req.prompt, assets.tokenizer(), assets.special_tokens(), &cfg, cap).unwrap().lm_prefix_ids.len();
 
@@ -2222,7 +2020,7 @@ fn warmup_populates_text_cache_and_dual_resident_groups_and_honors_fallback_and_
     let req = MusicRequest {
         prompt: SongPrompt { caption: "warm study piano".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(84), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
 
     // 1. Warmup populates text_cache + dual-resident LM/Flow; subsequent generate_song opens 0 subgraphs & skips text encode.
@@ -2323,7 +2121,7 @@ fn resident_cancel_reuses_healthy_sessions_and_health_visible_during_inference_a
     let req = MusicRequest {
         prompt: SongPrompt { caption: "cancel reuse".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 2, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
 
     // 1. Cancelled song keeps healthy resident LM & Flow; next song opens 0 extra subgraphs.
@@ -2496,7 +2294,7 @@ fn park_resident_npu_busy_during_blocked_open_and_shared_health_poison_rejects_w
     let req = MusicRequest {
         prompt: SongPrompt { caption: "shared health test".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 4, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
 
     let shared_health = Arc::new(AccelBackendHealth::new());
@@ -2641,7 +2439,7 @@ fn park_holds_npu_gate_through_drop_and_ephemeral_poison_evicts_residents() {
     let mk_req = |caption: &str| MusicRequest {
         prompt: SongPrompt { caption: caption.into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 5, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
 
     // 1. park_resident_npu() holds npu_gate (with resident & gate.state unlocked) until Drop completes,
@@ -2984,8 +2782,8 @@ fn gpu_decode_gate_production_worker_queued_reuse_backpressure_and_disconnect() 
     let t_fg = gate.allocate_ticket();
     let t_bg = gate.allocate_ticket();
     let (lat_tx, lat_rx) = mpsc::sync_channel::<LatentStreamMsg>(4);
-    lat_tx.send((vec![0.0f32; 128 * LATENT_DIM], false, Some(0))).unwrap();
-    lat_tx.send((vec![0.0f32; 224 * LATENT_DIM], true, None)).unwrap();
+    lat_tx.send((vec![0.0f32; 128 * LATENT_DIM], false)).unwrap();
+    lat_tx.send((vec![0.0f32; 224 * LATENT_DIM], true)).unwrap();
     drop(lat_tx);
 
     let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Result<Vec<f32>, TtsError>>(4);
@@ -3096,7 +2894,7 @@ fn gpu_decode_gate_production_worker_queued_reuse_backpressure_and_disconnect() 
     let t_fg3 = gate.allocate_ticket();
     let t_bg3 = gate.allocate_ticket();
     let (lat_tx3, lat_rx3) = mpsc::sync_channel::<LatentStreamMsg>(2);
-    lat_tx3.send((vec![0.0f32; 224 * LATENT_DIM], true, Some(0))).unwrap();
+    lat_tx3.send((vec![0.0f32; 224 * LATENT_DIM], true)).unwrap();
     drop(lat_tx3);
     let (pcm_tx3, pcm_rx3) = mpsc::sync_channel::<Result<Vec<f32>, TtsError>>(1);
     // Fill the single PCM slot so FG's first chunk hits TrySendError::Full and blocks.
@@ -3201,7 +2999,7 @@ fn gpu_decode_gate_production_worker_queued_reuse_backpressure_and_disconnect() 
         first_release: None,
     });
     let (lat_tx4, lat_rx4) = mpsc::sync_channel::<LatentStreamMsg>(2);
-    lat_tx4.send((vec![0.0f32; 224 * LATENT_DIM], true, Some(0))).unwrap();
+    lat_tx4.send((vec![0.0f32; 224 * LATENT_DIM], true)).unwrap();
     drop(lat_tx4);
     let (pcm_tx4, pcm_rx4) = mpsc::sync_channel::<Result<Vec<f32>, TtsError>>(1);
     drop(pcm_rx4);
@@ -3352,7 +3150,7 @@ fn pipeline_lm_prefix_prefill_cache_reuses_same_channel_and_invalidates_on_chang
     let make_req = |caption: &str, depth: Option<usize>| MusicRequest {
         prompt: SongPrompt { caption: caption.into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 4.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 7, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: depth, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: depth, is_background: false,
     };
     let req_a = make_req("ambient piano channel A", None);
     let req_b = make_req("electronic bass channel B", None);
@@ -3546,7 +3344,6 @@ fn pipeline_resolves_custom_manifest_render_profiles_and_raw_overrides_win() {
         dit_steps: None,
         dit_cache: None,
         loop_depth: None,
-        initial_reference_latents: None,
         is_background: false,
     };
 
@@ -3759,7 +3556,7 @@ fn monolithic_fallback_rereads_thermal_before_flow_after_lm_escalation() {
     let req = MusicRequest {
         prompt: SongPrompt { caption: "thermal shift".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 7, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
     let _ = pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
     let calls = seen.lock().unwrap();
@@ -3965,7 +3762,7 @@ fn npu_vocoder_pipeline_holds_npu_lease_until_final_tail_and_warms_three_groups(
     let req = MusicRequest {
         prompt: SongPrompt { caption: "cool npu".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 1.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 3, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
 
     // 1. Warmup loads all 3 resident groups (lm, flow, dec).
@@ -4559,7 +4356,7 @@ fn resolve_segment_duration_ms_checks_capacity_backend_and_default() {
 }
 
 #[test]
-fn intra_song_ov16_redo8_736f_and_rolling_redo8_parity() {
+fn intra_song_ov16_redo8_736f_parity() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct ParitySg {
@@ -4622,7 +4419,7 @@ fn intra_song_ov16_redo8_736f_and_rolling_redo8_parity() {
     let req = MusicRequest {
         prompt: SongPrompt { caption: "ov16 736f".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 29.44, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 13, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
-        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
     };
     let s_tails = Arc::new(AtomicUsize::new(0));
     let m_tails = Arc::new(AtomicUsize::new(0));
@@ -4644,33 +4441,6 @@ fn intra_song_ov16_redo8_736f_and_rolling_redo8_parity() {
     assert_eq!(s_song.music_tokens, m_song.music_tokens);
     assert_eq!(s_song.latents, m_song.latents);
     assert_eq!(s_song.pcm_stereo, m_song.pcm_stereo);
-
-    // Rolling Latent with redo=8: ref_64 + 736f -> 3 windows (64->304, 288->544, 528->736).
-    let mut ref_64 = vec![0.0f32; 64 * LATENT_DIM];
-    for (i, v) in ref_64.iter_mut().enumerate() { *v = ((i % 11) as f32) * 0.01; }
-    let mut roll_req = req;
-    roll_req.initial_reference_latents = Some(ref_64);
-    let rs_tails = Arc::new(AtomicUsize::new(0));
-    let rm_tails = Arc::new(AtomicUsize::new(0));
-    let rs_pipe = AceMusicPipeline::with_backend_and_decoder(
-        assets.clone(), tmp.0.clone(), cfg.clone(),
-        Arc::new(ParityBe { health: Arc::new(AccelBackendHealth::new()), tail_calls: rs_tails.clone() }),
-        Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
-    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
-    let rm_pipe = AceMusicPipeline::with_backend_and_decoder(
-        assets, tmp.0.clone(), cfg,
-        Arc::new(ParityBe { health: Arc::new(AccelBackendHealth::new()), tail_calls: rm_tails.clone() }),
-        Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
-    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
-    rm_pipe.resident.lock().unwrap().dual_residency_enabled = false;
-    let rs_song = rs_pipe.generate_song(&roll_req, &CancelToken::new(), &mut |_| {}).unwrap();
-    let rm_song = rm_pipe.generate_song(&roll_req, &CancelToken::new(), &mut |_| {}).unwrap();
-    assert_eq!(rs_song.frames, 736);
-    assert_eq!((rs_tails.load(Ordering::SeqCst), rm_tails.load(Ordering::SeqCst)), (6, 6));
-    assert_eq!(rs_song.pcm_stereo.len(), (736 - 64) * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS);
-    assert_eq!(rs_song.music_tokens, rm_song.music_tokens);
-    assert_eq!(rs_song.latents, rm_song.latents);
-    assert_eq!(rs_song.pcm_stereo, rm_song.pcm_stereo);
 }
 
 #[test]
@@ -5012,7 +4782,7 @@ fn stateful_lm_early_eos_emits_final_reconciled_progress() {
 }
 
 #[test]
-fn sync_external_decoder_holds_lease_trims_skip_samples_and_cancels_cleanly() {
+fn sync_external_decoder_holds_lease_and_cancels_cleanly() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct SeqSg {
@@ -5141,10 +4911,8 @@ fn sync_external_decoder_holds_lease_trims_skip_samples_and_cancels_cleanly() {
         (pipe, events, dec_calls, npu_released, released_before_dec, ran_on_main)
     };
 
-    // 1. Sequential intra-song stream with rolling reference (tests skip_samples + lease hold).
+    // 1. Sequential intra-song stream holds lease until final vocoder tile completes.
     let (pipe, events, dec_calls, npu_released, released_before_dec, ran_on_main) = make_pipe();
-    let ref_frames = 20usize;
-    let ref_latents = vec![0.05f32; ref_frames * LATENT_DIM];
     let req = MusicRequest {
         prompt: SongPrompt {
             caption: "calm piano".into(), lyrics: "".into(),
@@ -5154,7 +4922,6 @@ fn sync_external_decoder_holds_lease_trims_skip_samples_and_cancels_cleanly() {
         seed: 11,
         sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None,
-        initial_reference_latents: Some(ref_latents),
         is_background: false,
     };
     let mut pcm = Vec::new();
@@ -5172,7 +4939,7 @@ fn sync_external_decoder_holds_lease_trims_skip_samples_and_cancels_cleanly() {
     hooks.on_decoder_mode_256 = Some(&mut on_mode);
     let info = pipe.generate_streaming(&req, &CancelToken::new(), &mut hooks).unwrap();
 
-    let expected_samples = (info.frames - ref_frames) * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS;
+    let expected_samples = info.frames * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS;
     assert_eq!(info.total_samples, expected_samples);
     assert_eq!(pcm.len(), expected_samples);
     assert!(dec_calls.load(Ordering::SeqCst) >= 2);
@@ -5325,7 +5092,7 @@ fn sync_external_decoder_monolithic_fallback_and_error_paths() {
             seed: 9,
             sample_params: SampleParams { temperature: 0.0, ..Default::default() },
             quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None,
-            initial_reference_latents: None, is_background: false,
+            is_background: false,
         };
         let mut pcm = Vec::new();
         let mut prog = Vec::new();
@@ -5448,7 +5215,7 @@ fn pipeline_rejects_mismatched_backend_before_opening_subgraphs() {
         seed: 1,
         sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None,
-        initial_reference_latents: None, is_background: false,
+        is_background: false,
     };
 
     for (cfg, be_id, be_tag) in [
@@ -5548,7 +5315,7 @@ fn serial_pipeline_fires_lyric_alignment_before_pcm_and_returns_none_without_ali
         },
         seed: 3, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None,
-        initial_reference_latents: None, is_background: false,
+        is_background: false,
     };
 
     // 1. Bundle without align_attn returns None and never fires on_lyric_alignment.
@@ -5602,72 +5369,7 @@ fn serial_pipeline_fires_lyric_alignment_before_pcm_and_returns_none_without_ali
     assert_eq!(ev.first().copied(), Some("align"), "alignment callback must fire before PCM finishes");
     assert!(ev.contains(&"pcm"));
 
-    // 3. Rolling reference (skip_frames = 20 on 50 tokens -> 30 emitted frames = 1200 ms) rebases timeline.
-    let ref_20 = vec![0.05f32; 20 * LATENT_DIM];
-    let roll_req = MusicRequest { initial_reference_latents: Some(ref_20), ..req.clone() };
-    let mut roll_cb: Option<LyricAlignmentTimeline> = None;
-    let mut on_roll_align = |tl: &LyricAlignmentTimeline| roll_cb = Some(tl.clone());
-    let mut roll_pcm = Vec::new();
-    let mut on_roll_pcm = |c: &[f32]| roll_pcm.extend_from_slice(c);
-    let mut noop_p3 = |_| {};
-    let info_roll = pipe_al.generate_streaming(
-        &roll_req, &CancelToken::new(),
-        &mut AceStreamHooks::new(&mut noop_p3, &mut on_roll_pcm).with_lyric_alignment(&mut on_roll_align),
-    ).unwrap();
-    let expected_roll_ms = ((info_roll.frames - 20) * 40) as u32;
-    assert_eq!(roll_pcm.len(), (info_roll.frames - 20) * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS);
-    let tl_roll = info_roll.lyric_alignment.unwrap();
-    assert_eq!(roll_cb.as_ref(), Some(&tl_roll));
-    assert_eq!(tl_roll.duration_ms, expected_roll_ms);
-    for l in tl_roll.lines.iter().filter(|l| l.sung) {
-        assert!(l.start_ms < l.end_ms && l.end_ms <= expected_roll_ms);
-        for w in &l.words {
-            assert!(l.start_ms <= w.start_ms && w.start_ms < w.end_ms && w.end_ms <= l.end_ms);
-        }
-    }
-
-    // 4. Oversized rolling reference (60f on 50f -> clamped skip_frames = 25 -> 1000 ms) matches PCM & rebases.
-    let ref_60 = vec![0.05f32; 60 * LATENT_DIM];
-    let clamp_req = MusicRequest { initial_reference_latents: Some(ref_60), ..req.clone() };
-    let mut noop_p4 = |_| {};
-    let mut clamp_pcm = Vec::new();
-    let mut on_clamp_pcm = |c: &[f32]| clamp_pcm.extend_from_slice(c);
-    let info_clamp = pipe_al.generate_streaming(
-        &clamp_req, &CancelToken::new(),
-        &mut AceStreamHooks::new(&mut noop_p4, &mut on_clamp_pcm),
-    ).unwrap();
-    assert_eq!(clamp_pcm.len(), (info_clamp.frames - 25) * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS);
-    assert_eq!(info_clamp.lyric_alignment.as_ref().unwrap().duration_ms, ((info_clamp.frames - 25) * 40) as u32);
-
-    // 5. Direct rebase helper check: clips boundary line, marks fully-skipped line unsung, zeroes confidence if all skipped.
-    let mut tl_clip = voice_align::lyric_align::LyricAlignmentTimeline {
-        duration_ms: 2000,
-        confidence: 0.85,
-        lines: vec![
-            voice_align::lyric_align::AlignedLyricLine {
-                line_index: 0, text: "early".into(), sung: true, start_ms: 100, end_ms: 400,
-                words: vec![voice_align::lyric_align::AlignedLyricWord { text: "early".into(), start_ms: 100, end_ms: 400 }],
-            },
-            voice_align::lyric_align::AlignedLyricLine {
-                line_index: 1, text: "split".into(), sung: true, start_ms: 800, end_ms: 1600,
-                words: vec![
-                    voice_align::lyric_align::AlignedLyricWord { text: "a".into(), start_ms: 800, end_ms: 1000 },
-                    voice_align::lyric_align::AlignedLyricWord { text: "b".into(), start_ms: 1000, end_ms: 1600 },
-                ],
-            },
-        ],
-    };
-    super::align::rebase_timeline_for_skip(&mut tl_clip, 25); // skip 1000 ms
-    assert_eq!(tl_clip.duration_ms, 1000);
-    assert!(!tl_clip.lines[0].sung && tl_clip.lines[0].words.is_empty());
-    assert!(tl_clip.lines[1].sung && (tl_clip.lines[1].start_ms, tl_clip.lines[1].end_ms) == (0, 600));
-    assert_eq!(tl_clip.lines[1].words.len(), 1);
-    assert_eq!((tl_clip.lines[1].words[0].text.as_str(), tl_clip.lines[1].words[0].start_ms, tl_clip.lines[1].words[0].end_ms), ("b", 0, 600));
-    super::align::rebase_timeline_for_skip(&mut tl_clip, 50); // skip past end
-    assert_eq!((tl_clip.duration_ms, tl_clip.confidence), (0, 0.0));
-    assert!(tl_clip.lines.iter().all(|l| !l.sung));
-
-    // 6. Cancel inside final ComposingLm progress callback MUST return Cancelled and NOT fire on_lyric_alignment.
+    // 3. Cancel inside final ComposingLm progress callback MUST return Cancelled and NOT fire on_lyric_alignment.
     let cancel_tok = CancelToken::new();
     let mut fired_after_cancel = false;
     let mut on_cancel_align = |_: &LyricAlignmentTimeline| { fired_after_cancel = true; };

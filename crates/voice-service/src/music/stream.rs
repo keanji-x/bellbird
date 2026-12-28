@@ -11,18 +11,16 @@ use voice_runtime::NpuLeaseGuard;
 use crate::ActiveStreamGuard;
 
 use super::{
-    f32_stereo_to_pcm16_le, normalize_lyrics_for_hash, normalized_rolling_session_id,
-    serialize_lyric_alignment_json, sha256_hex, AnchorNodeKind, BellbirdMusicProgress,
-    MusicRequestParams, MusicRunner, MusicStreamHooks, RollingAnchorStore, RollingLatentAnchor,
-    RollingLatentTail, MUSIC_CHANNEL_DEPTH, MUSIC_FLAG_DECODER_256,
-    MUSIC_FLAG_LYRIC_ALIGNMENT_READY, MUSIC_FLAG_NPU_RELEASED, MUSIC_FRAME_BYTES, MUSIC_STAGE_DONE,
-    ROLLING_LATENT_DIM,
+    f32_stereo_to_pcm16_le, normalize_lyrics_for_hash, serialize_lyric_alignment_json, sha256_hex,
+    BellbirdMusicProgress, MusicRequestParams, MusicRunner, MusicStreamHooks, MUSIC_CHANNEL_DEPTH,
+    MUSIC_FLAG_DECODER_256, MUSIC_FLAG_LYRIC_ALIGNMENT_READY, MUSIC_FLAG_NPU_RELEASED,
+    MUSIC_FRAME_BYTES, MUSIC_STAGE_DONE,
 };
 
 enum MusicStreamMsg {
     Pcm(Vec<u8>),
     Err(TtsError),
-    Eof(Option<RollingLatentAnchor>),
+    Eof,
 }
 
 struct MusicQueueState {
@@ -122,8 +120,6 @@ impl MusicStreamQueue {
 }
 
 struct WorkerRollbackGuard<'a> {
-    anchor_store: Option<&'a Arc<Mutex<RollingAnchorStore>>>,
-    my_seq: Option<u64>,
     queue: &'a Arc<MusicStreamQueue>,
     armed: bool,
 }
@@ -133,23 +129,15 @@ impl Drop for WorkerRollbackGuard<'_> {
         if !self.armed {
             return;
         }
-        if let (Some(store), Some(seq)) = (self.anchor_store, self.my_seq) {
-            if let Ok(mut guard) = store.lock() {
-                guard.rollback(seq);
-            }
-        }
         self.queue.mark_npu_released();
         self.queue.close_producer();
     }
 }
 
 struct MusicReaderState {
-    rolling_anchor: Option<Arc<Mutex<RollingAnchorStore>>>,
-    my_seq: Option<u64>,
     pending: Vec<u8>,
     pending_off: usize,
     finished: bool,
-    eof_committed: bool,
 }
 
 #[derive(Default)]
@@ -192,7 +180,6 @@ impl MusicStreamHandle {
         runner: Arc<dyn MusicRunner>,
         params: MusicRequestParams,
         cancel: CancelToken,
-        rolling_anchor: Option<Arc<Mutex<RollingAnchorStore>>>,
         lease: Option<NpuLeaseGuard>,
     ) -> Result<Self, TtsError> {
         let queue = Arc::new(MusicStreamQueue::new(MUSIC_CHANNEL_DEPTH));
@@ -201,42 +188,13 @@ impl MusicStreamHandle {
         let worker_progress_state = Arc::clone(&progress_state);
         let lyrics_sha256 = sha256_hex(normalize_lyrics_for_hash(&params.lyrics).as_bytes());
         let is_warmup = params.warmup_only;
-        let worker_anchor_arc = if is_warmup {
-            None
-        } else {
-            rolling_anchor.as_ref().map(Arc::clone)
-        };
         let worker_cancel = cancel.clone();
-        let active_sid = if is_warmup {
-            None
-        } else {
-            normalized_rolling_session_id(params.rolling_session_id.as_deref())
-                .map(str::to_owned)
-        };
-        let node_kind = if is_warmup {
-            AnchorNodeKind::Neutral
-        } else if active_sid.is_some() {
-            AnchorNodeKind::RollingSet
-        } else if !params.continue_rolling {
-            AnchorNodeKind::ClearOnEof
-        } else {
-            AnchorNodeKind::Neutral
-        };
-        let my_seq = worker_anchor_arc.as_ref().and_then(|store| {
-            store
-                .lock()
-                .ok()
-                .map(|mut g| g.register_stream(active_sid.clone(), cancel.clone(), node_kind))
-        });
 
-        let window_frames_hook = runner.window_frames();
         let worker = std::thread::Builder::new()
             .name("bellbird-music".into())
             .spawn(move || {
-                // Guarantees rollback + queue close even if the runner panics.
+                // Guarantees queue close even if the runner panics.
                 let mut rollback_guard = WorkerRollbackGuard {
-                    anchor_store: worker_anchor_arc.as_ref(),
-                    my_seq,
                     queue: &worker_queue,
                     armed: true,
                 };
@@ -251,7 +209,7 @@ impl MusicStreamHandle {
                                 }
                             }
                             worker_queue.mark_npu_released();
-                            worker_queue.push_terminal(MusicStreamMsg::Eof(None));
+                            worker_queue.push_terminal(MusicStreamMsg::Eof);
                             rollback_guard.armed = false;
                         }
                         Ok(_) => {
@@ -267,13 +225,6 @@ impl MusicStreamHandle {
                     }
                     return;
                 }
-                let mut resolve_reference = || -> Option<Vec<f32>> {
-                    if !params.continue_rolling {
-                        return None;
-                    }
-                    let (store, seq) = (worker_anchor_arc.as_ref()?, my_seq?);
-                    store.lock().ok()?.resolve_reference(seq)
-                };
                 let mut on_progress = |stage: u8, current: u32, total: u32| {
                     if let Ok(mut guard) = worker_progress_state.lock() {
                         guard.progress.stage = stage;
@@ -308,34 +259,7 @@ impl MusicStreamHandle {
                         }
                     }
                 };
-                let mut on_npu_released = |latents: &[f32]| {
-                    if worker_cancel.is_cancelled() {
-                        return;
-                    }
-                    // Publish speculative Pending / PendingClear BEFORE setting NPU_RELEASED flag
-                    // or unblocking bounded GPU backpressure so any waiter sees the boundary atomically.
-                    if let (Some(store), Some(seq)) = (worker_anchor_arc.as_ref(), my_seq) {
-                        if let Some(sid) = active_sid.as_deref() {
-                            if let Some(tail) = RollingLatentTail::from_full_latents(
-                                latents,
-                                latents.len() / ROLLING_LATENT_DIM,
-                                window_frames_hook,
-                            ) {
-                                let candidate = RollingLatentAnchor {
-                                    session_id: sid.to_owned(),
-                                    latents: tail.latents,
-                                    frames: tail.frames,
-                                };
-                                if let Ok(mut guard) = store.lock() {
-                                    guard.publish_pending(seq, candidate);
-                                }
-                            }
-                        } else if node_kind == AnchorNodeKind::ClearOnEof {
-                            if let Ok(mut guard) = store.lock() {
-                                guard.publish_pending_clear(seq);
-                            }
-                        }
-                    }
+                let mut on_npu_released = |_latents: &[f32]| {
                     if !worker_cancel.is_cancelled() {
                         if let Ok(mut guard) = worker_progress_state.lock() {
                             guard.progress.flags |= MUSIC_FLAG_NPU_RELEASED;
@@ -373,22 +297,12 @@ impl MusicStreamHandle {
                         }
                     };
                 let mut hooks = MusicStreamHooks::new(&mut on_progress, &mut on_pcm_f32)
-                    .with_deferred_ref(&mut resolve_reference)
                     .with_npu_released(&mut on_npu_released)
                     .with_decoder_mode_256(&mut on_decoder_mode_256)
                     .with_lyric_alignment(&mut on_lyric_alignment);
                 let res = runner.run_streaming(&params, &worker_cancel, &mut hooks);
                 match res {
-                    Ok(tail_opt) if !worker_cancel.is_cancelled() => {
-                        let candidate = match (active_sid.as_ref(), tail_opt) {
-                            (Some(sid), Some(tail)) => Some(RollingLatentAnchor {
-                                session_id: sid.clone(),
-                                latents: tail.latents,
-                                frames: tail.frames,
-                            })
-                            .filter(RollingLatentAnchor::is_valid),
-                            _ => None,
-                        };
+                    Ok(()) if !worker_cancel.is_cancelled() => {
                         if let Ok(mut guard) = worker_progress_state.lock() {
                             guard.progress.stage = MUSIC_STAGE_DONE;
                             if guard.progress.total > 0 {
@@ -396,49 +310,29 @@ impl MusicStreamHandle {
                             }
                         }
                         worker_queue.mark_npu_released();
-                        worker_queue.push_terminal(MusicStreamMsg::Eof(candidate));
+                        worker_queue.push_terminal(MusicStreamMsg::Eof);
                         rollback_guard.armed = false;
                     }
-                    Ok(_) => {
-                        if let (Some(store), Some(seq)) = (worker_anchor_arc.as_ref(), my_seq) {
-                            if let Ok(mut guard) = store.lock() {
-                                guard.rollback(seq);
-                            }
-                        }
+                    Ok(()) => {
                         worker_queue.mark_npu_released();
                         worker_queue.push_terminal(MusicStreamMsg::Err(TtsError::Cancelled));
                         rollback_guard.armed = false;
                     }
                     Err(err) => {
-                        if let (Some(store), Some(seq)) = (worker_anchor_arc.as_ref(), my_seq) {
-                            if let Ok(mut guard) = store.lock() {
-                                guard.rollback(seq);
-                            }
-                        }
                         worker_queue.mark_npu_released();
                         worker_queue.push_terminal(MusicStreamMsg::Err(err));
                         rollback_guard.armed = false;
                     }
                 }
             })
-            .map_err(|e| {
-                if let (Some(store), Some(seq)) = (rolling_anchor.as_ref(), my_seq) {
-                    if let Ok(mut guard) = store.lock() {
-                        guard.rollback(seq);
-                    }
-                }
-                TtsError::Internal(format!("spawn music worker failed: {e}"))
-            })?;
+            .map_err(|e| TtsError::Internal(format!("spawn music worker failed: {e}")))?;
 
         Ok(Self {
             queue,
             reader: Mutex::new(MusicReaderState {
-                rolling_anchor: if is_warmup { None } else { rolling_anchor },
-                my_seq,
                 pending: Vec::new(),
                 pending_off: 0,
                 finished: false,
-                eof_committed: false,
             }),
             cancel,
             progress_state,
@@ -450,17 +344,6 @@ impl MusicStreamHandle {
 
     pub(crate) fn set_active_stream_guard(&mut self, guard: ActiveStreamGuard) {
         self._active_guard = Some(guard);
-    }
-
-    fn rollback_if_uncommitted(&self, reader: &MusicReaderState) {
-        if reader.eof_committed {
-            return;
-        }
-        if let (Some(store), Some(seq)) = (reader.rolling_anchor.as_ref(), reader.my_seq) {
-            if let Ok(mut guard) = store.lock() {
-                guard.rollback(seq);
-            }
-        }
     }
 
     pub fn progress(&self) -> BellbirdMusicProgress {
@@ -505,7 +388,6 @@ impl MusicStreamHandle {
         }
         if self.cancel.is_cancelled() {
             reader.finished = true;
-            self.rollback_if_uncommitted(&reader);
             return Err(TtsError::Cancelled);
         }
         let max_bytes = (out_buf.len() / MUSIC_FRAME_BYTES) * MUSIC_FRAME_BYTES;
@@ -538,7 +420,6 @@ impl MusicStreamHandle {
                 Some(MusicStreamMsg::Pcm(chunk)) => {
                     if self.cancel.is_cancelled() {
                         reader.finished = true;
-                        self.rollback_if_uncommitted(&reader);
                         return Err(TtsError::Cancelled);
                     }
                     reader.pending = chunk;
@@ -546,30 +427,17 @@ impl MusicStreamHandle {
                 }
                 Some(MusicStreamMsg::Err(err)) => {
                     reader.finished = true;
-                    self.rollback_if_uncommitted(&reader);
                     return Err(err);
                 }
-                Some(MusicStreamMsg::Eof(tail_candidate)) => {
+                Some(MusicStreamMsg::Eof) => {
                     reader.finished = true;
                     if self.cancel.is_cancelled() {
-                        self.rollback_if_uncommitted(&reader);
                         return Err(TtsError::Cancelled);
                     }
-                    // Commit rolling anchor mutation strictly upon clean EOF consumption,
-                    // re-checking cancellation atomically under the store lock.
-                    if let (Some(store), Some(seq)) =
-                        (reader.rolling_anchor.as_ref(), reader.my_seq)
-                    {
-                        if let Ok(mut guard) = store.lock() {
-                            guard.commit_eof(seq, tail_candidate, &self.cancel)?;
-                        }
-                    }
-                    reader.eof_committed = true;
                     return Ok(None);
                 }
                 None => {
                     reader.finished = true;
-                    self.rollback_if_uncommitted(&reader);
                     return Err(if self.cancel.is_cancelled() {
                         TtsError::Cancelled
                     } else {
@@ -581,7 +449,6 @@ impl MusicStreamHandle {
 
         if self.cancel.is_cancelled() {
             reader.finished = true;
-            self.rollback_if_uncommitted(&reader);
             return Err(TtsError::Cancelled);
         }
         let bytes_written = u32::try_from(written).unwrap_or(u32::MAX);
@@ -598,9 +465,6 @@ impl Drop for MusicStreamHandle {
         self.queue.close_reader();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
-        }
-        if let Ok(reader) = self.reader.lock() {
-            self.rollback_if_uncommitted(&reader);
         }
         // Release the NPU lease strictly before `_active_guard` drops so a concurrent
         // `unload_model`/`reset_default_engine` observing `active_streams == 0` never sees

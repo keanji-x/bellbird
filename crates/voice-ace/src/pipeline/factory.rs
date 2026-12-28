@@ -18,7 +18,6 @@ use crate::pipeline::{
 };
 use crate::vk_decoder::VK_ACE_MODE_FP32;
 
-pub type DeferredRefFn<'a> = &'a mut dyn FnMut() -> Option<Vec<f32>>;
 pub type LatentsCallback<'a> = &'a mut dyn FnMut(&[f32]);
 
 /// Streaming callbacks passed to [`AceMusicRunner::generate_streaming`] and
@@ -26,7 +25,6 @@ pub type LatentsCallback<'a> = &'a mut dyn FnMut(&[f32]);
 pub struct AceStreamHooks<'a> {
     pub on_progress: &'a mut dyn FnMut(MusicProgress),
     pub on_pcm_chunk: LatentsCallback<'a>,
-    pub resolve_reference: Option<DeferredRefFn<'a>>,
     pub on_npu_released: Option<LatentsCallback<'a>>,
     pub on_decoder_mode_256: Option<&'a mut dyn FnMut(bool)>,
     pub on_lyric_alignment: Option<&'a mut dyn FnMut(&voice_align::lyric_align::LyricAlignmentTimeline)>,
@@ -40,19 +38,10 @@ impl<'a> AceStreamHooks<'a> {
         Self {
             on_progress,
             on_pcm_chunk,
-            resolve_reference: None,
             on_npu_released: None,
             on_decoder_mode_256: None,
             on_lyric_alignment: None,
         }
-    }
-
-    pub fn with_deferred_ref(
-        mut self,
-        resolve_reference: &'a mut dyn FnMut() -> Option<Vec<f32>>,
-    ) -> Self {
-        self.resolve_reference = Some(resolve_reference);
-        self
     }
 
     pub fn with_npu_released(mut self, on_npu_released: &'a mut dyn FnMut(&[f32])) -> Self {
@@ -98,10 +87,6 @@ pub trait AceMusicRunner: Send + Sync {
         "ace-flash"
     }
 
-    fn window_frames(&self) -> Option<usize> {
-        None
-    }
-
     fn decoder_supports_256(&self) -> bool {
         false
     }
@@ -135,10 +120,6 @@ impl AceMusicRunner for AceMusicPipeline {
 
     fn warmup(&self, req: &MusicRequest, cancel: &CancelToken) -> Result<(), TtsError> {
         AceMusicPipeline::warmup(self, req, cancel)
-    }
-
-    fn window_frames(&self) -> Option<usize> {
-        Some(self.config().frames)
     }
 
     fn decoder_supports_256(&self) -> bool {

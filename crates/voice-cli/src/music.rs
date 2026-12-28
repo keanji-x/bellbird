@@ -353,8 +353,6 @@ fn parse_args(args: &[String]) -> Result<MusicCliArgs, String> {
             dit_steps: None,
             dit_cache: None,
             loop_depth: None,
-            continue_rolling: false,
-            rolling_session_id: None,
             warmup_only: false,
             is_background: false,
         };
