@@ -55,6 +55,8 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   AppLanguageController? _languageController;
   bool _modelsOpenedDuringDeferral = false;
   bool _retryingCrashLoop = false;
+  bool _dependenciesReady = false;
+  bool _didInitialModelUpdateCheck = false;
   int _musicActivateSeq = 0;
   bool _musicActivationLoaded = false;
   bool _musicOnboardingDismissed = false;
@@ -133,6 +135,19 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       stopIfChanged: true,
       notify: false,
     );
+    _dependenciesReady = true;
+    _maybeCheckModelUpdates();
+  }
+
+  void _maybeCheckModelUpdates({bool fromSettings = false}) {
+    if (!mounted || !_dependenciesReady) return;
+    if (!_ctrl.engineStatus.ready || _ctrl.engineStatus.isCrashLoopDeferred) {
+      return;
+    }
+    if (!fromSettings && _didInitialModelUpdateCheck) return;
+    _didInitialModelUpdateCheck = true;
+    final source = AppStrings.of(context).isZh ? 'cn' : 'intl';
+    unawaited(_modelStore.checkForModelUpdates(source: source));
   }
 
   void _onControllerChanged() {
@@ -171,6 +186,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     if (isMusic) {
       _syncMusicAppearanceIfActive();
     }
+    _maybeCheckModelUpdates();
     if (mounted) setState(() {});
   }
 
@@ -504,6 +520,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
 
   Future<ReadingSettingsAction?> _showSettingsSheet() async {
     if (!mounted || _ctrl.modelSwitching || _modelStore.switching) return null;
+    _maybeCheckModelUpdates(fromSettings: true);
     final action = await showReadingSettings(
       context: context,
       palette: _ctrl.currentVoice.palette,
@@ -513,6 +530,9 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       systemTtsEligible: _ctrl.capabilities.systemTtsEligible,
       showImportPoster: _ctrl.capabilities.modality == ModelModality.music,
       engineStatus: _ctrl.engineStatus,
+      hasModelUpdates: _modelStore.hasAvailableUpdates,
+      modelUpdatesListenable: _modelStore,
+      resolveHasModelUpdates: () => _modelStore.hasAvailableUpdates,
       languageController: _effectiveLanguageController,
       onSelectLanguage: _ctrl.selectAppLanguage,
     );

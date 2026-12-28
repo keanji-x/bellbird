@@ -693,6 +693,18 @@ abstract class AppLocalizations {
   /// **'Model downloaded'**
   String get modelDownloadSuccessSnack;
 
+  /// No description provided for @modelUpdateAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Update'**
+  String get modelUpdateAction;
+
+  /// No description provided for @modelUpdateSuccessSnack.
+  ///
+  /// In en, this message translates to:
+  /// **'Model updated'**
+  String get modelUpdateSuccessSnack;
+
   /// No description provided for @modelDownloadFailedSnack.
   ///
   /// In en, this message translates to:
@@ -896,6 +908,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Switch, download, or import local models'**
   String get settingsModelsSubtitle;
+
+  /// No description provided for @settingsModelsUpdateAvailable.
+  ///
+  /// In en, this message translates to:
+  /// **'Update'**
+  String get settingsModelsUpdateAvailable;
 
   /// No description provided for @settingsBenchmarkTitle.
   ///

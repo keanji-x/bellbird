@@ -334,6 +334,12 @@ class AppLocalizationsEn extends AppLocalizations {
   String get modelDownloadSuccessSnack => 'Model downloaded';
 
   @override
+  String get modelUpdateAction => 'Update';
+
+  @override
+  String get modelUpdateSuccessSnack => 'Model updated';
+
+  @override
   String get modelDownloadFailedSnack =>
       'Download failed. Retry or switch source.';
 
@@ -455,6 +461,9 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get settingsModelsSubtitle =>
       'Switch, download, or import local models';
+
+  @override
+  String get settingsModelsUpdateAvailable => 'Update';
 
   @override
   String get settingsBenchmarkTitle => 'Benchmark';

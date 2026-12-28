@@ -42,6 +42,7 @@ typedef RequestModelSwitchCallback = void Function({
 String formatModelFeedbackMessage(ModelFeedback feedback, AppStrings s) =>
     switch (feedback.kind) {
       ModelFeedbackKind.downloadSuccess => s.modelDownloadSuccessSnack,
+      ModelFeedbackKind.updateSuccess => s.modelUpdateSuccessSnack,
       ModelFeedbackKind.selectedRestart => s.modelSelectedRestartSnack,
       ModelFeedbackKind.savedNeedsRestart => s.modelSavedNeedsRestartSnack,
       ModelFeedbackKind.selectedActive => s.modelSelectedActiveSnack,
@@ -471,10 +472,17 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
                               Divider(height: 1, thickness: 0.8, color: hairline),
                             ],
                           ],
-                          if (widget.onboarding || c.manageShowAcquire) ...[
+                          if (widget.onboarding ||
+                              c.manageShowAcquire ||
+                              (c.hasAnyCachedAvailableUpdates &&
+                                  c.isChipSupported)) ...[
                             const SizedBox(height: 24),
                             ModelSourceSelector(
-                              source: c.source,
+                              source: widget.onboarding || c.manageShowAcquire
+                                  ? c.source
+                                  : c.effectiveOnlineSource,
+                              showLocalOption:
+                                  widget.onboarding || c.manageShowAcquire,
                               disabled:
                                   c.downloading || c.importing || c.switching,
                               pal: pal,
@@ -648,6 +656,20 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
               : (isSelected && c.engineStatus.ready
                     ? s.modelPendingRestartTag
                     : s.modelInstalledTag);
+      final update = c.availableUpdateForInstalledItem(item);
+      final updateSize =
+          update != null ? formatModelSize(update.target.sizeBytes) : '';
+      final updateMeta = update == null
+          ? null
+          : [update.remoteVersion, if (updateSize.isNotEmpty) updateSize]
+                .join(' · ');
+      final canUpdate =
+          update != null &&
+          c.source != ModelSource.local &&
+          !c.downloading &&
+          !c.importing &&
+          !c.switching &&
+          c.isChipSupported;
       rows.add(
         ModelInstalledRow(
           rowKey: Key('installed_model_row_${item.fileName}'),
@@ -655,6 +677,9 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
               ? const Key('model_bench_trigger')
               : Key('model_bench_trigger_${item.fileName}'),
           deleteButtonKey: Key('delete_model_btn_${item.fileName}'),
+          updateButtonKey: update != null
+              ? Key('update_model_btn_${item.fileName}')
+              : null,
           title: _installedDisplayName(item, s),
           subtitle: subtitle,
           sizeLabel: formatModelSize(item.sizeBytes),
@@ -676,6 +701,14 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
                     initialRecord: bench,
                     initialTargetLocalFileStamp: item.localFileStamp,
                   )
+              : null,
+          updateActionLabel: update != null ? s.modelUpdateAction : null,
+          updateMetaLabel: updateMeta,
+          onUpdateTap: canUpdate
+              ? () {
+                  HapticFeedback.selectionClick();
+                  unawaited(c.updateInstalledModel(item));
+                }
               : null,
           deleteTooltip: s.modelDeleteTooltip,
           onDeleteTap: (c.downloading || c.importing || c.switching)

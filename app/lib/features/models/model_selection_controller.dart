@@ -9,44 +9,18 @@ import 'model_identity.dart';
 import '../../core/platform/voice_models.dart';
 import '../../core/platform/tts_platform_channel.dart';
 import 'model_store_controller.dart';
+import 'model_update.dart';
 
 export 'model_store_controller.dart'
     show ActiveModelTransfer, ModelFeedback, ModelFeedbackKind, ModelStoreController;
+export 'model_update.dart'
+    show InstalledModelUpdate, resolveCatalogTargetForDevice;
 
 /// Download/import source tab selected on `ModelSelectionPage`.
 enum ModelSource { cn, intl, local }
 
 const String _modelScopeCnResolveBase =
     'https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/';
-
-/// Resolves the best downloadable catalog target for [guide].
-///
-/// - Qualcomm devices with a non-empty `hexagonArch` strictly match
-///   `entry.targets[hexagonArch]` and never fall back to `litert_npu`.
-/// - Non-Qualcomm devices eligible for LiteRT (`guide.isLiteRtEligible`) match
-///   `entry.targets['litert_npu']`.
-@visibleForTesting
-ModelTargetArtifact? resolveCatalogTargetForDevice(
-  ModelCatalogEntry? entry,
-  DeviceModelGuideInfo guide,
-) {
-  if (entry == null) return null;
-  final arch = guide.hexagonArch.trim();
-  final artifact = arch.isNotEmpty
-      ? entry.targets[arch]
-      : (guide.isLiteRtEligible ? entry.targets['litert_npu'] : null);
-  if (artifact == null) return null;
-  if (artifact.requiresFp16 == true &&
-      guide.nativeFp16.trim().toLowerCase() == 'unsupported') {
-    return null;
-  }
-  if (artifact.minVtcmMb > 0 &&
-      (guide.physicalVtcmMb == 0 ||
-          guide.physicalVtcmMb < artifact.minVtcmMb)) {
-    return null;
-  }
-  return artifact;
-}
 
 /// Thin view controller for `ModelSelectionPage`.
 ///
@@ -115,10 +89,10 @@ class ModelSelectionController extends ChangeNotifier {
 
   ModelCatalog _bundledCatalog = ModelCatalog.bundled;
   ModelCatalog _catalog = ModelCatalog.bundled;
-  final Map<ModelSource, ModelCatalog> _remoteCatalogBySource = {};
   String _selectedModelId = '';
   String? _selectedLocalFileName;
   ModelSource _source = ModelSource.cn;
+  ModelSource _lastOnlineSource = ModelSource.cn;
   bool _sourceExplicitlyChosen = false;
   bool _catalogRefreshed = false;
   int _catalogReqGen = 0;
@@ -143,6 +117,8 @@ class ModelSelectionController extends ChangeNotifier {
   String get selectedModelId => _selectedModelId;
   String? get selectedLocalFileName => _selectedLocalFileName;
   ModelSource get source => _source;
+  ModelSource get effectiveOnlineSource =>
+      _source == ModelSource.local ? _lastOnlineSource : _source;
   bool get importing => _store.importing;
   ModelDownloadStage? get importStage {
     final t = _store.activeTransfer;
@@ -224,16 +200,25 @@ class ModelSelectionController extends ChangeNotifier {
     _notify();
   }
 
+  void _exitAcquireMode() {
+    _manageShowAcquire = false;
+    if (!onboarding && _source == ModelSource.local) {
+      _source = _lastOnlineSource;
+      _catalog = _fallbackCatalogForSource(_source);
+    }
+  }
+
   void _onStoreFeedback(ModelFeedback feedback) {
     if (_disposed) return;
     if (!onboarding &&
         (feedback.activatedModel ||
             feedback.kind == ModelFeedbackKind.downloadSuccess ||
+            feedback.kind == ModelFeedbackKind.updateSuccess ||
             feedback.kind == ModelFeedbackKind.importSuccess ||
             ((feedback.kind == ModelFeedbackKind.selectedRestart ||
                     feedback.kind == ModelFeedbackKind.savedNeedsRestart) &&
                 feedback.fromTransfer))) {
-      _manageShowAcquire = false;
+      _exitAcquireMode();
       _notify();
     }
     onFeedback?.call(feedback);
@@ -333,14 +318,23 @@ class ModelSelectionController extends ChangeNotifier {
     _store.updateEngineStatus(nextStatus);
   }
 
+  ModelCatalog _fallbackCatalogForSource(ModelSource source) {
+    if (source == ModelSource.local) return _bundledCatalog;
+    final sourceKey = source == ModelSource.cn ? 'cn' : 'intl';
+    return _store.cachedRemoteCatalog(sourceKey) ?? _bundledCatalog;
+  }
+
   /// Syncs the locale-derived default download source from
   /// `didChangeDependencies`.
   void syncAutoSource(ModelSource autoSource) {
     if (!_sourceExplicitlyChosen) {
       final changed = _source != autoSource;
       _source = autoSource;
+      if (autoSource != ModelSource.local) {
+        _lastOnlineSource = autoSource;
+      }
       if (_catalogRefreshed && changed) {
-        _applyCatalog(_remoteCatalogBySource[_source] ?? _bundledCatalog);
+        _applyCatalog(_fallbackCatalogForSource(_source));
         unawaited(_refreshRemoteCatalog());
         return;
       }
@@ -362,17 +356,19 @@ class ModelSelectionController extends ChangeNotifier {
 
   void selectSource(ModelSource next) {
     if (_source == next || _disposed) return;
-    final fallbackCatalog = next == ModelSource.local
-        ? _bundledCatalog
-        : (_remoteCatalogBySource[next] ?? _bundledCatalog);
+    final fallbackCatalog = _fallbackCatalogForSource(next);
     _source = next;
+    if (next != ModelSource.local) {
+      _lastOnlineSource = next;
+    }
     _sourceExplicitlyChosen = true;
     _catalog = fallbackCatalog;
     _syncSelectionWithVisibleCatalog();
     notifyListeners();
     if (next == ModelSource.local) {
-      // Invalidate any in-flight remote catalog response.
+      // Invalidate any in-flight remote catalog response across controllers.
       _catalogReqGen++;
+      _store.invalidateRemoteCatalogFetches();
     } else {
       unawaited(_refreshRemoteCatalog());
     }
@@ -418,7 +414,11 @@ class ModelSelectionController extends ChangeNotifier {
     final parsed = await ModelCatalog.ensureBundledLoaded();
     if (_disposed) return;
     _bundledCatalog = parsed;
-    if (!_remoteCatalogBySource.containsKey(_source)) {
+    if (_source == ModelSource.local ||
+        _store.cachedRemoteCatalog(
+              _source == ModelSource.cn ? 'cn' : 'intl',
+            ) ==
+            null) {
       _applyCatalog(parsed);
     }
   }
@@ -426,6 +426,7 @@ class ModelSelectionController extends ChangeNotifier {
   Future<void> _refreshRemoteCatalog() async {
     if (_source == ModelSource.local) {
       _catalogReqGen++;
+      _store.invalidateRemoteCatalogFetches();
       return;
     }
     final currentStore = _store;
@@ -435,7 +436,10 @@ class ModelSelectionController extends ChangeNotifier {
     final targetSource = _source;
     final gen = ++_catalogReqGen;
     final sourceKey = targetSource == ModelSource.cn ? 'cn' : 'intl';
-    final raw = await currentBridge.fetchModelCatalog(source: sourceKey);
+    final parsed = await currentStore.fetchRemoteCatalog(
+      source: sourceKey,
+      force: true,
+    );
     if (_disposed ||
         storeGen != _storeGen ||
         bridgeGen != _bridgeGen ||
@@ -444,18 +448,13 @@ class ModelSelectionController extends ChangeNotifier {
         !identical(_store.bridge, currentBridge)) {
       return;
     }
-    if (raw == null) {
-      // Never bleed a previous source's remote catalog into a failed source.
-      _applyCatalog(_remoteCatalogBySource[targetSource] ?? _bundledCatalog);
-      return;
-    }
-    final parsed = ModelCatalog.tryParseJson(raw);
     if (parsed != null) {
-      _remoteCatalogBySource[targetSource] = parsed;
-      ModelCatalog.updateActive(parsed, isRemote: true);
       _applyCatalog(parsed);
     } else {
-      _applyCatalog(_remoteCatalogBySource[targetSource] ?? _bundledCatalog);
+      // Never bleed a previous source's remote catalog into a failed source.
+      _applyCatalog(
+        currentStore.cachedRemoteCatalog(sourceKey) ?? _bundledCatalog,
+      );
     }
   }
 
@@ -546,7 +545,7 @@ class ModelSelectionController extends ChangeNotifier {
     if (available.isEmpty) {
       _selectedModelId = '';
       if (!onboarding) {
-        _manageShowAcquire = false;
+        _exitAcquireMode();
       }
     } else if (!available.any((m) => m.id == _selectedModelId)) {
       _selectedModelId = available.first.id;
@@ -565,6 +564,98 @@ class ModelSelectionController extends ChangeNotifier {
 
   ModelTargetArtifact? targetForDevice(ModelCatalogEntry? entry) =>
       resolveCatalogTargetForDevice(entry, guide);
+
+  /// Returns an available update for [item] against the page's current catalog.
+  InstalledModelUpdate? availableUpdateForInstalledItem(
+    InstalledLocalModel item,
+  ) => resolveAvailableModelUpdate(
+    item: item,
+    catalog: _catalog,
+    guide: guide,
+  );
+
+  /// True when any installed model has a newer compatible update in [_catalog].
+  bool get hasAvailableUpdates {
+    for (final item in installedLocal) {
+      if (availableUpdateForInstalledItem(item) != null) return true;
+    }
+    return false;
+  }
+
+  /// True when the active catalog OR any cached online source catalog (`cn` /
+  /// `intl`) has an available update for currently installed models.
+  ///
+  /// Keeps the online source selector visible after switching to a mirror that
+  /// is offline or has no newer artifact so the user can switch back freely.
+  bool get hasAnyCachedAvailableUpdates {
+    if (hasAvailableUpdates) return true;
+    for (final sourceKey in const ['cn', 'intl']) {
+      final cached = _store.cachedRemoteCatalog(sourceKey);
+      if (cached == null) continue;
+      for (final item in installedLocal) {
+        if (resolveAvailableModelUpdate(
+              item: item,
+              catalog: cached,
+              guide: guide,
+            ) !=
+            null) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /// Downloads and installs a verified update for an installed `.bbpack` model.
+  ///
+  /// Enforces the same app-version and source gates as fresh downloads.
+  /// Active models (or any install when the engine is not ready) hot-reload;
+  /// inactive models update on disk without interrupting playback.
+  Future<void> updateInstalledModel(InstalledLocalModel item) async {
+    if (_source == ModelSource.local ||
+        _store.hasActiveTransfer ||
+        _store.switching ||
+        !isChipSupported) {
+      return;
+    }
+    final update = availableUpdateForInstalledItem(item);
+    if (update == null) return;
+    final target = update.target;
+    if (guide.appVersionCode <= 0 || isAppVersionUnknown(target)) {
+      _store.emitFeedback(
+        const ModelFeedback(ModelFeedbackKind.versionUnknown),
+      );
+      return;
+    }
+    if (isTargetAppUpdateRequired(target)) {
+      _store.emitFeedback(
+        const ModelFeedback(ModelFeedbackKind.updateRequired),
+      );
+      return;
+    }
+    final url = resolveTargetDownloadUrl(target, _source);
+    if (url == null) {
+      _store.emitFeedback(
+        const ModelFeedback(ModelFeedbackKind.sourceUnpublished),
+      );
+      return;
+    }
+    final activePackId = parseBbpackPackId(engineStatus.modelSourceKey);
+    final isTargetActive =
+        item.matchesActiveEngine(engineStatus) ||
+        (item.packId != null &&
+            item.packId!.isNotEmpty &&
+            activePackId == item.packId);
+    await _store.downloadModel(
+      url: url,
+      fileName: target.fileName,
+      expectedSha256: target.sha256,
+      expectedBytes: target.sizeBytes,
+      origin: _origin,
+      activate: isTargetActive || !engineStatus.ready,
+      isUpdate: true,
+    );
+  }
 
   bool isTargetAppUpdateRequired(ModelTargetArtifact? target) {
     if (target == null) return false;

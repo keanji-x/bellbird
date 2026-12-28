@@ -320,6 +320,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get modelDownloadSuccessSnack => '模型下载完成';
 
   @override
+  String get modelUpdateAction => '更新';
+
+  @override
+  String get modelUpdateSuccessSnack => '模型已更新';
+
+  @override
   String get modelDownloadFailedSnack => '下载失败，请稍后重试或切换来源';
 
   @override
@@ -432,6 +438,9 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get settingsModelsSubtitle => '切换、下载或导入本地模型';
+
+  @override
+  String get settingsModelsUpdateAvailable => '有更新';
 
   @override
   String get settingsBenchmarkTitle => '不服跑个分';
