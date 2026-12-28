@@ -1162,31 +1162,49 @@ class MusicWave3SessionTest {
 
     @Test
     fun seekablePcmBufferSupports110sAppendSeekAndSnapshot() {
-        assertEquals(120, SeekablePcmBuffer.DEFAULT_SECONDS)
-        assertEquals(23_040_000, SeekablePcmBuffer.DEFAULT_CAPACITY_BYTES)
+        assertEquals(260, SeekablePcmBuffer.DEFAULT_SECONDS)
+        assertEquals(49_920_000, SeekablePcmBuffer.DEFAULT_CAPACITY_BYTES)
         assertEquals(256 * 1024, SeekablePcmBuffer.INITIAL_CAPACITY)
 
         val buf = SeekablePcmBuffer()
-        assertEquals(120_000L, buf.capacityMs())
+        assertEquals(260_000L, buf.capacityMs())
 
         val bytesPerSec = 48_000 * 4
         val oneSec = ByteArray(bytesPerSec) { (it % 127).toByte() }
-        // Tag the 100s mark uniquely to verify frame-aligned seeking near the end.
-        for (s in 0 until 110) {
+        // Tag the 154s mark uniquely to verify frame-aligned seeking beyond 120s (e.g. cap=4096 154.24s).
+        for (s in 0 until 156) {
             oneSec[0] = (s and 0x7F).toByte()
             assertEquals(bytesPerSec, buf.append(oneSec))
         }
-        assertEquals(110_000L, buf.bufferedMs())
-        val seekOffset = buf.seekToMs(100_000L)
-        assertEquals(100 * bytesPerSec, seekOffset)
+        assertFalse(buf.hasOverflowed())
+        assertEquals(156_000L, buf.bufferedMs())
+        val seekOffset = buf.seekToMs(154_000L)
+        assertEquals(154 * bytesPerSec, seekOffset)
         val probe = ByteArray(16)
         assertEquals(16, buf.readAt(seekOffset, probe))
-        assertEquals(100.toByte(), probe[0])
+        assertEquals((154 and 0x7F).toByte(), probe[0])
 
         val snap = buf.snapshotBytes()
-        assertEquals(110 * bytesPerSec, snap.size)
-        assertEquals(109.toByte(), snap[109 * bytesPerSec])
+        assertEquals(156 * bytesPerSec, snap.size)
+        assertEquals((155 and 0x7F).toByte(), snap[155 * bytesPerSec])
         assertEquals(48, buf.waveformPeaks().size)
+
+        // Overflow fails closed: truncated buffers must never be marked complete or archived.
+        val tiny = GenerationGuardedSeekBuffer(SeekablePcmBuffer(capacityBytes = 1024))
+        assertTrue(tiny.resetForGeneration(playGen = 1L, currentPlayGen = 1L, segmentId = "seg_ov"))
+        assertTrue(tiny.appendForGeneration(1L, 1L, "seg_ov", ByteArray(1536) { 1 }))
+        assertFalse(tiny.markCompleteForGeneration(1L, 1L, "seg_ov"))
+        assertEquals(0, tiny.snapshotBytesForSegment("seg_ov").size)
+        assertEquals(0, tiny.snapshotCompleteBytesForSegment(1L, 1L, "seg_ov").size)
+
+        // Late append overflowing an already-completed buffer must invalidate completion too.
+        val late = GenerationGuardedSeekBuffer(SeekablePcmBuffer(capacityBytes = 8))
+        assertTrue(late.resetForGeneration(playGen = 2L, currentPlayGen = 2L, segmentId = "seg_late", initialPcm = ByteArray(4) { 1 }))
+        assertTrue(late.isCompleteForGeneration(2L, 2L, "seg_late"))
+        assertTrue(late.appendForGeneration(2L, 2L, "seg_late", ByteArray(8) { 2 }))
+        assertFalse(late.isCompleteForGeneration(2L, 2L, "seg_late"))
+        assertEquals(0, late.snapshotBytesForSegment("seg_late").size)
+        assertEquals(0, late.snapshotCompleteBytesForSegment(2L, 2L, "seg_late").size)
     }
 
     @Test

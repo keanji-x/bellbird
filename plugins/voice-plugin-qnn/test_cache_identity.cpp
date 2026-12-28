@@ -530,14 +530,16 @@ int main() {
             kv_dir, fp, "qnn", "qnn:v79", "voxcpm2.base_lm.p0", ctx_name, "", &err, &parsed_kv));
         assert(parsed_kv == 0u);
 
-        // 7b. Explicit `lm_max_seq: 512` -> succeeds with out_manifest_lm_max_seq == 512.
-        write_manifest(",\"lm_max_seq\":512");
-        assert(voice_qnn::verify_precompiled_bundle_manifest(
-            kv_dir, fp, "qnn", "qnn:v79", "voxcpm2.base_lm.p0", ctx_name, "", &err, &parsed_kv));
-        assert(parsed_kv == 512u);
+        // 7b. Explicit `lm_max_seq` values up to physical model capacity (24576) succeed.
+        for (const size_t valid_kv : {512u, 6144u, 24576u}) {
+            write_manifest(",\"lm_max_seq\":" + std::to_string(valid_kv));
+            assert(voice_qnn::verify_precompiled_bundle_manifest(
+                kv_dir, fp, "qnn", "qnn:v79", "voxcpm2.base_lm.p0", ctx_name, "", &err, &parsed_kv));
+            assert(parsed_kv == valid_kv);
+        }
 
         // 7c. Out-of-range or non-integer `lm_max_seq` MUST be rejected!
-        for (const char* bad : {",\"lm_max_seq\":32", ",\"lm_max_seq\":99999", ",\"lm_max_seq\":\"512\""}) {
+        for (const char* bad : {",\"lm_max_seq\":32", ",\"lm_max_seq\":24577", ",\"lm_max_seq\":99999", ",\"lm_max_seq\":\"512\""}) {
             write_manifest(bad);
             err.clear();
             assert(!voice_qnn::verify_precompiled_bundle_manifest(

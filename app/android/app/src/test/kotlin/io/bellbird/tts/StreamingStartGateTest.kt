@@ -2090,12 +2090,15 @@ class StreamingStartGateTest {
         // maxCapMs clamps downward but never below alignedDurationMs.
         assertEquals(60_000L, parseStartGateBudgetDurationMs(req, 48_640L, wasClampedDown = false, maxCapMs = 60_000L))
         assertEquals(48_640L, parseStartGateBudgetDurationMs(req, 48_640L, wasClampedDown = false, maxCapMs = 30_000L))
+        // Extended model capabilities > 120s preserve EOS headroom up to maxCapMs (protocol guard 600s).
+        val longReq = """{"caption":"jpop","duration_secs":115.84,"max_duration_secs":144.64}"""
+        assertEquals(144_640L, parseStartGateBudgetDurationMs(longReq, 115_840L, wasClampedDown = false, maxCapMs = 154_240L))
         // Malformed, duplicate, non-numeric, out-of-range, or <= alignedDurationMs fail closed.
         for (bad in listOf(
             """{"caption":"lofi","duration_secs":48.64}""",
             """{"caption":"lofi","duration_secs":48.64,"max_duration_secs":48.64}""",
             """{"caption":"lofi","duration_secs":48.64,"max_duration_secs":40.0}""",
-            """{"caption":"lofi","duration_secs":48.64,"max_duration_secs":120.1}""",
+            """{"caption":"lofi","duration_secs":48.64,"max_duration_secs":600.1}""",
             """{"caption":"lofi","duration_secs":48.64,"max_duration_secs":"77.44"}""",
             """{"caption":"lofi","duration_secs":48.64,"max_duration_secs":null}""",
             """{"caption":"lofi","duration_secs":48.64,"max_duration_secs":77.44,"max_duration_secs":77.44}""",

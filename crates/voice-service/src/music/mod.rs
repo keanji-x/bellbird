@@ -10,6 +10,15 @@ pub const MUSIC_SAMPLE_RATE: u32 = 48_000;
 pub const MUSIC_CHANNELS: u16 = 2;
 pub const MUSIC_FRAME_BYTES: usize = 4; // 2 channels * 2 bytes (PCM16 LE)
 pub const MAX_MUSIC_REQUEST_JSON_BYTES: usize = 64 * 1024;
+/// Protocol-level song duration safety envelope (actual per-model limit is derived dynamically
+/// from the loaded bundle's capacity via `AceMusicCapabilities`).
+pub const MIN_MUSIC_DURATION_SECS: f32 = 2.0;
+pub const MAX_MUSIC_DURATION_SECS: f32 = 600.0;
+#[cfg(feature = "ace")]
+const _: () = {
+    assert!(MIN_MUSIC_DURATION_SECS == voice_ace::frontend::MIN_SONG_DURATION_SECS);
+    assert!(MAX_MUSIC_DURATION_SECS == voice_ace::frontend::MAX_SONG_DURATION_SECS);
+};
 pub const MAX_DIT_STEPS: usize = 64;
 pub const MUSIC_CHANNEL_DEPTH: usize = 8;
 pub const SELF_CHECK_CAPTION: &str =
@@ -214,16 +223,21 @@ impl MusicRequestParams {
         if self.caption.trim().is_empty() {
             return Err(TtsError::InvalidArgument("caption must not be empty".into()));
         }
-        if !self.duration_secs.is_finite() || !(2.0..=120.0).contains(&self.duration_secs) {
+        if !self.duration_secs.is_finite()
+            || !(MIN_MUSIC_DURATION_SECS..=MAX_MUSIC_DURATION_SECS).contains(&self.duration_secs)
+        {
             return Err(TtsError::InvalidArgument(format!(
-                "duration_secs {} must be finite and within [2.0, 120.0]",
+                "duration_secs {} must be finite and within [{MIN_MUSIC_DURATION_SECS}, {MAX_MUSIC_DURATION_SECS}]",
                 self.duration_secs
             )));
         }
         if let Some(m) = self.max_duration_secs {
-            if !m.is_finite() || !(2.0..=120.0).contains(&m) || m < self.duration_secs {
+            if !m.is_finite()
+                || !(MIN_MUSIC_DURATION_SECS..=MAX_MUSIC_DURATION_SECS).contains(&m)
+                || m < self.duration_secs
+            {
                 return Err(TtsError::InvalidArgument(format!(
-                    "max_duration_secs {m} must be finite, within [2.0, 120.0], and >= duration_secs {}",
+                    "max_duration_secs {m} must be finite, within [{MIN_MUSIC_DURATION_SECS}, {MAX_MUSIC_DURATION_SECS}], and >= duration_secs {}",
                     self.duration_secs
                 )));
             }

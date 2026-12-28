@@ -57,8 +57,8 @@ using bellbird_perf::perf_emit;
 using bellbird_perf::perf_enabled;
 
 inline constexpr size_t   kDefaultLmMaxSeq = 256u;
-inline constexpr size_t   kMinLmMaxSeq     = 64u;
-inline constexpr size_t   kMaxLmMaxSeq     = 4096u;
+inline constexpr size_t   kMinLmMaxSeq     = voice_qnn::kMinManifestLmMaxSeq;
+inline constexpr size_t   kMaxLmMaxSeq     = voice_qnn::kMaxManifestLmMaxSeq;
 inline constexpr float    kLmMaskNeg       = -100.0f;
 inline constexpr uint32_t kMaxBatch        = 4u;
 inline constexpr size_t   kLastErrorCap    = 512u;

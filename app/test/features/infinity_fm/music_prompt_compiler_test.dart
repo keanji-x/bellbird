@@ -392,7 +392,7 @@ void main() {
       for (final len in [1, 15, 25, 55, 65, 110, 150, 165, 210, 260, 350]) {
         final p = MusicPromptCompiler.compile(stationId: 'lofi_piano', baseCaption: 'warm piano', bpm: 96, seed: 7, lyrics: _cjk(len), capabilities: _aceV7);
         expect(legalBoundaries, contains(p.durationSecs), reason: 'len=$len');
-        expect(p.durationSecs, inInclusiveRange(29.44, 106.24));
+        expect(p.durationSecs, inInclusiveRange(29.44, _aceV7.maxDurationMs / 1000.0));
         expect(p.durationSecs, greaterThanOrEqualTo(prev), reason: 'len=$len');
         prev = p.durationSecs;
       }
@@ -473,12 +473,25 @@ void main() {
       final warmupJson = jsonDecode(vocal48.toRequestJson(warmupOnly: true)) as Map<String, dynamic>;
       expect(warmupJson, isNot(contains('max_duration_secs')));
 
-      // Near/at vocal cap omits max_duration_secs when snapped ceiling adds no headroom.
-      final vocal106 = MusicPromptCompiler.compile(
+      // Near/at model max omits max_duration_secs when snapped ceiling adds no headroom.
+      final vocalAtMax = MusicPromptCompiler.compile(
         stationId: 'lofi_piano', baseCaption: 'warm piano', bpm: 84, seed: 42,
-        lyrics: rawLyrics, capabilities: instCap, durationSecsOverride: 106.24,
+        lyrics: rawLyrics, capabilities: instCap, durationSecsOverride: 115.84,
       );
-      expect(vocal106.maxDurationSecs, isNull);
+      expect(vocalAtMax.maxDurationSecs, isNull);
+
+      // Short-capacity model (cap=1152 -> 39.04s) still preserves natural EOS headroom above 29.44s.
+      const cap1152 = MusicCapabilities(
+        capacity: 1152, windowFrames: 256, windowOverlapFrames: 16, windowStrideFrames: 240,
+        recommendedSegmentMs: 28160, maxDurationMs: 39040, promptMaxTokens: 256,
+        lyricsMaxTokens: 384, textBudgetTokens: 510, usesNpuDecoder: false, supportsIntraSongStreaming: true,
+      );
+      final vocalShortCap = MusicPromptCompiler.compile(
+        stationId: 'lofi_piano', baseCaption: 'warm piano', bpm: 84, seed: 42,
+        lyrics: rawLyrics, capabilities: cap1152,
+      );
+      expect(vocalShortCap.durationSecs, 29.44);
+      expect(vocalShortCap.maxDurationSecs, 39.04);
 
       // Smaller device maxDurationMs clamps vocal ceiling cleanly to window boundary.
       const cap60 = MusicCapabilities(
@@ -495,6 +508,27 @@ void main() {
         stationId: 'lofi_piano', baseCaption: 'warm piano', bpm: 84, seed: 42,
         lyrics: rawLyrics, capabilities: instCap, durationSecsOverride: 48.64,
       ), isTrue);
+
+      // Larger model capabilities (> 120s, e.g. cap=6144 -> 231.04s) scale dynamically without a 120s hardcode.
+      const cap6144 = MusicCapabilities(
+        capacity: 6144, windowFrames: 256, windowOverlapFrames: 16, windowStrideFrames: 240,
+        recommendedSegmentMs: 29440, maxDurationMs: 231040, promptMaxTokens: 256,
+        lyricsMaxTokens: 768, textBudgetTokens: 1022, usesNpuDecoder: true, supportsIntraSongStreaming: true,
+      );
+      final longOverride = MusicPromptCompiler.compile(
+        stationId: 'city_pop', baseCaption: 'j-pop', bpm: 126, seed: 7,
+        capabilities: cap6144, durationSecsOverride: 192.64,
+      );
+      expect(longOverride.durationSecs, 192.64);
+      final longVocal = MusicPromptCompiler.compile(
+        stationId: 'city_pop', baseCaption: 'j-pop', bpm: 100, seed: 7,
+        lyrics: _cjk(260), capabilities: cap6144,
+      );
+      expect(longVocal.durationSecs, greaterThan(120.0));
+      expect(longVocal.durationSecs, lessThanOrEqualTo(231.04));
+      expect(longVocal.maxDurationSecs, isNotNull);
+      expect(longVocal.maxDurationSecs!, greaterThan(longVocal.durationSecs));
+      expect(longVocal.maxDurationSecs!, lessThanOrEqualTo(231.04));
     });
   });
 }

@@ -270,10 +270,10 @@ class MusicEndlessSchedulerTest {
                 smallCapRoot.deleteRecursively()
             }
 
-            // Default MAX_CACHED_TRACKS constant is 24.
+            // Default MAX_CACHED_TRACKS constant is 24; MAX_STAGED_WAV_BYTES supports >2m tracks up to 48 MiB.
             assertEquals(24, MusicSessionCache.MAX_CACHED_TRACKS)
             assertEquals(10_000L, MusicSessionCache.MIN_CACHED_DURATION_MS)
-            assertEquals(24L * 1024L * 1024L, MusicSessionCache.MAX_STAGED_WAV_BYTES)
+            assertEquals(48L * 1024L * 1024L, MusicSessionCache.MAX_STAGED_WAV_BYTES)
         } finally {
             cacheRoot.deleteRecursively()
             favRoot.deleteRecursively()

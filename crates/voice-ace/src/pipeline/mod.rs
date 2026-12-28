@@ -44,8 +44,10 @@ use gpu_gate::{run_gpu_decode_worker, LatentStreamMsg, PrioritizedDecoder};
 use residency::{NpuGroupSlot, NpuStageGate, PipelineReentrantGuard, ResidentNpuGroups};
 use text_cache::{choose_flow_group, TextCondCache, TEXT_COND_CACHE_CAP};
 
-const MAX_REQUEST_DURATION_FRAMES: usize = 3_000;
-const MIN_REQUEST_DURATION_FRAMES: usize = 50;
+use crate::frontend::{
+    duration_secs_to_frames, MAX_PROTOCOL_DURATION_FRAMES, MAX_SONG_DURATION_SECS,
+    MIN_REQUEST_DURATION_FRAMES, MIN_SONG_DURATION_SECS,
+};
 
 /// Read-only capability descriptor derived dynamically from [`AceConfig`] and the active backend.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -302,12 +304,7 @@ impl AceMusicPipeline {
     pub fn capabilities(&self) -> AceMusicCapabilities {
         let overlap = flow::window_overlap(self.cfg.frames);
         let stride = self.cfg.frames.saturating_sub(overlap);
-        let max_frames = self
-            .cfg
-            .capacity
-            .min(self.cfg.frames.saturating_mul(16))
-            .max(self.cfg.frames)
-            .min(MAX_REQUEST_DURATION_FRAMES);
+        let max_frames = self.cfg.max_audio_frames();
         let probe = SongPrompt {
             caption: "a".to_string(),
             lyrics: String::new(),
@@ -398,37 +395,34 @@ impl AceMusicPipeline {
 
     /// Resolve the aligned or capacity-safe clamped segment duration in ms for a specific [`SongPrompt`].
     ///
-    /// - Returns `0` when `prompt.duration_secs` is outside `[2.0, 120.0]` or non-finite, when an
-    ///   explicit non-default request already fits unmodified, or when even `2.0 s` cannot fit.
+    /// - Returns `0` when `prompt.duration_secs` is outside `[MIN_SONG_DURATION_SECS, MAX_SONG_DURATION_SECS]`
+    ///   or non-finite, when an explicit non-default request already fits unmodified, or when even `2.0 s` cannot fit.
     /// - For the default radio duration (`28.16 s` within `1e-4`): returns `29_440` (`736f`) when
     ///   `self.uses_npu_decoder() && self.cfg.frames == 256` and `736f` fits; `28_160` (`704f`) when
     ///   `704f` fits; otherwise clamps downward to the largest fitting duration (or `0`).
-    /// - For any other explicit duration in `[2.0, 120.0]`: returns `0` if it already fits, or
+    /// - For any other explicit duration within the protocol envelope: returns `0` if it already fits, or
     ///   clamps downward to the largest valid window-aligned duration `>= 50` frames that fits.
     pub fn resolve_segment_duration_ms(&self, prompt: &SongPrompt) -> u32 {
-        if !prompt.duration_secs.is_finite() || !(2.0..=120.0).contains(&prompt.duration_secs) {
+        if !prompt.duration_secs.is_finite()
+            || !(MIN_SONG_DURATION_SECS..=MAX_SONG_DURATION_SECS).contains(&prompt.duration_secs)
+        {
             return 0;
         }
         if let Some(m) = prompt.max_duration_secs {
-            if !m.is_finite() || m < prompt.duration_secs || m > 120.0 {
+            if !m.is_finite() || m < prompt.duration_secs || m > MAX_SONG_DURATION_SECS {
                 return 0;
             }
         }
         let mut base = prompt.clone();
         base.max_duration_secs = None;
-        let max_frames = self
-            .cfg
-            .capacity
-            .min(self.cfg.frames.saturating_mul(16))
-            .max(self.cfg.frames);
+        let max_frames = self.cfg.max_audio_frames();
         let overlap = flow::window_overlap(self.cfg.frames);
         let is_default_radio = (base.duration_secs - 28.16f32).abs() <= 1e-4;
-        let requested_frames = ((base.duration_secs as f64 * 25.0) + 1e-4)
-            .floor()
-            .clamp(
-                MIN_REQUEST_DURATION_FRAMES as f64,
-                MAX_REQUEST_DURATION_FRAMES as f64,
-            ) as usize;
+        let requested_frames = duration_secs_to_frames(
+            base.duration_secs,
+            MIN_REQUEST_DURATION_FRAMES,
+            MAX_PROTOCOL_DURATION_FRAMES,
+        );
         if is_default_radio {
             if self.uses_npu_decoder()
                 && self.cfg.frames == 256
@@ -499,8 +493,7 @@ impl AceMusicPipeline {
             .capacity
             .saturating_sub(min_probe.lm_prefix_ids.len())
             .min(requested_frames)
-            .min(max_frames)
-            .min(MAX_REQUEST_DURATION_FRAMES);
+            .min(max_frames);
         self.first_fitting_duration_ms(&base, avail, max_frames, overlap)
     }
 
@@ -697,7 +690,7 @@ impl AceMusicPipeline {
         let npu_guard = self.npu_gate.acquire(cancel)?;
         let cfg = self.effective_config(req)?;
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-        let max_frames = cfg.capacity.min(cfg.frames.saturating_mul(16)).max(cfg.frames);
+        let max_frames = cfg.max_audio_frames();
         let prepared = prepare_song(&req.prompt, self.assets.tokenizer(), self.assets.special_tokens(), &cfg, max_frames)?;
         let text_perf = select_text_perf_hint();
         let (lm_perf, flow_perf) = select_stage_perf_hints(true, self.current_thermal());

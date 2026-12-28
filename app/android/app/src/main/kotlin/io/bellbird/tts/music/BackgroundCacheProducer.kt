@@ -398,6 +398,17 @@ internal class BackgroundCacheProducer(
         if (isStale()) return null
         if (init == null) return "MUSIC_ENGINE_NOT_READY"
         val maxPcmBytes = (MusicSessionCache.MAX_STAGED_WAV_BYTES - StereoWavWriter.HEADER_BYTES).toInt()
+        val budgetDurationMs = parseStartGateBudgetDurationMs(
+            init.first.requestJson,
+            init.first.estimatedDurationMs,
+            wasClampedDown = false,
+        )
+        val estimatedBudgetPcmBytes =
+            budgetDurationMs * (StereoCrossfadeMixer.SAMPLE_RATE.toLong() / 1000L) *
+                StereoCrossfadeMixer.FRAME_BYTES.toLong()
+        if (budgetDurationMs > 0L && estimatedBudgetPcmBytes > maxPcmBytes.toLong()) {
+            return "ASSET_TOO_LARGE"
+        }
         var timedOut = false; var overflowed = false
         val streamErr = PlaybackAdmission.npu.withReleasablePermit(
             enabled = EngineBridge.isHtpActiveIfInitialized(), cancelled = isStale, onTimeout = { timedOut = true },
@@ -459,7 +470,7 @@ internal class BackgroundCacheProducer(
                         npuHandoff.markReleased()
                     },
                     onChunk = { n, _, _, _ ->
-                        if (pcmOut.size() + n > maxPcmBytes) { overflowed = true; job.cancelled.set(true); tokenSlot.cancel() }
+                        if (pcmOut.size() + n > maxPcmBytes) { overflowed = true; tokenSlot.cancel() }
                         else { directBuf.position(0); directBuf.get(tmp, 0, n); pcmOut.write(tmp, 0, n) }
                     },
                     onEof = { _, _ -> }, onError = {},

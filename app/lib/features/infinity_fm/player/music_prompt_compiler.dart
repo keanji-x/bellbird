@@ -113,6 +113,11 @@ class MusicPromptCompiler {
   const MusicPromptCompiler._();
 
   static const double framesPerSecond = 25.0;
+  /// Protocol-level duration safety envelope (matching Rust `voice-ace` / `voice-service`).
+  static const double protocolMinDurationSecs = 2.0;
+  static const double protocolMaxDurationSecs = 600.0;
+  /// Conservative fallback ceiling used ONLY when dynamic [MusicCapabilities] are unavailable.
+  static const double defaultFallbackMaxDurationSecs = 120.0;
   static const int defaultWindowFrames = 256;
   static const int defaultWindowStrideFrames = 240;
   static const double defaultInstrumentalDurationSecs = 28.16;
@@ -122,6 +127,27 @@ class MusicPromptCompiler {
   static const double defaultMaxVocalDurationSecs = 106.24;
   /// Headroom added to vocal requests (`3 × 240f` windows) so LM can emit natural EOS.
   static const double defaultVocalEosHeadroomSecs = 28.8;
+
+  /// Dynamic maximum duration derived from loaded model [capabilities] (bounded only by the
+  /// protocol envelope `[protocolMinDurationSecs, protocolMaxDurationSecs]`), falling back to
+  /// [defaultFallbackMaxDurationSecs] when capabilities have not been queried yet.
+  static double effectiveMaxDurationSecs(MusicCapabilities? capabilities) {
+    if (capabilities != null && capabilities.maxDurationMs > 0) {
+      return (capabilities.maxDurationMs / 1000.0)
+          .clamp(protocolMinDurationSecs, protocolMaxDurationSecs);
+    }
+    return defaultFallbackMaxDurationSecs;
+  }
+
+  /// Dynamic vocal ceiling: trusts the engine-reported [capabilities.maxDurationMs] when loaded
+  /// (the engine's per-prompt resolver enforces exact prefix + audio capacity), falling back to
+  /// [defaultMaxVocalDurationSecs] when capabilities are unavailable.
+  static double effectiveVocalMaxDurationSecs(MusicCapabilities? capabilities) {
+    if (capabilities != null && capabilities.maxDurationMs > 0) {
+      return effectiveMaxDurationSecs(capabilities);
+    }
+    return defaultMaxVocalDurationSecs;
+  }
   static const int defaultPromptMaxTokens = 256;
   static const int defaultLyricsMaxTokens = 384;
   static const int defaultTextBudgetTokens = 510;
@@ -427,9 +453,7 @@ class MusicPromptCompiler {
         capabilities.windowStrideFrames > 0;
     final winF = hasGeom ? capabilities.windowFrames : defaultWindowFrames;
     final strF = hasGeom ? capabilities.windowStrideFrames : defaultWindowStrideFrames;
-    final maxSecs = (capabilities != null && capabilities.maxDurationMs > 0)
-        ? math.min(defaultMaxVocalDurationSecs, capabilities.maxDurationMs / 1000.0)
-        : defaultMaxVocalDurationSecs;
+    final maxSecs = effectiveVocalMaxDurationSecs(capabilities);
     final recSecs = (capabilities != null && capabilities.recommendedSegmentMs > 0)
         ? capabilities.recommendedSegmentMs / 1000.0
         : (winF == defaultWindowFrames && strF == defaultWindowStrideFrames
@@ -489,10 +513,8 @@ class MusicPromptCompiler {
     final analysis = _analyzeLyrics(normLyrics);
     final isVocal = analysis.hasVocalText;
     final compiledLyrics = isVocal ? normLyrics : '';
-    final maxAllowedSecs =
-        (capabilities != null && capabilities.maxDurationMs > 0)
-        ? (capabilities.maxDurationMs / 1000.0).clamp(2.0, 120.0)
-        : 120.0;
+    final maxAllowedSecs = effectiveMaxDurationSecs(capabilities);
+    final vocalMaxSecs = effectiveVocalMaxDurationSecs(capabilities);
     final winF = (capabilities != null && capabilities.windowFrames > 0)
         ? capabilities.windowFrames
         : defaultWindowFrames;
@@ -500,7 +522,7 @@ class MusicPromptCompiler {
         ? capabilities.windowStrideFrames
         : defaultWindowStrideFrames;
     final durationSecs = (durationSecsOverride != null && durationSecsOverride.isFinite)
-        ? durationSecsOverride.clamp(2.0, maxAllowedSecs)
+        ? durationSecsOverride.clamp(protocolMinDurationSecs, maxAllowedSecs)
         : isVocal
         ? estimateVocalDurationSecs(
             rawLyrics: compiledLyrics,
@@ -530,7 +552,7 @@ class MusicPromptCompiler {
     if (isVocal) {
       final vocalCeilingCap = math.max(
         durationSecs,
-        math.min(defaultMaxVocalDurationSecs, maxAllowedSecs),
+        math.min(vocalMaxSecs, maxAllowedSecs),
       );
       final snapped = _snapToWindowSecs(
         math.min(vocalCeilingCap, durationSecs + defaultVocalEosHeadroomSecs),

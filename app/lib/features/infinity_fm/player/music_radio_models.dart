@@ -494,7 +494,10 @@ class MusicTuneConfig {
     return trimmed.isNotEmpty ? trimmed : station.keyscale;
   }
 
-  double get effectiveDurationSecs => durationSecs.clamp(2.0, 120.0);
+  double get effectiveDurationSecs => durationSecs.clamp(
+    MusicPromptCompiler.protocolMinDurationSecs,
+    MusicPromptCompiler.protocolMaxDurationSecs,
+  );
 
   bool get hasCustomCaption => customCaption.trim().isNotEmpty;
   bool get hasCustomLyrics =>

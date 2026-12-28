@@ -76,7 +76,7 @@ fn request_json_validation_and_pcm_conversion() {
     assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":28.16,"max_duration_secs":29.0}"#).is_ok());
     assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":67.84,"max_duration_secs":67.84}"#).is_ok());
     assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":48.64,"max_duration_secs":48.64}"#).is_ok());
-    for bad_max in ["48.63", "1.9", "120.1", "-5.0", "null_bad"] {
+    for bad_max in ["48.63", "1.9", "600.1", "-5.0", "null_bad"] {
         if bad_max == "null_bad" {
             assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":48.64,"max_duration_secs":"77.44"}"#).is_err());
         } else {
@@ -97,7 +97,9 @@ fn request_json_validation_and_pcm_conversion() {
     assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":10.0,"bpm":0}"#).is_err());
     assert!(parse_music_request_json(r#"{"caption":"  ","duration_secs":10.0}"#).is_err());
     assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":1.9}"#).is_err());
-    assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":120.1}"#).is_err());
+    assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":231.04,"max_duration_secs":240.0}"#).is_ok());
+    assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":600.0}"#).is_ok());
+    assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":600.1}"#).is_err());
     assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":10.0,"dit_steps":0}"#).is_err());
     assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":10.0,"dit_steps":65}"#).is_err());
     assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":10.0,"dit_steps":1}"#).is_ok());

@@ -125,7 +125,7 @@ internal fun resolveAlignedRequestDuration(
     return sb.toString() to resolvedDurationMs
 }
 
-private const val MAX_REQUEST_DURATION_SECS = 120.0
+private const val MAX_REQUEST_DURATION_SECS = 600.0
 
 /**
  * Parses top-level `"max_duration_secs"` to compute the conservative duration budget

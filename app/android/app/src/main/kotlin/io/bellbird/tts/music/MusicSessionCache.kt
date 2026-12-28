@@ -232,7 +232,7 @@ internal class MusicSessionCache(
         const val MAX_PINNED_ASSETS = 6
         const val MAX_TOTAL_BYTES = 140L * 1024L * 1024L
         const val MIN_CACHED_DURATION_MS = 10_000L
-        const val MAX_STAGED_WAV_BYTES = 24L * 1024L * 1024L
+        const val MAX_STAGED_WAV_BYTES = 48L * 1024L * 1024L
         const val SESSION_FILE_NAME = "session.json"
         const val SESSION_BACKUP_FILE_NAME = "$SESSION_FILE_NAME.bak"
         private const val MAX_SESSION_JSON_BYTES = 128 * 1024
