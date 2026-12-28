@@ -134,14 +134,12 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     required String expectedSha256,
     int? expectedBytes,
     int? requestId,
-    bool activate = true,
   }) => _modelStore.downloadModel(
     url: url,
     fileName: fileName,
     expectedSha256: expectedSha256,
     expectedBytes: expectedBytes,
     requestId: requestId,
-    activate: activate,
   );
   @override
   Future<ModelDownloadProgress?> getActiveModelDownload() =>

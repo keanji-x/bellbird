@@ -668,6 +668,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
           c.source != ModelSource.local &&
           !c.downloading &&
           !c.importing &&
+          !c.finalizingTransfer &&
           !c.switching &&
           c.isChipSupported;
       rows.add(

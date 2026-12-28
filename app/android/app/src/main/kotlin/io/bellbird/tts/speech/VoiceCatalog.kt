@@ -281,18 +281,6 @@ internal class ModelSwitchCoordinator(
             }
             action()
         }
-
-    fun <T> runIfLatestOrForced(
-        requestSeq: Long,
-        force: () -> Boolean,
-        onSuperseded: () -> T,
-        action: () -> T,
-    ): T = synchronized(lock) {
-        if (!force() && seq.get() != requestSeq) {
-            return@synchronized onSuperseded()
-        }
-        action()
-    }
 }
 
 internal fun isLocalQttsTargetActive(
