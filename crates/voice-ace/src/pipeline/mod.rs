@@ -16,7 +16,6 @@ mod text_cache;
 mod tests;
 
 pub use factory::{AceLoadedModel, AceModelFactory, AceMusicRunner, AceStreamHooks};
-pub use text_cache::resolve_effective_reference;
 
 use std::{
     path::{Path, PathBuf},
@@ -45,7 +44,6 @@ use gpu_gate::{run_gpu_decode_worker, LatentStreamMsg, PrioritizedDecoder};
 use residency::{NpuGroupSlot, NpuStageGate, PipelineReentrantGuard, ResidentNpuGroups};
 use text_cache::{choose_flow_group, TextCondCache, TEXT_COND_CACHE_CAP};
 
-pub const ROLLING_REDO_FRAMES: usize = 16;
 const MAX_REQUEST_DURATION_FRAMES: usize = 3_000;
 const MIN_REQUEST_DURATION_FRAMES: usize = 50;
 
@@ -119,7 +117,6 @@ pub struct MusicRequest {
     pub prompt: SongPrompt, pub seed: u64, pub sample_params: SampleParams,
     pub quality_profile: Option<flow::QualityProfile>,
     pub dit_steps: Option<usize>, pub dit_cache: Option<u32>, pub loop_depth: Option<usize>,
-    pub initial_reference_latents: Option<Vec<f32>>,
     pub is_background: bool,
 }
 
@@ -715,7 +712,7 @@ impl AceMusicPipeline {
             music::shard_ids()
         };
         let (_use_short_dit, flow_shards, _flow_frames, _dit_seq, _eff_text_budget) =
-            choose_flow_group(&cfg, prepared.prompt_ids.len(), prepared.lyrics_ids.len(), None, None);
+            choose_flow_group(&cfg, prepared.prompt_ids.len(), prepared.lyrics_ids.len(), None);
         let flow_shard_refs = flow_shards.as_refs();
 
         self.ensure_resident_slot(&cfg, NpuGroupSlot::Lm, lm_ids, lm_perf, true, cancel)?;

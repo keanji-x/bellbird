@@ -1,5 +1,4 @@
 use super::*;
-use crate::audio::ACE_SAMPLES_PER_LATENT;
 use crate::config::{
     NpuDecoderFrontMeta, NpuDecoderMicroKernelMeta, NpuDecoderPreMeta, NpuDecoderSnakeInputMeta,
     NpuDecoderStripMeta, NpuDecoderTailMeta,
@@ -140,7 +139,7 @@ fn npu_vocoder_handles_cancel_nonfinite_retired_v5_and_empty_finalization() {
     // Non-finite tail output rejected.
     let mut nan_runner = ZeroMicroRunner::new(meta.clone());
     nan_runner.nan_on_tail = true;
-    let mut dec = NpuAceDecoder::new_with_structural_validation(meta.clone(), 0).unwrap();
+    let mut dec = NpuAceDecoder::new_with_structural_validation(meta.clone()).unwrap();
     assert!(dec
         .push_finalized_latents(&nan_runner, &latents, true, &CancelToken::new(), &mut |_| {})
         .is_err());
@@ -149,7 +148,7 @@ fn npu_vocoder_handles_cancel_nonfinite_retired_v5_and_empty_finalization() {
     let tok = CancelToken::new();
     let mut c_runner = ZeroMicroRunner::new(meta.clone());
     c_runner.cancel_after_pre = Some(tok.clone());
-    let mut dec_c = NpuAceDecoder::new_with_structural_validation(meta.clone(), 0).unwrap();
+    let mut dec_c = NpuAceDecoder::new_with_structural_validation(meta.clone()).unwrap();
     let mut got = 0usize;
     let err = dec_c
         .push_finalized_latents(&c_runner, &latents, true, &tok, &mut |c| got += c.len())
@@ -159,7 +158,7 @@ fn npu_vocoder_handles_cancel_nonfinite_retired_v5_and_empty_finalization() {
 
     // Empty finalization rejected.
     let runner = ZeroMicroRunner::new(meta.clone());
-    let mut dec_e = NpuAceDecoder::new_with_structural_validation(meta.clone(), 0).unwrap();
+    let mut dec_e = NpuAceDecoder::new_with_structural_validation(meta.clone()).unwrap();
     assert!(dec_e
         .push_finalized_latents(&runner, &[], true, &CancelToken::new(), &mut |_| {})
         .is_err());
@@ -168,16 +167,16 @@ fn npu_vocoder_handles_cancel_nonfinite_retired_v5_and_empty_finalization() {
     let mut retired_v5 = meta.clone();
     retired_v5.tail.micro_kernel = None;
     assert!(matches!(
-        NpuAceDecoder::new_with_structural_validation(retired_v5.clone(), 0),
+        NpuAceDecoder::new_with_structural_validation(retired_v5.clone()),
         Err(TtsError::InvalidModel(_))
     ));
-    assert!(matches!(NpuAceDecoder::new(retired_v5, 0), Err(TtsError::InvalidModel(_))));
+    assert!(matches!(NpuAceDecoder::new(retired_v5), Err(TtsError::InvalidModel(_))));
 
     // Aggregate scratch-buffer cap fails closed before allocating.
     let mut huge = meta;
     huge.front.output_shape[1] = 4096;
     huge.tail.stft_frames = 1024;
-    let err = match NpuAceDecoder::new_with_structural_validation(huge, 0) {
+    let err = match NpuAceDecoder::new_with_structural_validation(huge) {
         Ok(_) => panic!("expected InvalidModel for oversized scratch buffers"),
         Err(e) => e,
     };
@@ -274,7 +273,7 @@ fn ring_tcw_circular_wrap_grow_trim_and_partial_padding() {
     // Incremental finiteness check rejects NaN in newly appended frames and accepts clean prefix.
     let meta = synth_meta();
     let runner = ZeroMicroRunner::new(meta.clone());
-    let mut dec = NpuAceDecoder::new_with_structural_validation(meta, 0).unwrap();
+    let mut dec = NpuAceDecoder::new_with_structural_validation(meta).unwrap();
     assert!(dec.estimated_rss_bytes() > 0);
     assert!(dec.estimated_rss_bytes() <= MAX_NPU_DECODER_SCRATCH_BYTES as u64);
     let mut lat = vec![0.1f32; 8 * LATENT_DIM];
@@ -347,7 +346,7 @@ fn npu_vocoder_cancel_during_final_istft_callback_and_exact_spec_pool_accounting
 
     // Exact pool bound: 1 worker + ISTFT_JOB_QUEUE_CAP + 1 producer = 4 slots.
     assert_eq!(SPEC_POOL_SLOTS, ISTFT_JOB_QUEUE_CAP + 2);
-    let mut dec = NpuAceDecoder::new_with_structural_validation(meta, 0).unwrap();
+    let mut dec = NpuAceDecoder::new_with_structural_validation(meta).unwrap();
     assert_eq!(dec.spec_pool.len(), SPEC_POOL_SLOTS);
 
     // Cancel strictly inside the final `on_pcm_chunk` callback (4f emits a single final chunk).
@@ -367,7 +366,6 @@ fn npu_vocoder_cancel_during_final_istft_callback_and_exact_spec_pool_accounting
     // and honors cancellation inside `on_pcm_chunk`.
     let mut inline_istft = StreamingStereoIstft::new();
     let mut inline_pool = vec![Vec::new()];
-    let mut skip = 0usize;
     let mut emitted = 0usize;
     let spec = vec![0.0f32; ACE_CHANNELS * 2 * 4 * 2048];
     let inline_tok = CancelToken::new();
@@ -383,7 +381,6 @@ fn npu_vocoder_cancel_during_final_istft_callback_and_exact_spec_pool_accounting
         None,
         Some(&mut inline_istft),
         &mut inline_pool,
-        &mut skip,
         &mut emitted,
         &inline_tok,
         &mut |_| {
@@ -611,7 +608,7 @@ fn micro_kernel_npu_vocoder_streaming_parity_skip_cancel_and_perf_hint_restore()
         .unwrap();
 
     // Streaming parity + buffer reuse + Burst tail perf switching & Balanced restore.
-    let mut dec = NpuAceDecoder::new_with_structural_validation(meta.clone(), 0).unwrap();
+    let mut dec = NpuAceDecoder::new_with_structural_validation(meta.clone()).unwrap();
     let out_ptr = dec.out_buf.as_ptr();
     let out_cap = dec.out_buf.capacity();
     dec.set_stage_perf_hints(PerfHint::Balanced, PerfHint::Burst);
@@ -624,9 +621,6 @@ fn micro_kernel_npu_vocoder_streaming_parity_skip_cancel_and_perf_hint_restore()
     assert_eq!(dec.out_buf.as_ptr(), out_ptr, "out_buf must never reallocate");
     assert_eq!(dec.out_buf.capacity(), out_cap, "out_buf capacity must stay fixed");
     assert_eq!(dec.b4_ring[0].cap_frames(), 0, "b4_ring must release after final tail");
-    let full_pre = runner.pre_calls.load(Ordering::Relaxed);
-    let full_front = runner.front_calls.load(Ordering::Relaxed);
-    let full_tail = runner.tail_calls.load(Ordering::Relaxed);
     assert_eq!(got_pcm.len(), mono_pcm.len());
     let max_err = got_pcm.iter().zip(&mono_pcm).map(|(a, b)| (*a - *b).abs()).fold(0.0f32, f32::max);
     assert!(max_err < 1e-5, "micro-kernel max_err={max_err}");
@@ -685,34 +679,10 @@ fn micro_kernel_npu_vocoder_streaming_parity_skip_cancel_and_perf_hint_restore()
         tail_perfs: std::sync::Mutex::new(Vec::new()),
         cur_perf: std::sync::Mutex::new(PerfHint::Balanced), cancel_on_strip: None, nan_on_mid: false,
     };
-    let mut bal_dec = NpuAceDecoder::new_with_structural_validation(meta.clone(), 0).unwrap();
+    let mut bal_dec = NpuAceDecoder::new_with_structural_validation(meta.clone()).unwrap();
     bal_dec.set_stage_perf_hints(PerfHint::Balanced, PerfHint::Balanced);
     bal_dec.push_finalized_latents(&bal_runner, &latents, true, &CancelToken::new(), &mut |_| {}).unwrap();
     assert!(bal_runner.tail_perfs.lock().unwrap().iter().all(|(_, p)| *p == PerfHint::Balanced));
-
-    // Rolling skip emits exact suffix AND reduces pre/front/tail compute calls.
-    let skip_samples = 24 * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS;
-    let skip_runner = MicroRunner {
-        snake_table: snake_table.clone(), pre_calls: 0.into(), front_calls: 0.into(), tail_calls: 0.into(),
-        tail_perfs: std::sync::Mutex::new(Vec::new()),
-        cur_perf: std::sync::Mutex::new(PerfHint::Balanced), cancel_on_strip: None, nan_on_mid: false,
-    };
-    let mut skip_dec = NpuAceDecoder::new_with_structural_validation(meta.clone(), skip_samples).unwrap();
-    assert!(skip_dec.base_lat > 0, "expected skip-decode base_lat > 0");
-    let mut skip_pcm = Vec::new();
-    skip_dec.push_finalized_latents(&skip_runner, &latents, true, &CancelToken::new(), &mut |c| skip_pcm.extend_from_slice(c)).unwrap();
-    assert_eq!(skip_pcm.len(), mono_pcm.len() - skip_samples);
-    let skip_err = skip_pcm.iter().zip(&mono_pcm[skip_samples..]).map(|(a, b)| (*a - *b).abs()).fold(0.0f32, f32::max);
-    assert!(skip_err < 1e-5, "micro-kernel skip max_err={skip_err}");
-    let (sp, sf, st) = (
-        skip_runner.pre_calls.load(Ordering::Relaxed),
-        skip_runner.front_calls.load(Ordering::Relaxed),
-        skip_runner.tail_calls.load(Ordering::Relaxed),
-    );
-    assert!(
-        sp < full_pre && sf < full_front && st < full_tail,
-        "prefix skip must reduce calls: ({sp},{sf},{st}) vs full ({full_pre},{full_front},{full_tail})"
-    );
 
     // Cancel mid-strip stops promptly AND restores front_perf via RAII guard.
     let tok = CancelToken::new();
@@ -721,7 +691,7 @@ fn micro_kernel_npu_vocoder_streaming_parity_skip_cancel_and_perf_hint_restore()
         tail_perfs: std::sync::Mutex::new(Vec::new()),
         cur_perf: std::sync::Mutex::new(PerfHint::Balanced), cancel_on_strip: Some((1, tok.clone())), nan_on_mid: false,
     };
-    let mut c_dec = NpuAceDecoder::new_with_structural_validation(meta.clone(), 0).unwrap();
+    let mut c_dec = NpuAceDecoder::new_with_structural_validation(meta.clone()).unwrap();
     c_dec.set_stage_perf_hints(PerfHint::Balanced, PerfHint::Burst);
     let err = c_dec.push_finalized_latents(&c_runner, &latents, true, &tok, &mut |_| {}).unwrap_err();
     assert!(matches!(err, TtsError::Cancelled));
@@ -734,7 +704,7 @@ fn micro_kernel_npu_vocoder_streaming_parity_skip_cancel_and_perf_hint_restore()
         tail_perfs: std::sync::Mutex::new(Vec::new()),
         cur_perf: std::sync::Mutex::new(PerfHint::Balanced), cancel_on_strip: None, nan_on_mid: true,
     };
-    let mut nan_dec = NpuAceDecoder::new_with_structural_validation(meta, 0).unwrap();
+    let mut nan_dec = NpuAceDecoder::new_with_structural_validation(meta).unwrap();
     nan_dec.set_stage_perf_hints(PerfHint::Balanced, PerfHint::Burst);
     assert!(nan_dec.push_finalized_latents(&nan_runner, &latents, true, &CancelToken::new(), &mut |_| {}).is_err());
     assert_eq!(*nan_runner.cur_perf.lock().unwrap(), PerfHint::Balanced);

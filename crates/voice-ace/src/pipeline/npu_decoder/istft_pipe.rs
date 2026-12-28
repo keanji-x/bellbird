@@ -21,7 +21,6 @@ pub(super) const SPEC_POOL_SLOTS: usize = ISTFT_JOB_QUEUE_CAP + 2;
 
 impl NpuAceDecoder {
     pub(super) fn emit_pcm_chunk(
-        skip_ref: &mut usize,
         emitted_ref: &mut usize,
         cancel: &CancelToken,
         item: Result<Vec<f32>, TtsError>,
@@ -31,19 +30,9 @@ impl NpuAceDecoder {
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
-        let slice = if *skip_ref >= pcm.len() {
-            *skip_ref -= pcm.len();
-            return Ok(());
-        } else if *skip_ref > 0 {
-            let s = &pcm[*skip_ref..];
-            *skip_ref = 0;
-            s
-        } else {
-            pcm.as_slice()
-        };
-        if !slice.is_empty() {
-            *emitted_ref += slice.len();
-            on_pcm_chunk(slice);
+        if !pcm.is_empty() {
+            *emitted_ref += pcm.len();
+            on_pcm_chunk(&pcm);
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
             }
@@ -53,13 +42,12 @@ impl NpuAceDecoder {
 
     pub(super) fn drain_ready_istft(
         pcm_rx: &mpsc::Receiver<Result<Vec<f32>, TtsError>>,
-        skip_ref: &mut usize,
         emitted_ref: &mut usize,
         cancel: &CancelToken,
         on_pcm_chunk: &mut dyn FnMut(&[f32]),
     ) -> Result<(), TtsError> {
         while let Ok(item) = pcm_rx.try_recv() {
-            Self::emit_pcm_chunk(skip_ref, emitted_ref, cancel, item, on_pcm_chunk)?;
+            Self::emit_pcm_chunk(emitted_ref, cancel, item, on_pcm_chunk)?;
         }
         Ok(())
     }
@@ -83,7 +71,6 @@ impl NpuAceDecoder {
         recycle_rx: Option<&mpsc::Receiver<Vec<f32>>>,
         inline_istft: Option<&mut StreamingStereoIstft>,
         spec_pool: &mut Vec<Vec<f32>>,
-        skip_ref: &mut usize,
         emitted_ref: &mut usize,
         cancel: &CancelToken,
         on_pcm_chunk: &mut dyn FnMut(&[f32]),
@@ -104,19 +91,9 @@ impl NpuAceDecoder {
                     cb_err = Some(TtsError::Cancelled);
                     return;
                 }
-                let slice = if *skip_ref >= pcm.len() {
-                    *skip_ref -= pcm.len();
-                    return;
-                } else if *skip_ref > 0 {
-                    let s = &pcm[*skip_ref..];
-                    *skip_ref = 0;
-                    s
-                } else {
-                    pcm
-                };
-                if !slice.is_empty() {
-                    *emitted_ref += slice.len();
-                    on_pcm_chunk(slice);
+                if !pcm.is_empty() {
+                    *emitted_ref += pcm.len();
+                    on_pcm_chunk(pcm);
                     if cancel.is_cancelled() {
                         cb_err = Some(TtsError::Cancelled);
                     }
@@ -143,14 +120,14 @@ impl NpuAceDecoder {
                 return Err(TtsError::Cancelled);
             }
             Self::drain_recycled_specs(recycle_rx, spec_pool);
-            Self::drain_ready_istft(pcm_rx, skip_ref, emitted_ref, cancel, on_pcm_chunk)?;
+            Self::drain_ready_istft(pcm_rx, emitted_ref, cancel, on_pcm_chunk)?;
             match job_tx.try_send(job) {
                 Ok(()) => break,
                 Err(mpsc::TrySendError::Full(returned)) => {
                     pending = Some(returned);
                     match pcm_rx.recv_timeout(Duration::from_millis(2)) {
                         Ok(item) => {
-                            Self::emit_pcm_chunk(skip_ref, emitted_ref, cancel, item, on_pcm_chunk)?
+                            Self::emit_pcm_chunk(emitted_ref, cancel, item, on_pcm_chunk)?
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -163,7 +140,7 @@ impl NpuAceDecoder {
                     }
                 }
                 Err(mpsc::TrySendError::Disconnected(_)) => {
-                    Self::drain_ready_istft(pcm_rx, skip_ref, emitted_ref, cancel, on_pcm_chunk)?;
+                    Self::drain_ready_istft(pcm_rx, emitted_ref, cancel, on_pcm_chunk)?;
                     return Err(if cancel.is_cancelled() {
                         TtsError::Cancelled
                     } else {

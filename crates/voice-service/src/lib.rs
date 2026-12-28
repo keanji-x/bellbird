@@ -8,9 +8,7 @@ use source_key::ModelSourceKey;
 pub mod ffi;
 pub mod music;
 
-use music::{
-    MusicRequestParams, MusicRunner, MusicStreamHandle, RollingAnchorStore, MUSIC_SAMPLE_RATE,
-};
+use music::{MusicRequestParams, MusicRunner, MusicStreamHandle, MUSIC_SAMPLE_RATE};
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -105,7 +103,6 @@ struct DefaultMusicBinding {
     protected: ProtectedHandle,
     model: Arc<dyn LoadedModel>,
     runner: Arc<dyn MusicRunner>,
-    rolling_anchor: Arc<Mutex<RollingAnchorStore>>,
     thermal: Arc<AtomicU8>,
     source: ModelSourceKey,
     active_streams: Arc<AtomicUsize>,
@@ -452,17 +449,7 @@ pub fn unload_model(handle: ModelHandle) -> Result<(), TtsError> {
                     match runtime().unload_protected_take(b.protected) {
                         Ok(removed) => {
                             drop(_init_guard);
-                            if let Ok(mut guard) = b.rolling_anchor.lock() {
-                                guard.clear();
-                            }
-                            drop((
-                                b.model,
-                                b.runner,
-                                b.rolling_anchor,
-                                b.thermal,
-                                b.source,
-                                removed,
-                            ));
+                            drop((b.model, b.runner, b.thermal, b.source, removed));
                             return Ok(());
                         }
                         Err((tok, err)) => {
@@ -471,7 +458,6 @@ pub fn unload_model(handle: ModelHandle) -> Result<(), TtsError> {
                                 protected: tok,
                                 model: b.model,
                                 runner: b.runner,
-                                rolling_anchor: b.rolling_anchor,
                                 thermal: b.thermal,
                                 source: b.source,
                                 active_streams: b.active_streams,
@@ -513,7 +499,6 @@ pub fn reset_default_engine() -> Result<(), TtsError> {
         Music {
             model: Arc<dyn LoadedModel>,
             runner: Arc<dyn MusicRunner>,
-            rolling_anchor: Arc<Mutex<RollingAnchorStore>>,
             thermal: Arc<AtomicU8>,
             source: ModelSourceKey,
             removed: Arc<dyn LoadedModel>,
@@ -580,7 +565,6 @@ pub fn reset_default_engine() -> Result<(), TtsError> {
                     Ok(removed) => Some(ResetTaken::Music {
                         model: b.model,
                         runner: b.runner,
-                        rolling_anchor: b.rolling_anchor,
                         thermal: b.thermal,
                         source: b.source,
                         removed,
@@ -593,7 +577,6 @@ pub fn reset_default_engine() -> Result<(), TtsError> {
                             protected: tok,
                             model: b.model,
                             runner: b.runner,
-                            rolling_anchor: b.rolling_anchor,
                             thermal: b.thermal,
                             source: b.source,
                             active_streams: b.active_streams,
@@ -604,11 +587,6 @@ pub fn reset_default_engine() -> Result<(), TtsError> {
             }
         }
     };
-    if let Some(ResetTaken::Music { rolling_anchor, .. }) = taken.as_ref() {
-        if let Ok(mut guard) = rolling_anchor.lock() {
-            guard.clear();
-        }
-    }
     if taken.is_some() {
         voice_runtime::observation::Catalog::reset_latest();
     }
@@ -765,7 +743,6 @@ fn init_with_output_and_config(
                     protected,
                     model,
                     runner,
-                    rolling_anchor: Arc::new(Mutex::new(RollingAnchorStore::default())),
                     thermal,
                     source: key,
                     active_streams: Arc::new(AtomicUsize::new(0)),
@@ -874,19 +851,6 @@ pub fn open_music_stream(
     params: MusicRequestParams,
     cancel: CancelToken,
 ) -> Result<MusicStreamHandle, TtsError> {
-    open_music_stream_internal(params, cancel, true)
-}
-
-/// Open a public isolated music self-check stream that never reads or mutates Rolling Latent state.
-pub fn open_music_self_check(cancel: CancelToken) -> Result<MusicStreamHandle, TtsError> {
-    open_music_stream_internal(MusicRequestParams::self_check(), cancel, false)
-}
-
-fn open_music_stream_internal(
-    params: MusicRequestParams,
-    cancel: CancelToken,
-    allow_rolling: bool,
-) -> Result<MusicStreamHandle, TtsError> {
     params.validate()?;
     // Acquire and drop DEFAULT_MUSIC_SLOT read lock BEFORE checking DEFAULT_TTS_SLOT
     // so we never recursively lock the same RwLock when a writer is waiting.
@@ -896,19 +860,10 @@ fn open_music_stream_internal(
         .as_ref()
         .map(|b| {
             let active_stream = ActiveStreamGuard::acquire(&b.active_streams);
-            (
-                b.protected.handle(),
-                Arc::clone(&b.runner),
-                if allow_rolling {
-                    Some(Arc::clone(&b.rolling_anchor))
-                } else {
-                    None
-                },
-                active_stream,
-            )
+            (b.protected.handle(), Arc::clone(&b.runner), active_stream)
         });
-    let (handle, runner, rolling_anchor, active_stream) = match music_entry {
-        Some(quad) => quad,
+    let (handle, runner, active_stream) = match music_entry {
+        Some(triple) => triple,
         None => {
             let is_tts = DEFAULT_TTS_SLOT
                 .read()
@@ -922,10 +877,14 @@ fn open_music_stream_internal(
         }
     };
     let lease = runtime().acquire_npu_lease(handle)?;
-    let mut stream =
-        MusicStreamHandle::spawn(runner, params, cancel, rolling_anchor, Some(lease))?;
+    let mut stream = MusicStreamHandle::spawn(runner, params, cancel, Some(lease))?;
     stream.set_active_stream_guard(active_stream);
     Ok(stream)
+}
+
+/// Open a public isolated music self-check stream.
+pub fn open_music_self_check(cancel: CancelToken) -> Result<MusicStreamHandle, TtsError> {
+    open_music_stream(MusicRequestParams::self_check(), cancel)
 }
 
 fn current_engine() -> Result<DefaultTtsView, TtsError> {

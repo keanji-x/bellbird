@@ -9,7 +9,7 @@ mod v6_micro_kernel;
 use std::sync::mpsc;
 use voice_contract::{CancelToken, TtsError};
 use crate::{
-    audio::{StreamingStereoIstft, ACE_CHANNELS, ACE_SAMPLES_PER_LATENT},
+    audio::{StreamingStereoIstft, ACE_CHANNELS},
     config::{NpuDecoderMeta, LATENT_DIM},
     invalid,
 };
@@ -36,7 +36,6 @@ pub(crate) struct NpuAceDecoder {
     max_spec_elems: usize,
     pre_ring: [RingCTW; ACE_CHANNELS],
     b4_ring: [RingCTW; ACE_CHANNELS],
-    base_lat: usize,
     last_seen_frames: usize,
     pre_next_start: usize,
     pre_valid_end: usize,
@@ -46,7 +45,6 @@ pub(crate) struct NpuAceDecoder {
     front_done: bool,
     tail_next_start: usize,
     tail_done: bool,
-    remaining_skip_samples: usize,
     emitted_samples: usize,
     finished: bool,
     front_perf: Option<voice_runtime::PerfHint>,
@@ -126,18 +124,15 @@ fn ring_caps_for_meta(meta: &NpuDecoderMeta) -> Option<(usize, usize)> {
 }
 
 impl NpuAceDecoder {
-    pub(crate) fn new(meta: NpuDecoderMeta, initial_skip_samples: usize) -> Result<Self, TtsError> {
+    pub(crate) fn new(meta: NpuDecoderMeta) -> Result<Self, TtsError> {
         meta.validate()?;
-        Self::new_inner(meta, initial_skip_samples)
+        Self::new_inner(meta)
     }
 
     #[cfg(test)]
-    pub(crate) fn new_with_structural_validation(
-        meta: NpuDecoderMeta,
-        initial_skip_samples: usize,
-    ) -> Result<Self, TtsError> {
+    pub(crate) fn new_with_structural_validation(meta: NpuDecoderMeta) -> Result<Self, TtsError> {
         meta.validate_structural()?;
-        Self::new_inner(meta, initial_skip_samples)
+        Self::new_inner(meta)
     }
 
     fn checked_scratch_elems(dims: &[usize], label: &str) -> Result<usize, TtsError> {
@@ -146,7 +141,7 @@ impl NpuAceDecoder {
             .ok_or_else(|| invalid(format!("NPU vocoder {label} buffer element count overflow")))
     }
 
-    fn new_inner(meta: NpuDecoderMeta, initial_skip_samples: usize) -> Result<Self, TtsError> {
+    fn new_inner(meta: NpuDecoderMeta) -> Result<Self, TtsError> {
         let pre_c = meta.pre.output_shape[1];
         let pre_w = meta.pre.output_shape[3];
         let b4_c = meta.front.output_shape[1];
@@ -208,7 +203,7 @@ impl NpuAceDecoder {
         let spec_pool = (0..SPEC_POOL_SLOTS)
             .map(|_| Vec::with_capacity(max_spec_elems))
             .collect();
-        let mut dec = Self {
+        let dec = Self {
             meta,
             istft: StreamingStereoIstft::new(),
             pre_in,
@@ -226,7 +221,6 @@ impl NpuAceDecoder {
                 RingCTW::new_bounded(b4_c, b4_w, b4_ring_cap),
                 RingCTW::new_bounded(b4_c, b4_w, b4_ring_cap),
             ],
-            base_lat: 0,
             last_seen_frames: 0,
             pre_next_start: 0,
             pre_valid_end: 0,
@@ -236,7 +230,6 @@ impl NpuAceDecoder {
             front_done: false,
             tail_next_start: 0,
             tail_done: false,
-            remaining_skip_samples: 0,
             emitted_samples: 0,
             finished: false,
             front_perf: None,
@@ -245,55 +238,11 @@ impl NpuAceDecoder {
             push_count: 0,
             cum_perf: crate::perf::NpuDecPushPerf::default(),
         };
-        dec.apply_skip_decode_base(initial_skip_samples);
         Ok(dec)
     }
 
     pub(crate) fn estimated_rss_bytes(&self) -> u64 {
         estimate_npu_decoder_rss_bytes(&self.meta).unwrap_or(0)
-    }
-
-    /// Configure leading PCM samples to skip; when called before any decoding starts, shifts all
-    /// stage cursors forward to `skip_frames - halo_latents` so discarded rolling prefix frames are
-    /// never passed through `dec_pre` / `dec_front` / `dec_tail`.
-    fn apply_skip_decode_base(&mut self, skip_samples: usize) {
-        let can_rebase = self.last_seen_frames == 0
-            && !self.pre_done
-            && !self.front_done
-            && !self.tail_done
-            && self.pre_next_start == self.base_lat
-            && self.front_next_start == self.base_lat
-            && self.tail_next_start == self.base_lat.saturating_mul(self.meta.stft_scale);
-        if !can_rebase {
-            self.remaining_skip_samples = skip_samples;
-            return;
-        }
-        let samples_per_latent = ACE_SAMPLES_PER_LATENT * ACE_CHANNELS;
-        let skip_frames = skip_samples / samples_per_latent;
-        let halo_latents = self
-            .meta
-            .pre
-            .halo_frames
-            .saturating_add(self.meta.front.halo_frames)
-            .saturating_add(self.meta.tail.halo_stft.div_ceil(self.meta.stft_scale))
-            .saturating_add(4);
-        let base_lat = skip_frames.saturating_sub(halo_latents);
-        let scale = self.meta.stft_scale;
-        let base_stft = base_lat.saturating_mul(scale);
-        self.base_lat = base_lat;
-        self.pre_next_start = base_lat;
-        self.pre_valid_end = base_lat;
-        self.front_next_start = base_lat;
-        self.front_valid_end = base_stft;
-        self.tail_next_start = base_stft;
-        for ring in &mut self.pre_ring {
-            ring.base_t = base_lat;
-        }
-        for ring in &mut self.b4_ring {
-            ring.base_t = base_stft;
-        }
-        self.remaining_skip_samples =
-            skip_samples.saturating_sub(base_lat.saturating_mul(samples_per_latent));
     }
 
     pub(crate) fn set_seg_id(&mut self, seg_id: u64) {
@@ -307,10 +256,6 @@ impl NpuAceDecoder {
     ) {
         self.front_perf = Some(front_perf);
         self.tail_perf = Some(tail_perf);
-    }
-
-    pub(crate) fn set_initial_skip_samples(&mut self, skip_samples: usize) {
-        self.apply_skip_decode_base(skip_samples);
     }
 
     fn verify_output(
@@ -347,7 +292,6 @@ impl NpuAceDecoder {
         let tail_halo = self.meta.tail.halo_stft;
         let tail_stride = self.meta.tail.stride_stft;
         let freq_bins = self.meta.freq_bins;
-        let base_stft = self.base_lat * self.meta.stft_scale;
         let strip_out_w = self.meta.tail.output_shape[3];
         let expected_tail_out = ACE_CHANNELS * tail_t * strip_out_w;
         let preverified = runner.outputs_preverified_finite();
@@ -382,7 +326,7 @@ impl NpuAceDecoder {
                 break;
             }
             let is_tail_last = self.front_done && self.tail_next_start + tail_t >= self.front_valid_end;
-            let local_t_lo = if self.tail_next_start == base_stft { 0 } else { tail_halo };
+            let local_t_lo = if self.tail_next_start == 0 { 0 } else { tail_halo };
             let local_t_hi = if is_tail_last {
                 self.front_valid_end - self.tail_next_start
             } else {
@@ -463,7 +407,6 @@ impl NpuAceDecoder {
                 recycle_rx,
                 inline_istft.as_deref_mut(),
                 &mut self.spec_pool,
-                &mut self.remaining_skip_samples,
                 &mut self.emitted_samples,
                 cancel,
                 &mut wrapped_cb,
@@ -519,7 +462,7 @@ impl NpuAceDecoder {
                 break;
             }
             let is_front_last = self.pre_done && self.front_next_start + front_f >= self.pre_valid_end;
-            let local_lat_lo = if self.front_next_start == self.base_lat { 0 } else { front_halo };
+            let local_lat_lo = if self.front_next_start == 0 { 0 } else { front_halo };
             let local_lat_hi = if is_front_last {
                 self.pre_valid_end - self.front_next_start
             } else {
@@ -632,11 +575,6 @@ impl NpuAceDecoder {
         }
         if is_final && avail == 0 {
             return Err(invalid("cannot finalize NPU audio decode with 0 latent frames"));
-        }
-        if is_final && avail <= self.base_lat {
-            return Err(invalid(
-                "cannot finalize NPU audio decode: initial_skip_samples exceeds total audio",
-            ));
         }
         let prof = crate::perf::enabled();
         let t_wall = prof.then(std::time::Instant::now);
@@ -766,7 +704,7 @@ impl NpuAceDecoder {
                 }
 
                 let is_pre_last = is_final && self.pre_next_start + pre_f >= avail;
-                let local_lo = if self.pre_next_start == self.base_lat { 0 } else { pre_halo };
+                let local_lo = if self.pre_next_start == 0 { 0 } else { pre_halo };
                 let local_hi = if is_pre_last {
                     avail - self.pre_next_start
                 } else {
@@ -853,7 +791,6 @@ impl NpuAceDecoder {
                     };
                     while let Ok(item) = rx.recv() {
                         if let Err(e) = Self::emit_pcm_chunk(
-                            &mut self.remaining_skip_samples,
                             &mut self.emitted_samples,
                             cancel,
                             item,

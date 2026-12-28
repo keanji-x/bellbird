@@ -10,7 +10,7 @@ use std::{
 use voice_contract::{CancelToken, TtsError};
 use crate::audio::{LatentDecoder, StreamingLatentDecoder};
 
-pub(super) type LatentStreamMsg = (Vec<f32>, bool, Option<usize>);
+pub(super) type LatentStreamMsg = (Vec<f32>, bool);
 
 pub(super) struct GpuDecodeState {
     pub(super) in_use: bool,
@@ -279,7 +279,6 @@ where
     if let Some(flag) = mode_256_flag {
         stream_dec.set_mode_observer(flag);
     }
-    let mut remaining_skip = 0usize;
     let mut worker_decode_ms = 0.0f64;
     let mut ready_res: Option<GpuReadyReservation<'_>> = None;
     loop {
@@ -295,10 +294,7 @@ where
             }
             Err(mpsc::TryRecvError::Disconnected) => break,
         };
-        let (finalized, is_final, skip_opt) = msg;
-        if let Some(s) = skip_opt {
-            remaining_skip = s;
-        }
+        let (finalized, is_final) = msg;
         if worker_cancel.is_cancelled() || local_cancel.is_cancelled() {
             drop(ready_res.take());
             if worker_cancel.is_cancelled() {
@@ -324,18 +320,8 @@ where
                 local_cancel.cancel();
                 return;
             }
-            let slice = if remaining_skip >= chunk.len() {
-                remaining_skip -= chunk.len();
-                return;
-            } else if remaining_skip > 0 {
-                let s = &chunk[remaining_skip..];
-                remaining_skip = 0;
-                s
-            } else {
-                chunk
-            };
-            if !slice.is_empty() {
-                match pcm_tx.try_send(Ok(slice.to_vec())) {
+            if !chunk.is_empty() {
+                match pcm_tx.try_send(Ok(chunk.to_vec())) {
                     Ok(()) => {}
                     Err(mpsc::TrySendError::Disconnected(_)) => {
                         drop(ready_res.take());
