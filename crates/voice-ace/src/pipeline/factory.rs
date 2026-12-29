@@ -19,6 +19,8 @@ use crate::pipeline::{
 use crate::vk_decoder::VK_ACE_MODE_FP32;
 
 pub type LatentsCallback<'a> = &'a mut dyn FnMut(&[f32]);
+pub type LyricAlignCallback<'a> =
+    &'a mut dyn FnMut(Option<&voice_align::lyric_align::LyricAlignmentTimeline>);
 
 /// Streaming callbacks passed to [`AceMusicRunner::generate_streaming`] and
 /// [`AceMusicPipeline::generate_streaming`].
@@ -27,7 +29,7 @@ pub struct AceStreamHooks<'a> {
     pub on_pcm_chunk: LatentsCallback<'a>,
     pub on_npu_released: Option<LatentsCallback<'a>>,
     pub on_decoder_mode_256: Option<&'a mut dyn FnMut(bool)>,
-    pub on_lyric_alignment: Option<&'a mut dyn FnMut(&voice_align::lyric_align::LyricAlignmentTimeline)>,
+    pub on_lyric_alignment: Option<LyricAlignCallback<'a>>,
 }
 
 impl<'a> AceStreamHooks<'a> {
@@ -56,7 +58,7 @@ impl<'a> AceStreamHooks<'a> {
 
     pub fn with_lyric_alignment(
         mut self,
-        on_lyric_alignment: &'a mut dyn FnMut(&voice_align::lyric_align::LyricAlignmentTimeline),
+        on_lyric_alignment: LyricAlignCallback<'a>,
     ) -> Self {
         self.on_lyric_alignment = Some(on_lyric_alignment);
         self

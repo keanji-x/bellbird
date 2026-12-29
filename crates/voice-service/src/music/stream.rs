@@ -119,8 +119,15 @@ impl MusicStreamQueue {
     }
 }
 
+fn clear_lyric_alignment(state: &Arc<Mutex<StreamProgressState>>) {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    guard.lyric_alignment_json = None;
+    guard.progress.flags &= !MUSIC_FLAG_LYRIC_ALIGNMENT_READY;
+}
+
 struct WorkerRollbackGuard<'a> {
     queue: &'a Arc<MusicStreamQueue>,
+    progress_state: &'a Arc<Mutex<StreamProgressState>>,
     armed: bool,
 }
 
@@ -129,6 +136,7 @@ impl Drop for WorkerRollbackGuard<'_> {
         if !self.armed {
             return;
         }
+        clear_lyric_alignment(self.progress_state);
         self.queue.mark_npu_released();
         self.queue.close_producer();
     }
@@ -193,9 +201,10 @@ impl MusicStreamHandle {
         let worker = std::thread::Builder::new()
             .name("bellbird-music".into())
             .spawn(move || {
-                // Guarantees queue close even if the runner panics.
+                // Guarantees queue close and alignment rollback even if the runner panics.
                 let mut rollback_guard = WorkerRollbackGuard {
                     queue: &worker_queue,
+                    progress_state: &worker_progress_state,
                     armed: true,
                 };
                 if is_warmup {
@@ -277,12 +286,17 @@ impl MusicStreamHandle {
                     }
                 };
                 let mut on_lyric_alignment =
-                    |timeline: &voice_align::lyric_align::LyricAlignmentTimeline| {
-                        if worker_cancel.is_cancelled() || timeline.lines.is_empty() {
+                    |timeline: Option<&voice_align::lyric_align::LyricAlignmentTimeline>| {
+                        if worker_cancel.is_cancelled() {
                             return;
                         }
-                        let Some(json) = serialize_lyric_alignment_json(timeline, &lyrics_sha256)
+                        let Some(tl) = timeline.filter(|t| !t.lines.is_empty()) else {
+                            clear_lyric_alignment(&worker_progress_state);
+                            return;
+                        };
+                        let Some(json) = serialize_lyric_alignment_json(tl, &lyrics_sha256)
                         else {
+                            clear_lyric_alignment(&worker_progress_state);
                             return;
                         };
                         #[cfg(test)]
@@ -314,11 +328,13 @@ impl MusicStreamHandle {
                         rollback_guard.armed = false;
                     }
                     Ok(()) => {
+                        clear_lyric_alignment(&worker_progress_state);
                         worker_queue.mark_npu_released();
                         worker_queue.push_terminal(MusicStreamMsg::Err(TtsError::Cancelled));
                         rollback_guard.armed = false;
                     }
                     Err(err) => {
+                        clear_lyric_alignment(&worker_progress_state);
                         worker_queue.mark_npu_released();
                         worker_queue.push_terminal(MusicStreamMsg::Err(err));
                         rollback_guard.armed = false;
@@ -344,6 +360,13 @@ impl MusicStreamHandle {
 
     pub(crate) fn set_active_stream_guard(&mut self, guard: ActiveStreamGuard) {
         self._active_guard = Some(guard);
+    }
+
+    #[cfg(test)]
+    pub(super) fn join_worker(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            worker.join().expect("music worker panicked");
+        }
     }
 
     pub fn progress(&self) -> BellbirdMusicProgress {

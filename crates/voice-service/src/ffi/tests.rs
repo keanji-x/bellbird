@@ -1863,7 +1863,7 @@ fn ffi_music_stream_lyric_alignment_json_null_unavailable_and_ready() {
             hooks: &mut MusicStreamHooks<'_>,
         ) -> Result<(), TtsError> {
             if let (Some(tl), Some(cb)) = (&self.0, hooks.on_lyric_alignment.as_deref_mut()) {
-                cb(tl);
+                cb(Some(tl));
             }
             (hooks.on_pcm_f32)(&[0.1f32; 8]);
             Ok(())
