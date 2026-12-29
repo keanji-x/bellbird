@@ -52,8 +52,11 @@ impl Drop for ReentrancyGuard {
 }
 
 use crate::runtime::thread_pool::{
-    apply_apple_worker_qos, current_thread_qos, ClusterRole, ThreadQosClass,
+    apply_apple_worker_qos, current_thread_qos, set_logical_thread_qos, ClusterRole,
+    ThreadQosClass,
 };
+#[cfg(target_vendor = "apple")]
+use crate::runtime::thread_pool::{query_apple_thread_qos, restore_apple_thread_qos};
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
 use crate::runtime::thread_pool::pin_current_thread_to_mask;
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
@@ -280,6 +283,8 @@ impl OverlappedWorkerPool {
     fn worker_loop(inner: Arc<PoolInner>) {
         let pool_id = Arc::as_ptr(&inner) as usize;
         let _reentry = ReentrancyGuard::enter(pool_id);
+        #[cfg(target_vendor = "apple")]
+        let orig_apple_qos = query_apple_thread_qos();
         let mut seen_gen = 0u64;
         let mut applied_qos = ThreadQosClass::Foreground;
         loop {
@@ -302,15 +307,31 @@ impl OverlappedWorkerPool {
                 }
             };
             let _active_guard = ActiveGuard(&inner);
+            set_logical_thread_qos(desired_qos);
             if desired_qos != applied_qos {
-                apply_apple_worker_qos(ClusterRole::PerfSteady, desired_qos);
-                applied_qos = desired_qos;
-                #[cfg(test)]
-                {
-                    inner
-                        .last_worker_qos
-                        .store(desired_qos as u8, Ordering::Release);
-                    inner.worker_qos_transitions.fetch_add(1, Ordering::Release);
+                #[cfg(target_vendor = "apple")]
+                let ok = if desired_qos == ThreadQosClass::Foreground {
+                    match orig_apple_qos {
+                        Some((qos, rel)) => restore_apple_thread_qos(qos, rel),
+                        None => apply_apple_worker_qos(
+                            ClusterRole::PerfSteady,
+                            ThreadQosClass::Foreground,
+                        ),
+                    }
+                } else {
+                    apply_apple_worker_qos(ClusterRole::PerfSteady, desired_qos)
+                };
+                #[cfg(not(target_vendor = "apple"))]
+                let ok = apply_apple_worker_qos(ClusterRole::PerfSteady, desired_qos);
+                if ok {
+                    applied_qos = desired_qos;
+                    #[cfg(test)]
+                    {
+                        inner
+                            .last_worker_qos
+                            .store(desired_qos as u8, Ordering::Release);
+                        inner.worker_qos_transitions.fetch_add(1, Ordering::Release);
+                    }
                 }
             }
             // Safety: `JoinGuard` holds `dispatch_mu` and waits for `active_workers == 0`
@@ -753,99 +774,184 @@ mod tests {
     #[test]
     fn dispatch_and_overlapped_propagate_thread_qos_and_restore_foreground() {
         use crate::runtime::thread_pool::{current_thread_qos, scoped_thread_qos};
+        use std::sync::Barrier;
 
         assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
         let pool = OverlappedWorkerPool::new("hal-qos-test", 2);
         assert_eq!(pool.num_extra_workers(), 2);
 
-        // 1. dispatch_overlapped under Utility deterministically runs workers at Utility.
-        let worker_started = AtomicBool::new(false);
+        // 1. dispatch_overlapped under Utility: barrier ensures BOTH workers + caller participate.
+        let barrier_ov_util = Barrier::new(3);
+        let worker_obs = AtomicUsize::new(0);
         {
             let _bg = scoped_thread_qos(ThreadQosClass::Utility);
             let res: Option<Result<(), &'static str>> = pool.dispatch_overlapped(
-                4,
+                2,
                 &|_| {
-                    worker_started.store(true, Ordering::Release);
+                    assert_eq!(current_thread_qos(), ThreadQosClass::Utility);
+                    worker_obs.fetch_add(1, Ordering::Relaxed);
+                    barrier_ov_util.wait();
                 },
                 &|| false,
                 || {
-                    let deadline = Instant::now() + Duration::from_secs(2);
-                    while !worker_started.load(Ordering::Acquire) && Instant::now() < deadline {
-                        std::thread::yield_now();
-                    }
-                    assert!(worker_started.load(Ordering::Acquire));
+                    assert_eq!(current_thread_qos(), ThreadQosClass::Utility);
+                    barrier_ov_util.wait();
                     Ok(())
                 },
             );
             assert_eq!(res, Some(Ok(())));
         }
+        assert_eq!(worker_obs.load(Ordering::Relaxed), 2);
         assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
         assert_eq!(
             ThreadQosClass::from_u8(pool.inner.last_worker_qos.load(Ordering::Acquire)),
             ThreadQosClass::Utility
         );
-        let transitions_after_overlap_util =
-            pool.inner.worker_qos_transitions.load(Ordering::Acquire);
-        assert!(transitions_after_overlap_util >= 1);
+        assert_eq!(
+            pool.inner.worker_qos_transitions.load(Ordering::Acquire),
+            2
+        );
 
-        // 2. Subsequent foreground dispatch_overlapped restores workers to Foreground.
-        let fg_worker_started = AtomicBool::new(false);
+        // 2. Subsequent foreground dispatch_overlapped restores BOTH workers to Foreground.
+        let barrier_ov_fg = Barrier::new(3);
+        let fg_worker_obs = AtomicUsize::new(0);
         let fg_res: Option<Result<(), &'static str>> = pool.dispatch_overlapped(
-            4,
+            2,
             &|_| {
-                fg_worker_started.store(true, Ordering::Release);
+                assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
+                fg_worker_obs.fetch_add(1, Ordering::Relaxed);
+                barrier_ov_fg.wait();
             },
             &|| false,
             || {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while !fg_worker_started.load(Ordering::Acquire) && Instant::now() < deadline {
-                    std::thread::yield_now();
-                }
-                assert!(fg_worker_started.load(Ordering::Acquire));
+                assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
+                barrier_ov_fg.wait();
                 Ok(())
             },
         );
         assert_eq!(fg_res, Some(Ok(())));
+        assert_eq!(fg_worker_obs.load(Ordering::Relaxed), 2);
         assert_eq!(
             ThreadQosClass::from_u8(pool.inner.last_worker_qos.load(Ordering::Acquire)),
             ThreadQosClass::Foreground
         );
-        let transitions_after_fg = pool.inner.worker_qos_transitions.load(Ordering::Acquire);
-        assert!(transitions_after_fg > transitions_after_overlap_util);
+        assert_eq!(
+            pool.inner.worker_qos_transitions.load(Ordering::Acquire),
+            4
+        );
 
-        // 3. Plain dispatch under Utility switches workers to Utility (use a brief barrier-free
-        //    spread so at least one background worker claims an item).
+        // 3. Plain dispatch under Utility: 3 items + Barrier(3) guarantees caller + both workers enter.
+        let barrier_d_util = Barrier::new(3);
         let hits = AtomicUsize::new(0);
         {
             let _bg = scoped_thread_qos(ThreadQosClass::Utility);
-            pool.dispatch(16, &|_| {
-                std::thread::sleep(Duration::from_millis(1));
+            pool.dispatch(3, &|_| {
+                assert_eq!(current_thread_qos(), ThreadQosClass::Utility);
                 hits.fetch_add(1, Ordering::Relaxed);
+                barrier_d_util.wait();
             });
         }
-        assert_eq!(hits.load(Ordering::Relaxed), 16);
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
         assert_eq!(
             ThreadQosClass::from_u8(pool.inner.last_worker_qos.load(Ordering::Acquire)),
             ThreadQosClass::Utility
         );
-        let transitions_after_dispatch_util =
-            pool.inner.worker_qos_transitions.load(Ordering::Acquire);
-        assert!(transitions_after_dispatch_util > transitions_after_fg);
+        assert_eq!(
+            pool.inner.worker_qos_transitions.load(Ordering::Acquire),
+            6
+        );
 
-        // 4. Subsequent foreground dispatch restores workers to Foreground.
+        // 4. Subsequent foreground dispatch restores BOTH workers to Foreground.
+        let barrier_d_fg = Barrier::new(3);
         let fg_hits = AtomicUsize::new(0);
-        pool.dispatch(16, &|_| {
-            std::thread::sleep(Duration::from_millis(1));
+        pool.dispatch(3, &|_| {
+            assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
             fg_hits.fetch_add(1, Ordering::Relaxed);
+            barrier_d_fg.wait();
         });
-        assert_eq!(fg_hits.load(Ordering::Relaxed), 16);
+        assert_eq!(fg_hits.load(Ordering::Relaxed), 3);
         assert_eq!(
             ThreadQosClass::from_u8(pool.inner.last_worker_qos.load(Ordering::Acquire)),
             ThreadQosClass::Foreground
         );
-        assert!(
-            pool.inner.worker_qos_transitions.load(Ordering::Acquire)
-                > transitions_after_dispatch_util
+        assert_eq!(
+            pool.inner.worker_qos_transitions.load(Ordering::Acquire),
+            8
         );
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn apple_overlapped_worker_restores_original_qos_and_relative_priority() {
+        use crate::runtime::thread_pool::{query_apple_thread_qos, scoped_thread_qos};
+        use std::sync::Barrier;
+
+        let pool = OverlappedWorkerPool::new("hal-apple-qos-test", 2);
+        let orig_mu: Mutex<Vec<(libc::qos_class_t, libc::c_int)>> = Mutex::new(Vec::new());
+        let b1 = Barrier::new(3);
+        let _ = pool.dispatch_overlapped(
+            2,
+            &|_| {
+                let q = query_apple_thread_qos().expect("pthread_get_qos_class_np ok");
+                orig_mu.lock().unwrap().push(q);
+                b1.wait();
+            },
+            &|| false,
+            || -> Result<(), ()> {
+                b1.wait();
+                Ok(())
+            },
+        );
+        let orig_samples = orig_mu.into_inner().unwrap();
+        assert_eq!(orig_samples.len(), 2);
+
+        let b2 = Barrier::new(3);
+        let util_obs = AtomicUsize::new(0);
+        {
+            let _u = scoped_thread_qos(ThreadQosClass::Utility);
+            let _ = pool.dispatch_overlapped(
+                2,
+                &|_| {
+                    let (q, rel) = query_apple_thread_qos().expect("pthread_get_qos_class_np ok");
+                    assert_eq!(q as u32, libc::qos_class_t::QOS_CLASS_UTILITY as u32);
+                    assert_eq!(rel, 0);
+                    util_obs.fetch_add(1, Ordering::Relaxed);
+                    b2.wait();
+                },
+                &|| false,
+                || -> Result<(), ()> {
+                    b2.wait();
+                    Ok(())
+                },
+            );
+        }
+        assert_eq!(util_obs.load(Ordering::Relaxed), 2);
+
+        let b3 = Barrier::new(3);
+        let restored_mu: Mutex<Vec<(libc::qos_class_t, libc::c_int)>> = Mutex::new(Vec::new());
+        let _ = pool.dispatch_overlapped(
+            2,
+            &|_| {
+                let q = query_apple_thread_qos().expect("pthread_get_qos_class_np ok");
+                restored_mu.lock().unwrap().push(q);
+                b3.wait();
+            },
+            &|| false,
+            || -> Result<(), ()> {
+                b3.wait();
+                Ok(())
+            },
+        );
+        let restored_samples = restored_mu.into_inner().unwrap();
+        assert_eq!(restored_samples.len(), 2);
+        // Every restored (class, rel_prio) must match one of the captured originals.
+        for &(rq, rr) in &restored_samples {
+            assert!(
+                orig_samples
+                    .iter()
+                    .any(|&(oq, or)| oq as u32 == rq as u32 && or == rr),
+                "restored ({rq:?}, {rr}) not in original {orig_samples:?}"
+            );
+        }
     }
 }

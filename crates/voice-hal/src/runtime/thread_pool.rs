@@ -57,6 +57,29 @@ pub fn current_thread_qos() -> ThreadQosClass {
     CURRENT_THREAD_QOS.get()
 }
 
+/// Update the calling thread's logical [`ThreadQosClass`] (used by pool workers).
+#[inline]
+pub(crate) fn set_logical_thread_qos(qos: ThreadQosClass) {
+    CURRENT_THREAD_QOS.set(qos);
+}
+
+#[cfg(target_vendor = "apple")]
+pub(crate) fn query_apple_thread_qos() -> Option<(libc::qos_class_t, libc::c_int)> {
+    let mut cur_qos = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+    let mut cur_rel: libc::c_int = 0;
+    // SAFETY: `pthread_self()` is always valid for the calling thread, and both out-pointers
+    // refer to live stack variables for the duration of the call.
+    let rc =
+        unsafe { libc::pthread_get_qos_class_np(libc::pthread_self(), &mut cur_qos, &mut cur_rel) };
+    (rc == 0).then_some((cur_qos, cur_rel))
+}
+
+#[cfg(target_vendor = "apple")]
+pub(crate) fn restore_apple_thread_qos(qos: libc::qos_class_t, rel_prio: libc::c_int) -> bool {
+    // SAFETY: restores a previously queried XNU QoS class and relative priority on self.
+    unsafe { libc::pthread_set_qos_class_self_np(qos, rel_prio) == 0 }
+}
+
 /// RAII guard restoring the calling thread's logical (and on Apple, native XNU) QoS class on drop.
 pub struct ScopedThreadQosGuard {
     prev_qos: ThreadQosClass,
@@ -71,8 +94,7 @@ impl Drop for ScopedThreadQosGuard {
         CURRENT_THREAD_QOS.set(self.prev_qos);
         #[cfg(target_vendor = "apple")]
         if let Some((prev_qos, prev_rel)) = self.prev_native {
-            // SAFETY: restores the calling thread's previously queried QoS class.
-            let _ = unsafe { libc::pthread_set_qos_class_self_np(prev_qos, prev_rel) };
+            let _ = restore_apple_thread_qos(prev_qos, prev_rel);
         }
     }
 }
@@ -82,28 +104,16 @@ impl Drop for ScopedThreadQosGuard {
 pub fn scoped_thread_qos(qos: ThreadQosClass) -> ScopedThreadQosGuard {
     let prev_qos = CURRENT_THREAD_QOS.replace(qos);
     #[cfg(target_vendor = "apple")]
-    let prev_native = {
-        let mut cur_qos = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
-        let mut cur_rel: libc::c_int = 0;
-        // SAFETY: `pthread_self()` is always valid for the calling thread, and both out-pointers
-        // refer to live stack variables for the duration of the call.
-        let rc = unsafe {
-            libc::pthread_get_qos_class_np(libc::pthread_self(), &mut cur_qos, &mut cur_rel)
-        };
+    let prev_native = query_apple_thread_qos().and_then(|(cur_qos, cur_rel)| {
         let target = match qos {
             ThreadQosClass::Foreground => libc::qos_class_t::QOS_CLASS_USER_INITIATED,
             ThreadQosClass::Utility => libc::qos_class_t::QOS_CLASS_UTILITY,
             ThreadQosClass::Background => libc::qos_class_t::QOS_CLASS_BACKGROUND,
         };
         // SAFETY: `pthread_set_qos_class_self_np` applies a scheduling hint to the calling thread.
-        let set_rc = unsafe { libc::pthread_set_qos_class_self_np(target, 0) };
-        if set_rc != 0 {
-            eprintln!(
-                "[voice-hal] pthread_set_qos_class_self_np failed for scoped qos={qos:?} rc={set_rc}"
-            );
-        }
-        (rc == 0).then_some((cur_qos, cur_rel))
-    };
+        let ok = unsafe { libc::pthread_set_qos_class_self_np(target, 0) == 0 };
+        ok.then_some((cur_qos, cur_rel))
+    });
     ScopedThreadQosGuard {
         prev_qos,
         #[cfg(target_vendor = "apple")]
@@ -934,7 +944,7 @@ fn compute_slice(
 }
 
 #[cfg(target_vendor = "apple")]
-pub(crate) fn apply_apple_worker_qos(role: ClusterRole, qos: ThreadQosClass) {
+pub(crate) fn apply_apple_worker_qos(role: ClusterRole, qos: ThreadQosClass) -> bool {
     let target = match qos {
         ThreadQosClass::Foreground => match role {
             ClusterRole::PrimeBurst | ClusterRole::AllNonLittle => {
@@ -948,22 +958,22 @@ pub(crate) fn apply_apple_worker_qos(role: ClusterRole, qos: ThreadQosClass) {
         ThreadQosClass::Background => libc::qos_class_t::QOS_CLASS_BACKGROUND,
     };
     // SAFETY: `pthread_set_qos_class_self_np` applies a scheduling hint to the calling thread.
-    let rc = unsafe { libc::pthread_set_qos_class_self_np(target, 0) };
-    if rc != 0 {
-        eprintln!(
-            "[voice-hal] pthread_set_qos_class_self_np failed for role={role:?} qos={qos:?} rc={rc}"
-        );
-    }
+    // Never log or panic here because callers may run on persistent worker loops.
+    unsafe { libc::pthread_set_qos_class_self_np(target, 0) == 0 }
 }
 
 #[cfg(not(target_vendor = "apple"))]
 #[inline]
-pub(crate) fn apply_apple_worker_qos(_role: ClusterRole, _qos: ThreadQosClass) {}
+pub(crate) fn apply_apple_worker_qos(_role: ClusterRole, _qos: ThreadQosClass) -> bool {
+    true
+}
 
 fn worker_loop(worker_id: usize, _core_id: usize, shared: Arc<SharedPool>) {
-    let mut applied_qos = ThreadQosClass::Foreground;
     #[cfg(target_vendor = "apple")]
-    apply_apple_worker_qos(shared.role, applied_qos);
+    let mut applied_qos =
+        apply_apple_worker_qos(shared.role, ThreadQosClass::Foreground).then_some(ThreadQosClass::Foreground);
+    #[cfg(not(target_vendor = "apple"))]
+    let mut applied_qos = Some(ThreadQosClass::Foreground);
     let mut applied_mask_epoch = shared.mask_epoch.load(Ordering::Acquire);
     {
         let mask = shared
@@ -985,14 +995,16 @@ fn worker_loop(worker_id: usize, _core_id: usize, shared: Arc<SharedPool>) {
         let mut need_work = obs_epoch != seen_epoch && worker_id < obs_active;
 
         if !need_work && obs_epoch == seen_epoch {
-            let is_foreground =
-                ThreadQosClass::from_u8(shared.active_qos.load(Ordering::Relaxed))
-                    == ThreadQosClass::Foreground;
-            let max_spins = if is_foreground {
+            #[cfg(target_vendor = "apple")]
+            let max_spins = if ThreadQosClass::from_u8(shared.active_qos.load(Ordering::Relaxed))
+                == ThreadQosClass::Foreground
+            {
                 shared.spin_iters.load(Ordering::Relaxed)
             } else {
                 0
             };
+            #[cfg(not(target_vendor = "apple"))]
+            let max_spins = shared.spin_iters.load(Ordering::Relaxed);
             for _ in 0..max_spins {
                 std::hint::spin_loop();
                 state = shared.dispatch_state.0.load(Ordering::Acquire);
@@ -1058,22 +1070,27 @@ fn worker_loop(worker_id: usize, _core_id: usize, shared: Arc<SharedPool>) {
             applied_mask_epoch = cur_mask_epoch;
         }
 
-        let desired_qos = ThreadQosClass::from_u8(shared.active_qos.load(Ordering::Acquire));
-        if desired_qos != applied_qos {
-            #[cfg(target_vendor = "apple")]
-            apply_apple_worker_qos(shared.role, desired_qos);
-            applied_qos = desired_qos;
-            #[cfg(test)]
-            {
-                shared
-                    .last_worker_qos
-                    .store(desired_qos as u8, Ordering::Release);
-                shared.worker_qos_transitions.fetch_add(1, Ordering::Release);
-            }
-        }
-
         seen_epoch = obs_epoch;
         let _done_guard = WorkerDoneGuard(&shared.done_count.0);
+
+        let desired_qos = ThreadQosClass::from_u8(shared.active_qos.load(Ordering::Acquire));
+        set_logical_thread_qos(desired_qos);
+        if applied_qos != Some(desired_qos) {
+            #[cfg(target_vendor = "apple")]
+            let ok = apply_apple_worker_qos(shared.role, desired_qos);
+            #[cfg(not(target_vendor = "apple"))]
+            let ok = true;
+            if ok {
+                applied_qos = Some(desired_qos);
+                #[cfg(test)]
+                {
+                    shared
+                        .last_worker_qos
+                        .store(desired_qos as u8, Ordering::Release);
+                    shared.worker_qos_transitions.fetch_add(1, Ordering::Release);
+                }
+            }
+        }
 
         // Safety: `dispatch_state` Acquire/SeqCst load synchronizes-with caller's SeqCst store after writing `job`.
         // Caller stays blocked in `EpochWaitGuard` until all `obs_active - 1` active workers drop `_done_guard`.
