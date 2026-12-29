@@ -506,3 +506,155 @@ fn drop_recovers_from_poisoned_locks_after_worker_panic() {
         "Drop must recover from poisoned locks without double-panic"
     );
 }
+
+#[test]
+fn scoped_thread_qos_nests_and_recovers_on_panic() {
+    assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
+    {
+        let _u = scoped_thread_qos(ThreadQosClass::Utility);
+        assert_eq!(current_thread_qos(), ThreadQosClass::Utility);
+        {
+            let _b = scoped_thread_qos(ThreadQosClass::Background);
+            assert_eq!(current_thread_qos(), ThreadQosClass::Background);
+        }
+        assert_eq!(current_thread_qos(), ThreadQosClass::Utility);
+
+        let panicked = catch_unwind(|| {
+            let _b = scoped_thread_qos(ThreadQosClass::Background);
+            assert_eq!(current_thread_qos(), ThreadQosClass::Background);
+            panic!("unwind qos guard");
+        });
+        assert!(panicked.is_err());
+        assert_eq!(current_thread_qos(), ThreadQosClass::Utility);
+    }
+    assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
+}
+
+#[test]
+fn cluster_pool_propagates_qos_and_parks_without_spinning_in_background() {
+    // Use a huge spin budget so background zero-spin parking is genuinely exercised.
+    let pool = ClusterThreadPool::with_cores_and_spin(
+        ClusterRole::PrimeBurst,
+        vec![0, 1, 2, 3],
+        50_000_000,
+    );
+    assert_eq!(
+        ThreadQosClass::from_u8(pool.shared.active_qos.load(Ordering::Acquire)),
+        ThreadQosClass::Foreground
+    );
+    assert_eq!(pool.shared.worker_qos_transitions.load(Ordering::Acquire), 0);
+
+    // 1. Utility dispatch propagates to all participating background workers.
+    {
+        let _u = scoped_thread_qos(ThreadQosClass::Utility);
+        let hits = AtomicUsize::new(0);
+        pool.parallel_for(256, 16, |start, end| {
+            hits.fetch_add(end - start, Ordering::Relaxed);
+        });
+        assert_eq!(hits.load(Ordering::Relaxed), 256);
+    }
+    assert_eq!(
+        ThreadQosClass::from_u8(pool.shared.active_qos.load(Ordering::Acquire)),
+        ThreadQosClass::Utility
+    );
+    assert_eq!(
+        ThreadQosClass::from_u8(pool.shared.last_worker_qos.load(Ordering::Acquire)),
+        ThreadQosClass::Utility
+    );
+    let t1 = pool.shared.worker_qos_transitions.load(Ordering::Acquire);
+    assert_eq!(t1, 3);
+
+    // Non-Foreground workers must skip the 50M spin loop and park promptly at 0% CPU.
+    for _ in 0..100 {
+        if pool.parked_workers() == 3 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        pool.parked_workers(),
+        3,
+        "non-Foreground workers must park cleanly without busy-spinning"
+    );
+
+    // 2. Background dispatch propagates to all participating background workers.
+    {
+        let _b = scoped_thread_qos(ThreadQosClass::Background);
+        let hits = AtomicUsize::new(0);
+        pool.parallel_for(256, 16, |start, end| {
+            hits.fetch_add(end - start, Ordering::Relaxed);
+        });
+        assert_eq!(hits.load(Ordering::Relaxed), 256);
+    }
+    assert_eq!(
+        ThreadQosClass::from_u8(pool.shared.last_worker_qos.load(Ordering::Acquire)),
+        ThreadQosClass::Background
+    );
+    let t2 = pool.shared.worker_qos_transitions.load(Ordering::Acquire);
+    assert_eq!(t2, 6);
+
+    // 3. Subsequent foreground dispatch restores all workers to Foreground.
+    let fg_hits = AtomicUsize::new(0);
+    pool.parallel_for(256, 16, |start, end| {
+        fg_hits.fetch_add(end - start, Ordering::Relaxed);
+    });
+    assert_eq!(fg_hits.load(Ordering::Relaxed), 256);
+    assert_eq!(
+        ThreadQosClass::from_u8(pool.shared.active_qos.load(Ordering::Acquire)),
+        ThreadQosClass::Foreground
+    );
+    assert_eq!(
+        ThreadQosClass::from_u8(pool.shared.last_worker_qos.load(Ordering::Acquire)),
+        ThreadQosClass::Foreground
+    );
+    assert_eq!(pool.shared.worker_qos_transitions.load(Ordering::Acquire), 9);
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn apple_native_qos_switches_caller_and_cluster_workers_and_restores() {
+    fn query_self_qos() -> libc::qos_class_t {
+        let mut qos = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+        let mut rel: libc::c_int = 0;
+        // SAFETY: `pthread_self()` is always valid for the calling thread.
+        let rc = unsafe { libc::pthread_get_qos_class_np(libc::pthread_self(), &mut qos, &mut rel) };
+        assert_eq!(rc, 0, "pthread_get_qos_class_np failed: rc={rc}");
+        qos
+    }
+
+    let initial_qos = query_self_qos();
+    let pool = ClusterThreadPool::with_cores(ClusterRole::PrimeBurst, vec![0, 1, 2, 3]);
+    let caller_tid = thread::current().id();
+    let worker_saw_utility = AtomicUsize::new(0);
+    let worker_saw_interactive = AtomicUsize::new(0);
+
+    {
+        let _u = scoped_thread_qos(ThreadQosClass::Utility);
+        assert_eq!(
+            query_self_qos() as u32,
+            libc::qos_class_t::QOS_CLASS_UTILITY as u32
+        );
+        pool.parallel_for(256, 16, |_, _| {
+            if thread::current().id() != caller_tid {
+                assert_eq!(
+                    query_self_qos() as u32,
+                    libc::qos_class_t::QOS_CLASS_UTILITY as u32
+                );
+                worker_saw_utility.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    }
+    assert_eq!(query_self_qos() as u32, initial_qos as u32);
+    assert!(worker_saw_utility.load(Ordering::Relaxed) >= 1);
+
+    pool.parallel_for(256, 16, |_, _| {
+        if thread::current().id() != caller_tid {
+            assert_eq!(
+                query_self_qos() as u32,
+                libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE as u32
+            );
+            worker_saw_interactive.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    assert!(worker_saw_interactive.load(Ordering::Relaxed) >= 1);
+}

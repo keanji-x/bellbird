@@ -591,6 +591,11 @@ impl AceMusicPipeline {
                 None => &mut noop_align,
             };
         let _reentrant = PipelineReentrantGuard::enter(self)?;
+        let _bg_qos = req.is_background.then(|| {
+            voice_hal::thread_pool::scoped_thread_qos(
+                voice_hal::thread_pool::ThreadQosClass::Utility,
+            )
+        });
         let mut npu_guard = Some(self.npu_gate.acquire(cancel)?);
         let gpu_ticket = self.gpu_gate.allocate_ticket();
         let (t_total, cfg) = (Instant::now(), self.effective_config(req)?);

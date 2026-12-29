@@ -30,7 +30,8 @@ pub use soc_registry::{
     HEXAGON_ARCH_SPECS, SOC_REGISTRY_ENTRIES, SOC_REGISTRY_SCHEMA_VERSION,
 };
 pub use thread_pool::{
-    pin_current_thread_to_mask, ClusterRole, ClusterThreadPool, WorkerCapGuard,
+    current_thread_qos, pin_current_thread_to_mask, scoped_thread_qos, ClusterRole,
+    ClusterThreadPool, ScopedThreadQosGuard, ThreadQosClass, WorkerCapGuard,
 };
 pub use topology::{
     ClusterKind, CpuCluster, DeviceProfile, HexagonCapabilities, IsaFeatures, IsaTier,

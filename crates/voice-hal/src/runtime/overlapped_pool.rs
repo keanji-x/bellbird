@@ -16,7 +16,7 @@
 
 use std::cell::RefCell;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -51,6 +51,9 @@ impl Drop for ReentrancyGuard {
     }
 }
 
+use crate::runtime::thread_pool::{
+    apply_apple_worker_qos, current_thread_qos, ClusterRole, ThreadQosClass,
+};
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
 use crate::runtime::thread_pool::pin_current_thread_to_mask;
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
@@ -78,6 +81,11 @@ struct PoolInner {
     next_idx: AtomicUsize,
     aborted: AtomicBool,
     panicked: AtomicBool,
+    active_qos: AtomicU8,
+    #[cfg(test)]
+    last_worker_qos: AtomicU8,
+    #[cfg(test)]
+    worker_qos_transitions: AtomicUsize,
 }
 
 struct ActiveGuard<'a>(&'a PoolInner);
@@ -224,6 +232,11 @@ impl OverlappedWorkerPool {
             next_idx: AtomicUsize::new(0),
             aborted: AtomicBool::new(false),
             panicked: AtomicBool::new(false),
+            active_qos: AtomicU8::new(ThreadQosClass::Foreground as u8),
+            #[cfg(test)]
+            last_worker_qos: AtomicU8::new(ThreadQosClass::Foreground as u8),
+            #[cfg(test)]
+            worker_qos_transitions: AtomicUsize::new(0),
         });
         let safe_name = sanitize_thread_name(thread_name);
         let masks = discover_big_core_worker_masks(extra_workers);
@@ -268,8 +281,9 @@ impl OverlappedWorkerPool {
         let pool_id = Arc::as_ptr(&inner) as usize;
         let _reentry = ReentrancyGuard::enter(pool_id);
         let mut seen_gen = 0u64;
+        let mut applied_qos = ThreadQosClass::Foreground;
         loop {
-            let (job_ptr, total) = {
+            let (job_ptr, total, desired_qos) = {
                 let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     if st.shutdown {
@@ -279,13 +293,26 @@ impl OverlappedWorkerPool {
                         if let Some((ptr, total)) = st.job {
                             seen_gen = st.generation;
                             st.active_workers += 1;
-                            break (ptr, total);
+                            let q =
+                                ThreadQosClass::from_u8(inner.active_qos.load(Ordering::Acquire));
+                            break (ptr, total, q);
                         }
                     }
                     st = inner.work_cv.wait(st).unwrap_or_else(|e| e.into_inner());
                 }
             };
             let _active_guard = ActiveGuard(&inner);
+            if desired_qos != applied_qos {
+                apply_apple_worker_qos(ClusterRole::PerfSteady, desired_qos);
+                applied_qos = desired_qos;
+                #[cfg(test)]
+                {
+                    inner
+                        .last_worker_qos
+                        .store(desired_qos as u8, Ordering::Release);
+                    inner.worker_qos_transitions.fetch_add(1, Ordering::Release);
+                }
+            }
             // Safety: `JoinGuard` holds `dispatch_mu` and waits for `active_workers == 0`
             // before clearing the caller's stack frame.
             let f_ref: &(dyn Fn(usize) + Sync) = unsafe { &*job_ptr };
@@ -326,8 +353,12 @@ impl OverlappedWorkerPool {
         self.inner.aborted.store(false, Ordering::Relaxed);
         self.inner.panicked.store(false, Ordering::Relaxed);
 
+        let caller_qos = current_thread_qos();
         {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.inner
+                .active_qos
+                .store(caller_qos as u8, Ordering::Release);
             st.job = Some((f_static, total_items));
             st.generation = st.generation.wrapping_add(1);
             self.inner.work_cv.notify_all();
@@ -717,5 +748,104 @@ mod tests {
             count.fetch_add(1, Ordering::Relaxed);
         });
         assert_eq!(count.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn dispatch_and_overlapped_propagate_thread_qos_and_restore_foreground() {
+        use crate::runtime::thread_pool::{current_thread_qos, scoped_thread_qos};
+
+        assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
+        let pool = OverlappedWorkerPool::new("hal-qos-test", 2);
+        assert_eq!(pool.num_extra_workers(), 2);
+
+        // 1. dispatch_overlapped under Utility deterministically runs workers at Utility.
+        let worker_started = AtomicBool::new(false);
+        {
+            let _bg = scoped_thread_qos(ThreadQosClass::Utility);
+            let res: Option<Result<(), &'static str>> = pool.dispatch_overlapped(
+                4,
+                &|_| {
+                    worker_started.store(true, Ordering::Release);
+                },
+                &|| false,
+                || {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !worker_started.load(Ordering::Acquire) && Instant::now() < deadline {
+                        std::thread::yield_now();
+                    }
+                    assert!(worker_started.load(Ordering::Acquire));
+                    Ok(())
+                },
+            );
+            assert_eq!(res, Some(Ok(())));
+        }
+        assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
+        assert_eq!(
+            ThreadQosClass::from_u8(pool.inner.last_worker_qos.load(Ordering::Acquire)),
+            ThreadQosClass::Utility
+        );
+        let transitions_after_overlap_util =
+            pool.inner.worker_qos_transitions.load(Ordering::Acquire);
+        assert!(transitions_after_overlap_util >= 1);
+
+        // 2. Subsequent foreground dispatch_overlapped restores workers to Foreground.
+        let fg_worker_started = AtomicBool::new(false);
+        let fg_res: Option<Result<(), &'static str>> = pool.dispatch_overlapped(
+            4,
+            &|_| {
+                fg_worker_started.store(true, Ordering::Release);
+            },
+            &|| false,
+            || {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !fg_worker_started.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                assert!(fg_worker_started.load(Ordering::Acquire));
+                Ok(())
+            },
+        );
+        assert_eq!(fg_res, Some(Ok(())));
+        assert_eq!(
+            ThreadQosClass::from_u8(pool.inner.last_worker_qos.load(Ordering::Acquire)),
+            ThreadQosClass::Foreground
+        );
+        let transitions_after_fg = pool.inner.worker_qos_transitions.load(Ordering::Acquire);
+        assert!(transitions_after_fg > transitions_after_overlap_util);
+
+        // 3. Plain dispatch under Utility switches workers to Utility (use a brief barrier-free
+        //    spread so at least one background worker claims an item).
+        let hits = AtomicUsize::new(0);
+        {
+            let _bg = scoped_thread_qos(ThreadQosClass::Utility);
+            pool.dispatch(16, &|_| {
+                std::thread::sleep(Duration::from_millis(1));
+                hits.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 16);
+        assert_eq!(
+            ThreadQosClass::from_u8(pool.inner.last_worker_qos.load(Ordering::Acquire)),
+            ThreadQosClass::Utility
+        );
+        let transitions_after_dispatch_util =
+            pool.inner.worker_qos_transitions.load(Ordering::Acquire);
+        assert!(transitions_after_dispatch_util > transitions_after_fg);
+
+        // 4. Subsequent foreground dispatch restores workers to Foreground.
+        let fg_hits = AtomicUsize::new(0);
+        pool.dispatch(16, &|_| {
+            std::thread::sleep(Duration::from_millis(1));
+            fg_hits.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(fg_hits.load(Ordering::Relaxed), 16);
+        assert_eq!(
+            ThreadQosClass::from_u8(pool.inner.last_worker_qos.load(Ordering::Acquire)),
+            ThreadQosClass::Foreground
+        );
+        assert!(
+            pool.inner.worker_qos_transitions.load(Ordering::Acquire)
+                > transitions_after_dispatch_util
+        );
     }
 }
