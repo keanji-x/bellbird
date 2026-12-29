@@ -11,6 +11,9 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 
 #include <algorithm>
@@ -826,15 +829,20 @@ inline bool read_symlink_target_at(
     if (cap < 256u) cap = 256u;
     constexpr size_t kMaxCap = 65536u;
     while (cap <= kMaxCap) {
-        std::string buf(cap, '\0');
-        const ssize_t n = ::readlinkat(dir_fd, name, buf.data(), buf.size());
-        if (n < 0) return false;
-        if (static_cast<size_t>(n) < buf.size()) {
-            buf.resize(static_cast<size_t>(n));
-            *out_target = std::move(buf);
+        out_target->assign(cap, '\0');
+        const ssize_t n = ::readlinkat(dir_fd, name, out_target->data(), out_target->size());
+        if (n < 0) {
+            out_target->clear();
+            return false;
+        }
+        if (static_cast<size_t>(n) < out_target->size()) {
+            out_target->resize(static_cast<size_t>(n));
             return true;
         }
-        if (cap == kMaxCap) return false;
+        if (cap == kMaxCap) {
+            out_target->clear();
+            return false;
+        }
         cap = std::min(cap * 2u, kMaxCap);
     }
     return false;
@@ -974,9 +982,12 @@ struct ScopedFlock {
     ScopedFlock& operator=(const ScopedFlock&) = delete;
 };
 
-inline void remove_flat_dir_best_effort(int parent_fd, const std::string& dir_name) noexcept {
+inline void remove_flat_dir_best_effort(int parent_fd, const char* dir_name) noexcept {
+    if (parent_fd < 0 || dir_name == nullptr || dir_name[0] == '\0') {
+        return;
+    }
     constexpr int kDirOpenFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
-    const int raw_fd = ::openat(parent_fd, dir_name.c_str(), kDirOpenFlags);
+    const int raw_fd = ::openat(parent_fd, dir_name, kDirOpenFlags);
     if (raw_fd >= 0) {
         ScopedFd dir_fd(raw_fd);
         const int dup_fd = ::dup(dir_fd.fd);
@@ -1004,7 +1015,7 @@ inline void remove_flat_dir_best_effort(int parent_fd, const std::string& dir_na
             }
         }
     }
-    (void)::unlinkat(parent_fd, dir_name.c_str(), AT_REMOVEDIR);
+    (void)::unlinkat(parent_fd, dir_name, AT_REMOVEDIR);
 }
 
 inline uint64_t next_staging_seq() noexcept {
@@ -1012,29 +1023,66 @@ inline uint64_t next_staging_seq() noexcept {
     return g_seq.fetch_add(1u, std::memory_order_relaxed);
 }
 
-// Reconcile an isolated vendor-specific staging directory containing ONLY symlinks to
-// `active_vendor`'s dispatch library (required) and compiler plugin library (optional) in
-// `realpath(runtime_dir)`.
-//
-// Concurrency & atomicity guarantees:
-//   - Acquires a cross-process exclusive `flock` on `<parent_dir>/.<leaf_name>.lock` (stored
-//     in `parent_dir`, NEVER inside `leaf_name`, so LiteRT never scans it).
-//   - Fast-path returns immediately without disk mutation when `leaf_name` already contains
-//     only the exact expected symlinks.
-//   - On cold create or stale repair, populates a private temp dir `.tmp_<leaf>_<pid>_<seq>`,
-//     verifies every symlink with `readlinkat`, and publishes atomically via `renameat`
-//     (rolling back if swapping a stale dir fails). RAII cleans up `.tmp_*` on any failure
-//     and best-effort removes `.old_*` after a successful swap.
-//   - All directory operations use dirfd + `*at` syscalls with `O_DIRECTORY | O_NOFOLLOW |
-//     O_CLOEXEC`. Fails closed if parent, lock, or staging dir is a symlink/non-dir, if the
-//     required dispatch lib is missing, or if any subdirectory / non-regular entry exists
-//     inside `staging_dir`.
-inline bool reconcile_vendor_library_dir(
-    const std::string& runtime_dir,
-    const std::string& staging_dir,
-    NpuVendor          active_vendor,
-    std::string*       err_out
+namespace detail {
+
+#if defined(__linux__) && defined(SYS_renameat2)
+#ifndef RENAME_EXCHANGE
+inline constexpr unsigned int kRenameExchangeFlag = 2u;
+#else
+inline constexpr unsigned int kRenameExchangeFlag = static_cast<unsigned int>(RENAME_EXCHANGE);
+#endif
+#endif
+
+struct VendorReconcileOps {
+    int (*symlinkat_fn)(const char* target, int newdirfd, const char* linkpath) = nullptr;
+    int (*renameat_fn)(int olddirfd, const char* oldpath, int newdirfd, const char* newpath) = nullptr;
+    int (*exchange_dir_fn)(int dirfd, const char* tmp_name, const char* leaf_name) = nullptr;
+};
+
+inline int default_symlinkat(const char* target, int newdirfd, const char* linkpath) noexcept {
+    return ::symlinkat(target, newdirfd, linkpath);
+}
+
+inline int default_renameat(
+    int olddirfd, const char* oldpath, int newdirfd, const char* newpath
+) noexcept {
+    return ::renameat(olddirfd, oldpath, newdirfd, newpath);
+}
+
+inline int default_exchange_dir(int dirfd, const char* tmp_name, const char* leaf_name) noexcept {
+#if defined(__linux__) && defined(SYS_renameat2)
+    return static_cast<int>(
+        ::syscall(SYS_renameat2, dirfd, tmp_name, dirfd, leaf_name, kRenameExchangeFlag));
+#else
+    (void)dirfd;
+    (void)tmp_name;
+    (void)leaf_name;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+inline VendorReconcileOps default_vendor_reconcile_ops() noexcept {
+    return VendorReconcileOps{
+        &default_symlinkat,
+        &default_renameat,
+        &default_exchange_dir,
+    };
+}
+
+// Core implementation parameterized by `VendorReconcileOps` so fault-injection tests exercise
+// the exact production code paths with zero dead wrappers.
+inline bool reconcile_vendor_library_dir_with_ops(
+    const std::string&        runtime_dir,
+    const std::string&        staging_dir,
+    NpuVendor                 active_vendor,
+    const VendorReconcileOps& ops,
+    std::string*              err_out
 ) {
+    if (ops.symlinkat_fn == nullptr || ops.renameat_fn == nullptr || ops.exchange_dir_fn == nullptr) {
+        if (err_out) *err_out = "reconcile_vendor_library_dir: NULL ops function pointer";
+        return false;
+    }
     const char* dispatch_lib = vendor_dispatch_lib_name(active_vendor);
     const char* compiler_lib = vendor_compiler_plugin_lib_name(active_vendor);
     if (dispatch_lib == nullptr || compiler_lib == nullptr) {
@@ -1073,6 +1121,27 @@ inline bool reconcile_vendor_library_dir(
         return false;
     }
 
+    // Pre-allocate ALL strings and buffers BEFORE any mutating filesystem call so cleanup
+    // and rollback paths never allocate.
+    const std::string lock_name = "." + leaf_name + ".lock";
+    std::string tmp_buf(leaf_name.size() + 64u, '\0');
+    std::string old_buf(leaf_name.size() + 64u, '\0');
+    std::vector<std::pair<std::string, std::string>> expected;
+    expected.reserve(2u);
+    expected.emplace_back(dispatch_lib, dispatch_target);
+    if (has_compiler) {
+        expected.emplace_back(compiler_lib, compiler_target);
+    }
+    std::string verify_buf;
+    verify_buf.reserve(4096u);
+
+    auto find_expected_target = [&](const char* name) -> const std::string* {
+        for (const auto& kv : expected) {
+            if (kv.first == name) return &kv.second;
+        }
+        return nullptr;
+    };
+
     constexpr int kDirOpenFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
     int raw_parent_fd = ::open(parent_dir.c_str(), kDirOpenFlags);
     if (raw_parent_fd < 0 && errno == ENOENT) {
@@ -1104,7 +1173,6 @@ inline bool reconcile_vendor_library_dir(
     }
 
     // Cross-process exclusive advisory lock stored in parent_dir (never inside leaf_name).
-    const std::string lock_name = "." + leaf_name + ".lock";
     const int raw_lock_fd = ::openat(
         parent_fd.fd, lock_name.c_str(), O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (raw_lock_fd < 0) {
@@ -1140,20 +1208,8 @@ inline bool reconcile_vendor_library_dir(
     lock_fd_check.fd = -1;
     ScopedFlock lock_guard(locked_raw);
 
-    std::vector<std::pair<std::string, std::string>> expected;
-    expected.emplace_back(dispatch_lib, dispatch_target);
-    if (has_compiler) {
-        expected.emplace_back(compiler_lib, compiler_target);
-    }
-    auto find_expected_target = [&](const char* name) -> const std::string* {
-        for (const auto& kv : expected) {
-            if (kv.first == name) return &kv.second;
-        }
-        return nullptr;
-    };
-
     // Fast-path check under the lock: inspect existing `leaf_name` without touching disk.
-    bool leaf_exists_stale = false;
+    bool leaf_existed = false;
     {
         const int raw_leaf_fd = ::openat(parent_fd.fd, leaf_name.c_str(), kDirOpenFlags);
         if (raw_leaf_fd >= 0) {
@@ -1235,9 +1291,8 @@ inline bool reconcile_vendor_library_dir(
                     has_mismatch = true;
                     continue;
                 }
-                std::string cur_target;
-                if (!read_symlink_target_at(leaf_fd.fd, dname, st.st_size, &cur_target) ||
-                    cur_target != *want_target) {
+                if (!read_symlink_target_at(leaf_fd.fd, dname, st.st_size, &verify_buf) ||
+                    verify_buf != *want_target) {
                     has_mismatch = true;
                     continue;
                 }
@@ -1246,9 +1301,9 @@ inline bool reconcile_vendor_library_dir(
             if (!has_mismatch && matched_expected == expected.size()) {
                 return true;
             }
-            leaf_exists_stale = true;
+            leaf_existed = true;
         } else if (errno == ENOENT) {
-            leaf_exists_stale = false;
+            leaf_existed = false;
         } else {
             const int saved_errno = errno;
             if (err_out) {
@@ -1259,16 +1314,48 @@ inline bool reconcile_vendor_library_dir(
         }
     }
 
-    // Populate a private temp dir inside `parent_fd`, verify every symlink, then publish
-    // atomically via `renameat` under the lock.
+    // Strictly noexcept RAII guards storing only raw pointers/fds/scalars (zero heap alloc).
+    struct TempDirGuard {
+        int parent_fd = -1;
+        int tmp_fd = -1;
+        const char* tmp_name = nullptr;
+        const std::pair<std::string, std::string>* expected_data = nullptr;
+        size_t created_count = 0u;
+        bool active = false;
+
+        ~TempDirGuard() noexcept {
+            if (active) {
+                if (tmp_fd >= 0) {
+                    for (size_t i = 0u; i < created_count; ++i) {
+                        (void)::unlinkat(tmp_fd, expected_data[i].first.c_str(), 0);
+                    }
+                }
+                if (tmp_fd >= 0) {
+                    (void)::close(tmp_fd);
+                    tmp_fd = -1;
+                }
+                if (parent_fd >= 0 && tmp_name != nullptr && tmp_name[0] != '\0') {
+                    (void)::unlinkat(parent_fd, tmp_name, AT_REMOVEDIR);
+                }
+            } else if (tmp_fd >= 0) {
+                (void)::close(tmp_fd);
+                tmp_fd = -1;
+            }
+        }
+    } tmp_guard{parent_fd.fd, -1, tmp_buf.c_str(), expected.data(), 0u, false};
+
     const unsigned long pid_ul = static_cast<unsigned long>(::getpid());
-    std::string tmp_name;
     bool tmp_created = false;
     for (int attempt = 0; attempt < 8; ++attempt) {
-        const std::string cand = ".tmp_" + leaf_name + "_" + std::to_string(pid_ul) + "_" +
-                                 std::to_string(next_staging_seq());
-        if (::mkdirat(parent_fd.fd, cand.c_str(), 0700) == 0) {
-            tmp_name = cand;
+        const int n = std::snprintf(
+            tmp_buf.data(), tmp_buf.size(), ".tmp_%s_%lu_%llu",
+            leaf_name.c_str(), pid_ul, static_cast<unsigned long long>(next_staging_seq()));
+        if (n <= 0 || static_cast<size_t>(n) >= tmp_buf.size()) {
+            errno = ENAMETOOLONG;
+            break;
+        }
+        if (::mkdirat(parent_fd.fd, tmp_buf.c_str(), 0700) == 0) {
+            tmp_guard.active = true;
             tmp_created = true;
             break;
         }
@@ -1285,72 +1372,55 @@ inline bool reconcile_vendor_library_dir(
         return false;
     }
 
-    int raw_tmp_fd = ::openat(parent_fd.fd, tmp_name.c_str(), kDirOpenFlags);
+    const int raw_tmp_fd = ::openat(parent_fd.fd, tmp_buf.c_str(), kDirOpenFlags);
     if (raw_tmp_fd < 0) {
         const int saved_errno = errno;
-        (void)::unlinkat(parent_fd.fd, tmp_name.c_str(), AT_REMOVEDIR);
         if (err_out) {
             *err_out = "openat failed for temp vendor staging dir '" +
-                       voice_qnn::join_path_simple(parent_dir, tmp_name) +
+                       voice_qnn::join_path_simple(parent_dir, tmp_buf.c_str()) +
                        "': " + std::strerror(saved_errno);
         }
         return false;
     }
-    ScopedFd tmp_fd(raw_tmp_fd);
-
-    struct TempDirGuard {
-        int parent_fd;
-        int tmp_fd;
-        const std::string& tmp_name;
-        std::vector<std::string> created_links;
-        bool armed = true;
-        ~TempDirGuard() noexcept {
-            if (!armed) return;
-            for (const auto& name : created_links) {
-                (void)::unlinkat(tmp_fd, name.c_str(), 0);
-            }
-            (void)::unlinkat(parent_fd, tmp_name.c_str(), AT_REMOVEDIR);
-        }
-    } tmp_guard{parent_fd.fd, tmp_fd.fd, tmp_name, {}, true};
+    tmp_guard.tmp_fd = raw_tmp_fd;
 
     struct stat tst {};
-    if (::fstat(tmp_fd.fd, &tst) != 0 || !S_ISDIR(tst.st_mode)) {
+    if (::fstat(tmp_guard.tmp_fd, &tst) != 0 || !S_ISDIR(tst.st_mode)) {
         if (err_out) {
             *err_out = "temp vendor staging path is not a real directory: " +
-                       voice_qnn::join_path_simple(parent_dir, tmp_name);
+                       voice_qnn::join_path_simple(parent_dir, tmp_buf.c_str());
         }
         return false;
     }
 
-    for (const auto& kv : expected) {
-        const std::string& lib_name = kv.first;
-        const std::string& want_target = kv.second;
-        if (::symlinkat(want_target.c_str(), tmp_fd.fd, lib_name.c_str()) != 0) {
+    for (size_t i = 0u; i < expected.size(); ++i) {
+        const char* lib_name = expected[i].first.c_str();
+        const std::string& want_target = expected[i].second;
+        if (ops.symlinkat_fn(want_target.c_str(), tmp_guard.tmp_fd, lib_name) != 0) {
             const int saved_errno = errno;
             if (err_out) {
-                *err_out = "symlinkat failed for temp '" + lib_name + "' -> '" + want_target +
-                           "': " + std::strerror(saved_errno);
+                *err_out = "symlinkat failed for temp '" + expected[i].first + "' -> '" +
+                           want_target + "': " + std::strerror(saved_errno);
             }
             return false;
         }
-        tmp_guard.created_links.push_back(lib_name);
+        tmp_guard.created_count = i + 1u;
 
         struct stat st {};
-        std::string actual_target;
-        if (::fstatat(tmp_fd.fd, lib_name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+        if (::fstatat(tmp_guard.tmp_fd, lib_name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
             !S_ISLNK(st.st_mode) ||
-            !read_symlink_target_at(tmp_fd.fd, lib_name.c_str(), st.st_size, &actual_target) ||
-            actual_target != want_target) {
+            !read_symlink_target_at(tmp_guard.tmp_fd, lib_name, st.st_size, &verify_buf) ||
+            verify_buf != want_target) {
             if (err_out) {
                 *err_out = "symlink verification failed in temp vendor staging dir for '" +
-                           lib_name + "'";
+                           expected[i].first + "'";
             }
             return false;
         }
     }
 
-    if (!leaf_exists_stale) {
-        if (::renameat(parent_fd.fd, tmp_name.c_str(), parent_fd.fd, leaf_name.c_str()) != 0) {
+    if (!leaf_existed) {
+        if (ops.renameat_fn(parent_fd.fd, tmp_buf.c_str(), parent_fd.fd, leaf_name.c_str()) != 0) {
             const int saved_errno = errno;
             if (err_out) {
                 *err_out = "renameat(publish) failed for vendor staging dir '" + clean_staging +
@@ -1358,17 +1428,52 @@ inline bool reconcile_vendor_library_dir(
             }
             return false;
         }
-        tmp_guard.armed = false;
+        tmp_guard.active = false;
         return true;
     }
 
-    std::string old_name;
+    // Prefer single-syscall atomic RENAME_EXCHANGE on Linux/Android (zero missing-path window).
+    const int ex_rc = ops.exchange_dir_fn(parent_fd.fd, tmp_buf.c_str(), leaf_name.c_str());
+    if (ex_rc == 0) {
+        tmp_guard.active = false;
+        // `tmp_buf` now holds the old stale directory; remove its entries and rmdir it.
+        remove_flat_dir_best_effort(parent_fd.fd, tmp_buf.c_str());
+        return true;
+    }
+    const int ex_errno = errno;
+    if (ex_errno != ENOSYS && ex_errno != EINVAL && ex_errno != EOPNOTSUPP) {
+        if (err_out) {
+            *err_out = "renameat2(RENAME_EXCHANGE) failed for vendor staging dir '" +
+                       clean_staging + "': " + std::strerror(ex_errno);
+        }
+        return false;
+    }
+
+    // Fallback two-step swap with strictly noexcept rollback guard.
+    struct OldDirRollbackGuard {
+        int parent_fd = -1;
+        const char* old_name = nullptr;
+        const char* leaf_name = nullptr;
+        bool active = false;
+
+        ~OldDirRollbackGuard() noexcept {
+            if (active && parent_fd >= 0 && old_name != nullptr && leaf_name != nullptr) {
+                (void)::renameat(parent_fd, old_name, parent_fd, leaf_name);
+            }
+        }
+    } old_guard{parent_fd.fd, old_buf.c_str(), leaf_name.c_str(), false};
+
     bool moved_old = false;
     for (int attempt = 0; attempt < 8; ++attempt) {
-        const std::string cand = ".old_" + leaf_name + "_" + std::to_string(pid_ul) + "_" +
-                                 std::to_string(next_staging_seq());
-        if (::renameat(parent_fd.fd, leaf_name.c_str(), parent_fd.fd, cand.c_str()) == 0) {
-            old_name = cand;
+        const int n = std::snprintf(
+            old_buf.data(), old_buf.size(), ".old_%s_%lu_%llu",
+            leaf_name.c_str(), pid_ul, static_cast<unsigned long long>(next_staging_seq()));
+        if (n <= 0 || static_cast<size_t>(n) >= old_buf.size()) {
+            errno = ENAMETOOLONG;
+            break;
+        }
+        if (ops.renameat_fn(parent_fd.fd, leaf_name.c_str(), parent_fd.fd, old_buf.c_str()) == 0) {
+            old_guard.active = true;
             moved_old = true;
             break;
         }
@@ -1385,18 +1490,47 @@ inline bool reconcile_vendor_library_dir(
         return false;
     }
 
-    if (::renameat(parent_fd.fd, tmp_name.c_str(), parent_fd.fd, leaf_name.c_str()) != 0) {
+    if (ops.renameat_fn(parent_fd.fd, tmp_buf.c_str(), parent_fd.fd, leaf_name.c_str()) != 0) {
         const int saved_errno = errno;
-        (void)::renameat(parent_fd.fd, old_name.c_str(), parent_fd.fd, leaf_name.c_str());
         if (err_out) {
             *err_out = "renameat(publish) failed for vendor staging dir '" + clean_staging +
                        "': " + std::strerror(saved_errno);
         }
         return false;
     }
-    tmp_guard.armed = false;
-    remove_flat_dir_best_effort(parent_fd.fd, old_name);
+    old_guard.active = false;
+    tmp_guard.active = false;
+    remove_flat_dir_best_effort(parent_fd.fd, old_buf.c_str());
     return true;
+}
+
+}  // namespace detail
+
+// Reconcile an isolated vendor-specific staging directory containing ONLY symlinks to
+// `active_vendor`'s dispatch library (required) and compiler plugin library (optional) in
+// `realpath(runtime_dir)`.
+//
+// Concurrency & atomicity guarantees:
+//   - Acquires a cross-process exclusive `flock` on `<parent_dir>/.<leaf_name>.lock` (stored
+//     in `parent_dir`, NEVER inside `leaf_name`, so LiteRT never scans it).
+//   - Fast-path returns immediately without disk mutation when `leaf_name` already contains
+//     only the exact expected symlinks.
+//   - On cold create or stale repair, populates a private temp dir `.tmp_<leaf>_<pid>_<seq>`,
+//     verifies every symlink with `readlinkat`, and publishes atomically via
+//     `renameat2(RENAME_EXCHANGE)` (or two-step `renameat` with `noexcept` rollback when
+//     unavailable). Strictly `noexcept` RAII guards remove `.tmp_*` on any failure.
+//   - All directory operations use dirfd + `*at` syscalls with `O_DIRECTORY | O_NOFOLLOW |
+//     O_CLOEXEC`. Fails closed if parent, lock, or staging dir is a symlink/non-dir, if the
+//     required dispatch lib is missing, or if any subdirectory / non-regular entry exists
+//     inside `staging_dir`.
+inline bool reconcile_vendor_library_dir(
+    const std::string& runtime_dir,
+    const std::string& staging_dir,
+    NpuVendor          active_vendor,
+    std::string*       err_out
+) {
+    return detail::reconcile_vendor_library_dir_with_ops(
+        runtime_dir, staging_dir, active_vendor, detail::default_vendor_reconcile_ops(), err_out);
 }
 
 class MappedFile;

@@ -23,6 +23,66 @@ static void write_file(const std::string& path, const std::string& body) {
     assert(f.good());
 }
 
+static std::string read_file_text(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    assert(f.good());
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+namespace {
+
+struct FaultInjectState {
+    int symlink_calls = 0;
+    int fail_symlink_on = 0;
+    int symlink_errno = EIO;
+    int rename_calls = 0;
+    int fail_rename_on = 0;
+    int rename_errno = EIO;
+    int exchange_calls = 0;
+    bool force_exchange_enosys = false;
+
+    void reset() { *this = FaultInjectState{}; }
+};
+
+FaultInjectState g_fault;
+
+int fi_symlinkat(const char* target, int newdirfd, const char* linkpath) {
+    ++g_fault.symlink_calls;
+    if (g_fault.fail_symlink_on > 0 && g_fault.symlink_calls == g_fault.fail_symlink_on) {
+        errno = g_fault.symlink_errno;
+        return -1;
+    }
+    return voice_litert::detail::default_symlinkat(target, newdirfd, linkpath);
+}
+
+int fi_renameat(int olddirfd, const char* oldpath, int newdirfd, const char* newpath) {
+    ++g_fault.rename_calls;
+    if (g_fault.fail_rename_on > 0 && g_fault.rename_calls == g_fault.fail_rename_on) {
+        errno = g_fault.rename_errno;
+        return -1;
+    }
+    return voice_litert::detail::default_renameat(olddirfd, oldpath, newdirfd, newpath);
+}
+
+int fi_exchange_dir(int dirfd, const char* tmp_name, const char* leaf_name) {
+    ++g_fault.exchange_calls;
+    if (g_fault.force_exchange_enosys) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return voice_litert::detail::default_exchange_dir(dirfd, tmp_name, leaf_name);
+}
+
+voice_litert::detail::VendorReconcileOps fault_ops() {
+    return voice_litert::detail::VendorReconcileOps{
+        &fi_symlinkat,
+        &fi_renameat,
+        &fi_exchange_dir,
+    };
+}
+
+}  // namespace
+
 int main() {
     // 1. Target tag classification & Android CPU rejection
     assert(voice_litert::classify_litert_target_tag(nullptr) == voice_litert::TargetKind::AutoSelfProbe);
@@ -864,6 +924,113 @@ int main() {
         assert(::lstat(voice_qnn::join_path_simple(race_stale_stage, voice_litert::kGoogleTensorDispatchLib).c_str(), &st_stage) != 0);
         assert(::lstat(voice_qnn::join_path_simple(race_stale_stage, "junk.so").c_str(), &st_stage) != 0);
         assert_no_tmp_or_old_residue(staging_parent);
+
+        // 8e. Fault-injection tests exercising exact production paths (zero dead wrappers)
+        auto child_reconcile_ok = [](const std::string& target_staging,
+                                     const std::string& target_rdir) {
+            std::cout.flush();
+            std::cerr.flush();
+            const pid_t pid = ::fork();
+            assert(pid >= 0);
+            if (pid == 0) {
+                std::string child_err;
+                const bool ok = voice_litert::reconcile_vendor_library_dir(
+                    target_rdir, target_staging, voice_litert::NpuVendor::MediaTek, &child_err);
+                _exit(ok ? 0 : 1);
+            }
+            int status = 0;
+            assert(::waitpid(pid, &status, 0) == pid);
+            assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        };
+
+        // (a) Post-first-symlink failure: fails cleanly, zero .tmp_ residue, original untouched,
+        //     lock released so a second process immediately succeeds.
+        const std::string fi_symlink_stage =
+            voice_qnn::join_path_simple(staging_parent, "2.5.0_mtk_fi_symlink");
+        assert(::mkdir(fi_symlink_stage.c_str(), 0700) == 0);
+        assert(::symlink("/nonexistent/orig_sym.so",
+                         voice_qnn::join_path_simple(fi_symlink_stage, voice_litert::kMtkDispatchLib).c_str()) == 0);
+        write_file(voice_qnn::join_path_simple(fi_symlink_stage, "keep_me.so"), "orig");
+
+        g_fault.reset();
+        g_fault.fail_symlink_on = 2;
+        g_fault.symlink_errno = ENOSPC;
+        assert(!voice_litert::detail::reconcile_vendor_library_dir_with_ops(
+            rdir_dual, fi_symlink_stage, voice_litert::NpuVendor::MediaTek, fault_ops(), &iso_err));
+        assert(g_fault.symlink_calls == 2);
+        assert_no_tmp_or_old_residue(staging_parent);
+        read_link_eq(
+            voice_qnn::join_path_simple(fi_symlink_stage, voice_litert::kMtkDispatchLib),
+            "/nonexistent/orig_sym.so");
+        assert(read_file_text(voice_qnn::join_path_simple(fi_symlink_stage, "keep_me.so")) == "orig");
+
+        child_reconcile_ok(fi_symlink_stage, rdir_dual);
+        read_link_eq(
+            voice_qnn::join_path_simple(fi_symlink_stage, voice_litert::kMtkDispatchLib),
+            voice_qnn::join_path_simple(real_rdir_dual, voice_litert::kMtkDispatchLib));
+        read_link_eq(
+            voice_qnn::join_path_simple(fi_symlink_stage, voice_litert::kMtkCompilerPluginLib),
+            voice_qnn::join_path_simple(real_rdir_dual, voice_litert::kMtkCompilerPluginLib));
+        assert(::lstat(voice_qnn::join_path_simple(fi_symlink_stage, "keep_me.so").c_str(), &st_stage) != 0);
+        assert_no_tmp_or_old_residue(staging_parent);
+
+        // (b) Fallback swap (exchange returns ENOSYS) + 2nd renameat failure after old dir moved
+        //     aside: noexcept OldDirRollbackGuard restores original leaf_name intact, zero
+        //     .tmp_/.old_ residue, lock released, forked child retries and repairs cleanly.
+        const std::string fi_rollback_stage =
+            voice_qnn::join_path_simple(staging_parent, "2.5.0_mtk_fi_rollback");
+        assert(::mkdir(fi_rollback_stage.c_str(), 0700) == 0);
+        assert(::symlink("/nonexistent/orig_rb.so",
+                         voice_qnn::join_path_simple(fi_rollback_stage, voice_litert::kMtkDispatchLib).c_str()) == 0);
+        write_file(voice_qnn::join_path_simple(fi_rollback_stage, "keep_rb.so"), "orig_rb");
+
+        g_fault.reset();
+        g_fault.force_exchange_enosys = true;
+        g_fault.fail_rename_on = 2;
+        g_fault.rename_errno = EIO;
+        assert(!voice_litert::detail::reconcile_vendor_library_dir_with_ops(
+            rdir_dual, fi_rollback_stage, voice_litert::NpuVendor::MediaTek, fault_ops(), &iso_err));
+        assert(g_fault.exchange_calls == 1);
+        assert(g_fault.rename_calls == 2);
+        assert_no_tmp_or_old_residue(staging_parent);
+        read_link_eq(
+            voice_qnn::join_path_simple(fi_rollback_stage, voice_litert::kMtkDispatchLib),
+            "/nonexistent/orig_rb.so");
+        assert(read_file_text(voice_qnn::join_path_simple(fi_rollback_stage, "keep_rb.so")) == "orig_rb");
+
+        child_reconcile_ok(fi_rollback_stage, rdir_dual);
+        read_link_eq(
+            voice_qnn::join_path_simple(fi_rollback_stage, voice_litert::kMtkDispatchLib),
+            voice_qnn::join_path_simple(real_rdir_dual, voice_litert::kMtkDispatchLib));
+        read_link_eq(
+            voice_qnn::join_path_simple(fi_rollback_stage, voice_litert::kMtkCompilerPluginLib),
+            voice_qnn::join_path_simple(real_rdir_dual, voice_litert::kMtkCompilerPluginLib));
+        assert(::lstat(voice_qnn::join_path_simple(fi_rollback_stage, "keep_rb.so").c_str(), &st_stage) != 0);
+        assert_no_tmp_or_old_residue(staging_parent);
+
+#if defined(__linux__) && defined(SYS_renameat2)
+        // (c) Atomic RENAME_EXCHANGE success path on Linux (single syscall, no fallback renameat)
+        const std::string fi_exchange_stage =
+            voice_qnn::join_path_simple(staging_parent, "2.5.0_mtk_fi_exchange");
+        assert(::mkdir(fi_exchange_stage.c_str(), 0700) == 0);
+        assert(::symlink("/nonexistent/stale_ex.so",
+                         voice_qnn::join_path_simple(fi_exchange_stage, voice_litert::kMtkDispatchLib).c_str()) == 0);
+        write_file(voice_qnn::join_path_simple(fi_exchange_stage, "junk_ex.so"), "junk");
+
+        g_fault.reset();
+        assert(voice_litert::detail::reconcile_vendor_library_dir_with_ops(
+            rdir_dual, fi_exchange_stage, voice_litert::NpuVendor::MediaTek, fault_ops(), &iso_err));
+        assert(g_fault.exchange_calls == 1);
+        assert(g_fault.rename_calls == 0);
+        read_link_eq(
+            voice_qnn::join_path_simple(fi_exchange_stage, voice_litert::kMtkDispatchLib),
+            voice_qnn::join_path_simple(real_rdir_dual, voice_litert::kMtkDispatchLib));
+        read_link_eq(
+            voice_qnn::join_path_simple(fi_exchange_stage, voice_litert::kMtkCompilerPluginLib),
+            voice_qnn::join_path_simple(real_rdir_dual, voice_litert::kMtkCompilerPluginLib));
+        assert(::lstat(voice_qnn::join_path_simple(fi_exchange_stage, "junk_ex.so").c_str(), &st_stage) != 0);
+        assert_no_tmp_or_old_residue(staging_parent);
+#endif
 
         std::filesystem::remove_all(iso_root);
     }
