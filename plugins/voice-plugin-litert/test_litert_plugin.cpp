@@ -650,9 +650,10 @@ int main() {
                    "/data/user/0/io.bellbird.tts/cache/accel/litert/gen_nothex",
                    "2.5.0_abcdef012345", voice_litert::NpuVendor::MediaTek, rdir_a).empty());
 
-        const std::string iso_root = voice_qnn::join_path_simple(tmp, "vendor_dispatch");
-        std::filesystem::remove_all(iso_root);
-        assert(::mkdir(iso_root.c_str(), 0700) == 0);
+        const std::string iso_root_raw = voice_qnn::join_path_simple(tmp, "vendor_dispatch");
+        std::filesystem::remove_all(iso_root_raw);
+        assert(::mkdir(iso_root_raw.c_str(), 0700) == 0);
+        const std::string iso_root = std::filesystem::canonical(iso_root_raw).string();
 
         // 8b. inspect_runtime_dir_vendor_conflict
         const std::string rdir_mtk_only = voice_qnn::join_path_simple(iso_root, "rt_mtk_only");
