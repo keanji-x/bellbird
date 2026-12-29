@@ -45,6 +45,17 @@ On MediaTek NPU targets, `use_get_supported_operations = false` is passed via th
 opaque option to avoid a `NeuronCompilation_getSupportedOperations` NULL-dereference
 SIGSEGV on Dimensity 9400 / Android 16.
 
+When multiple vendor Dispatch or CompilerPlugin libraries (or subdirectories/directory symlinks)
+coexist in `runtime_dir` (for example, both MediaTek and Google Tensor bundled in
+`voxcpm2-core-litert`), `litert:npu` automatically isolates the active vendor into
+`<app_cache_dir>/litert_vendor_dispatch/<ver_tag>_<vendor>_<rdir_hash16>` via exact symlinks
+pointing to `realpath(runtime_dir)` and passes that directory for both
+`kLiteRtEnvOptionTagDispatchLibraryDir` and `kLiteRtEnvOptionTagCompilerPluginLibraryDir` (while
+keeping `kLiteRtEnvOptionTagRuntimeLibraryDir` set to `runtime_dir`). This prevents LiteRT 2.5.0
+from recursively picking and locking onto the wrong vendor Dispatch singleton, and fails closed
+if the vendor cannot be identified, `cache_dir` cannot be isolated outside `accel/`, or the staging
+directory is symlinked or contains unexpected subdirectories.
+
 ## Unit Tests
 
 ```bash
