@@ -228,6 +228,76 @@ def _validate_align_attn(
     }
 
 
+def build_vocoder_strip_plan(
+    strip_steps: int = DEFAULT_VOCODER_STRIP_STEPS,
+    strip_halo: int = DEFAULT_VOCODER_STRIP_HALO,
+    total_steps: int = VOCODER_TOTAL_STEPS_256,
+) -> list[dict[str, int]]:
+    """Compute exact overlapping strip plan covering `0..total_steps` (matches Rust `bundle.rs` 1:1).
+
+    Pure stdlib so `manifest_gen.py`, `compat_gate.py`, and `export_vocoder_256_ab.py` share one SSOT.
+    """
+    if not (_is_strict_int(total_steps) and _is_strict_int(strip_steps) and _is_strict_int(strip_halo)):
+        raise ValueError("total_steps, strip_steps, and strip_halo must be strict ints")
+    if total_steps <= 0:
+        raise ValueError(f"total_steps must be > 0, got {total_steps}")
+    if strip_halo < MIN_VOCODER_STRIP_HALO:
+        raise ValueError(f"strip_halo={strip_halo} must be >= {MIN_VOCODER_STRIP_HALO}")
+    if strip_steps <= 2 * strip_halo:
+        raise ValueError(f"strip_steps={strip_steps} must be > 2 * strip_halo ({2 * strip_halo})")
+    if strip_steps > total_steps:
+        raise ValueError(f"strip_steps={strip_steps} must be <= total_steps={total_steps}")
+
+    valid = strip_steps - 2 * strip_halo
+    strips: list[dict[str, int]] = []
+    pos = 0
+    while pos < total_steps:
+        if pos == 0:
+            take = min(valid, total_steps)
+            plan = {
+                "src_start": 0,
+                "src_end": strip_steps,
+                "crop_start": 0,
+                "crop_end": take,
+                "dst_start": 0,
+            }
+        elif total_steps - pos <= valid:
+            take = total_steps - pos
+            plan = {
+                "src_start": total_steps - strip_steps,
+                "src_end": total_steps,
+                "crop_start": strip_steps - take,
+                "crop_end": strip_steps,
+                "dst_start": pos,
+            }
+        else:
+            src_start = min(max(0, pos - strip_halo), total_steps - strip_steps)
+            crop_start = pos - src_start
+            plan = {
+                "src_start": src_start,
+                "src_end": src_start + strip_steps,
+                "crop_start": crop_start,
+                "crop_end": crop_start + valid,
+                "dst_start": pos,
+            }
+        take = plan["crop_end"] - plan["crop_start"]
+        if (plan["src_start"] > 0 and plan["crop_start"] < strip_halo) or (
+            plan["src_end"] < total_steps and strip_steps - plan["crop_end"] < strip_halo
+        ):
+            raise ValueError(f"strip plan lacks halo={strip_halo} on inner seam: {plan}")
+        pos = plan["dst_start"] + take
+        strips.append(plan)
+
+    covered = 0
+    for s in strips:
+        if s["dst_start"] != covered:
+            raise ValueError(f"strip plan gap/overlap at dst={s['dst_start']} (expected {covered})")
+        covered += s["crop_end"] - s["crop_start"]
+    if covered != total_steps:
+        raise ValueError(f"strip plan covered {covered} != total_steps={total_steps}")
+    return strips
+
+
 def _build_coreml_vocoder_and_warmup(
     *,
     vocoder_mode: str,
@@ -246,20 +316,11 @@ def _build_coreml_vocoder_and_warmup(
         *[{"model": f"dit{i}_{suf}.mlmodelc"} for i in range(3) for suf in ("a", "b")],
     ]
     if vocoder_mode == "two_shard":
-        if not (_is_strict_int(vocoder_strip_steps) and _is_strict_int(vocoder_strip_halo)):
-            raise ValueError("vocoder_strip_steps and vocoder_strip_halo must be strict ints")
-        if vocoder_strip_halo < MIN_VOCODER_STRIP_HALO:
-            raise ValueError(
-                f"vocoder_strip_halo={vocoder_strip_halo} must be >= {MIN_VOCODER_STRIP_HALO}"
-            )
-        if vocoder_strip_steps <= 2 * vocoder_strip_halo:
-            raise ValueError(
-                f"vocoder_strip_steps={vocoder_strip_steps} must be > 2 * vocoder_strip_halo ({2 * vocoder_strip_halo})"
-            )
-        if vocoder_strip_steps > VOCODER_TOTAL_STEPS_256:
-            raise ValueError(
-                f"vocoder_strip_steps={vocoder_strip_steps} must be <= {VOCODER_TOTAL_STEPS_256}"
-            )
+        _ = build_vocoder_strip_plan(
+            strip_steps=vocoder_strip_steps,
+            strip_halo=vocoder_strip_halo,
+            total_steps=VOCODER_TOTAL_STEPS_256,
+        )
         compute_units = {
             "ane_subgraphs": "cpuAndNeuralEngine",
             "vocoder_256_a": "cpuAndNeuralEngine",

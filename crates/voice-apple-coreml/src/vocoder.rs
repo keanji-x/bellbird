@@ -168,16 +168,18 @@ pub(crate) fn run_two_shard_vocoder_strips(
     Ok(())
 }
 
+struct TwoShardVocoder {
+    front: CoreMlModel,
+    tail: CoreMlModel,
+    strip_steps: usize,
+    #[allow(dead_code)]
+    strip_halo: usize,
+    strips: Vec<VocoderStripPlan>,
+}
+
 enum Vocoder256Backend {
     Monolithic(CoreMlModel),
-    TwoShard {
-        front: CoreMlModel,
-        tail: CoreMlModel,
-        strip_steps: usize,
-        #[allow(dead_code)]
-        strip_halo: usize,
-        strips: Vec<VocoderStripPlan>,
-    },
+    TwoShard(Box<TwoShardVocoder>),
 }
 
 /// CoreML [`LatentDecoder`] wrapping `vocoder_256_a/b.mlmodelc` (8GB-safe), legacy
@@ -215,13 +217,13 @@ impl CoreMlLatentDecoder {
                     CoreMlModel::open_tagged(&ts.front, None, ANE_UNITS, "vocoder_256_a", "voc")?;
                 let tail =
                     CoreMlModel::open_tagged(&ts.tail, None, ANE_UNITS, "vocoder_256_b", "voc")?;
-                Some(Vocoder256Backend::TwoShard {
+                Some(Vocoder256Backend::TwoShard(Box::new(TwoShardVocoder {
                     front,
                     tail,
                     strip_steps: ts.strip_steps,
                     strip_halo: ts.strip_halo,
                     strips,
-                })
+                })))
             }
             None => None,
         };
@@ -344,13 +346,14 @@ impl LatentDecoder for CoreMlLatentDecoder {
                 crate::perf::emit_apple_hw_sample(None);
                 Ok(())
             }
-            Vocoder256Backend::TwoShard {
-                front,
-                tail,
-                strip_steps,
-                strip_halo: _,
-                strips,
-            } => {
+            Vocoder256Backend::TwoShard(ts) => {
+                let TwoShardVocoder {
+                    front,
+                    tail,
+                    strip_steps,
+                    strip_halo: _,
+                    strips,
+                } = ts.as_ref();
                 if !latents_256x128.iter().all(|v| v.is_finite()) {
                     return Err(TtsError::InvalidArgument(
                         "CoreMlLatentDecoder::decode_256 received non-finite latent input".into(),

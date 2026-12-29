@@ -314,14 +314,17 @@ def _extract_var_rank(var: Any) -> int | None:
         return None
 
 
-def _extract_max_rank_from_op(op: Any) -> int | None:
+def _extract_max_rank_from_values(outputs: Any, inputs: Any) -> int | None:
     ranks: list[int] = []
-    outputs = getattr(op, "outputs", None) or ()
-    for out_var in outputs:
-        r = _extract_var_rank(out_var)
+    if isinstance(outputs, (list, tuple)):
+        for out_var in outputs:
+            r = _extract_var_rank(out_var)
+            if r is not None:
+                ranks.append(r)
+    elif outputs is not None:
+        r = _extract_var_rank(outputs)
         if r is not None:
             ranks.append(r)
-    inputs = getattr(op, "inputs", None) or {}
     if isinstance(inputs, Mapping):
         for val in inputs.values():
             if isinstance(val, (list, tuple)):
@@ -333,7 +336,19 @@ def _extract_max_rank_from_op(op: Any) -> int | None:
                 r = _extract_var_rank(val)
                 if r is not None:
                     ranks.append(r)
+    elif isinstance(inputs, (list, tuple)):
+        for item in inputs:
+            r = _extract_var_rank(item)
+            if r is not None:
+                ranks.append(r)
     return max(ranks) if ranks else None
+
+
+def _extract_max_rank_from_op(op: Any) -> int | None:
+    return _extract_max_rank_from_values(
+        getattr(op, "outputs", None) or (),
+        getattr(op, "inputs", None) or {},
+    )
 
 
 def extract_mil_ops(
@@ -376,6 +391,12 @@ def extract_mil_ops(
                 }
                 if "rank" in op:
                     entry["rank"] = op["rank"]
+                else:
+                    inferred = _extract_max_rank_from_values(op.get("outputs"), op.get("inputs"))
+                    if inferred is None:
+                        inferred = _extract_var_rank(op)
+                    if inferred is not None:
+                        entry["rank"] = inferred
                 if "alpha" in op or "min" in op:
                     entry["alpha"] = op.get("alpha", op.get("min"))
                 if "beta" in op or "max" in op:

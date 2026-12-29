@@ -40,12 +40,15 @@ for _p in (str(REPO_ROOT / "tools" / "ace-flash"), str(REPO_ROOT / "tools" / "qt
 
 from coreml.manifest_gen import (  # noqa: E402
     BASE_LOGICAL_SUBGRAPHS,
+    DEFAULT_VOCODER_STRIP_HALO,
     DSPARK_LOGICAL_SUBGRAPHS,
+    MAX_BUNDLE_MANIFEST_BYTES,
     MIN_VOCODER_STRIP_HALO,
     VOCODER_256_FRONT_DIR,
     VOCODER_256_MONO_DIR,
     VOCODER_256_TAIL_DIR,
     VOCODER_TOTAL_STEPS_256,
+    build_vocoder_strip_plan,
     validate_bundle_dims,
 )
 from coreml.pack_cpu_stages import CPU_STAGES_FILENAME, validate_model_fp_hex  # noqa: E402
@@ -66,6 +69,7 @@ MAX_MLMODELC_ENTRIES = 2048
 MAX_AUDIT_JSON_BYTES = 64 * 1024
 MAX_VOCODER_TAIL_MIL_BYTES = 1024 * 1024
 MAX_VOCODER_MIL_LINT_BYTES = 64 * 1024 * 1024
+MAX_WARMUP_MODELS = 32
 
 MIN_ANE_COVERAGE_PCT = 95.0
 MAX_WARM_LOAD_MS = 500.0
@@ -103,6 +107,8 @@ _CHAINABLE_LOGICAL_IDS = frozenset(
 )
 _SAFE_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.mlmodelc$")
 _SAFE_FN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_MIL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_MIL_FUNC_MAIN_RE = re.compile(r"^[ \t]*func[ \t]+main(?=[ \t<(])(?:[ \t]*<[^>\n]*>)?[ \t]*\(", re.MULTILINE)
 _MIL_TENSOR_SHAPE_RE = re.compile(r"tensor<\s*(?:fp16|fp32|int8|uint8|int32|bool)\s*,\s*\[([^\]]*)\]\s*>")
 
 
@@ -181,22 +187,33 @@ def _check_illegal_subshards(bundle_dir: Path) -> list[str]:
     return errors
 
 
+def _check_reserved_vocoder_dir(path: Path) -> tuple[bool, str | None]:
+    if path.is_symlink():
+        return False, f"reserved CoreML vocoder path must not be a symlink: {path.name}"
+    if path.exists():
+        if not path.is_dir():
+            return False, f"reserved CoreML vocoder path must be a directory: {path.name}"
+        return True, None
+    return False, None
+
+
 def detect_vocoder_256_layout(bundle_dir: Path) -> tuple[str | None, list[str]]:
-    """Detect active `vocoder_256` layout (`two_shard` or `monolithic`), rejecting ambiguity/symlinks."""
+    """Detect active `vocoder_256` layout (`two_shard` or `monolithic`), rejecting ambiguity/symlinks/files."""
     errors: list[str] = []
     p_mono = bundle_dir / VOCODER_256_MONO_DIR
     p_front = bundle_dir / VOCODER_256_FRONT_DIR
     p_tail = bundle_dir / VOCODER_256_TAIL_DIR
+    p_128 = bundle_dir / "vocoder_128.mlmodelc"
 
-    for p in (p_mono, p_front, p_tail):
-        if p.is_symlink():
-            errors.append(f"symlink rejected for CoreML vocoder: {p.name}")
+    has_mono, err_mono = _check_reserved_vocoder_dir(p_mono)
+    has_front, err_front = _check_reserved_vocoder_dir(p_front)
+    has_tail, err_tail = _check_reserved_vocoder_dir(p_tail)
+    _has_128, err_128 = _check_reserved_vocoder_dir(p_128)
+    for err in (err_mono, err_front, err_tail, err_128):
+        if err is not None:
+            errors.append(err)
     if errors:
         return None, errors
-
-    has_mono = p_mono.is_dir()
-    has_front = p_front.is_dir()
-    has_tail = p_tail.is_dir()
 
     if has_mono and (has_front or has_tail):
         return None, [
@@ -225,7 +242,7 @@ def active_core_ane_subgraphs(bundle_dir: Path) -> tuple[tuple[str, ...], int]:
 
 
 def parse_vocoder_tail_strip_steps_from_mil(tail_mlc: Path) -> int | None:
-    """Parse `T` from `vocoder_256_b.mlmodelc/model.mil` (`tensor<fp16, [1, 512, T, 32]>`)."""
+    """Parse `T` strictly from `func main<...>(tensor<fp16, [1, 512, T, 32]> <name>)` in `model.mil`."""
     mil_path = tail_mlc / "model.mil"
     if not mil_path.exists() and not mil_path.is_symlink():
         return None
@@ -235,26 +252,40 @@ def parse_vocoder_tail_strip_steps_from_mil(tail_mlc: Path) -> int | None:
     if size == 0 or size > MAX_VOCODER_TAIL_MIL_BYTES:
         raise ValueError(f"vocoder_256_b model.mil size {size} out of bounds (1..={MAX_VOCODER_TAIL_MIL_BYTES})")
     text = mil_path.read_text(encoding="utf-8")
-    idx = text.find("func main")
-    if idx < 0:
+    matches = list(_MIL_FUNC_MAIN_RE.finditer(text))
+    if not matches:
         raise ValueError("vocoder_256_b model.mil missing `func main`")
-    after = text[idx:]
-    brace = after.find("{")
-    if brace < 0:
+    if len(matches) > 1:
+        raise ValueError("vocoder_256_b model.mil contains multiple `func main` declarations")
+    lp_end = matches[0].end()
+    body_idx = text.find("{", lp_end)
+    if body_idx < 0:
         raise ValueError("vocoder_256_b model.mil `func main` missing `{`")
-    header = after[:brace]
-    lp = header.find("(")
-    rp = header.rfind(")")
-    if lp < 0 or rp <= lp:
-        raise ValueError("vocoder_256_b model.mil malformed `func main` parameter list")
-    compact = "".join(header[lp + 1 : rp].split())
-    t_idx = compact.find("tensor<")
-    if t_idx < 0:
-        raise ValueError("vocoder_256_b model.mil `func main` missing input `tensor<...>`")
-    end_idx = compact.find(">", t_idx)
+    depth = 1
+    rp = -1
+    for i in range(lp_end, body_idx):
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                rp = i
+                break
+    if rp < 0:
+        raise ValueError("vocoder_256_b model.mil `func main` missing matching `)`")
+    compact = "".join(text[lp_end:rp].split())
+    if not compact.startswith("tensor<"):
+        raise ValueError("vocoder_256_b model.mil `func main` must start with `tensor<fp16, [1, 512, T, 32]>`")
+    end_idx = compact.find(">")
     if end_idx < 0:
         raise ValueError("vocoder_256_b model.mil unclosed `tensor<`")
-    spec = compact[t_idx + len("tensor<") : end_idx]
+    spec = compact[len("tensor<") : end_idx]
+    param_name = compact[end_idx + 1 :]
+    if not _MIL_IDENT_RE.match(param_name):
+        raise ValueError(
+            f"vocoder_256_b model.mil `func main` must declare a single input tensor parameter, found trailing `{param_name}`"
+        )
     if "," not in spec:
         raise ValueError(f"vocoder_256_b model.mil malformed tensor spec `{spec}`")
     dtype_s, shape_s = spec.split(",", 1)
@@ -302,6 +333,7 @@ def _validate_manifest_vocoder_and_warmup(
     errors: list[str] = []
     voc_meta = manifest.get("coreml_vocoder_256")
     man_steps: int | None = None
+    man_halo: int | None = None
     if voc_meta is not None:
         if not isinstance(voc_meta, dict):
             errors.append("manifest coreml_vocoder_256 must be an object")
@@ -328,11 +360,13 @@ def _validate_manifest_vocoder_and_warmup(
                     errors.append(
                         f"manifest coreml_vocoder_256.strip_halo must be int >= {MIN_VOCODER_STRIP_HALO}, got {halo!r}"
                     )
-                elif man_steps is not None and man_steps <= 2 * halo:
-                    errors.append(
-                        f"manifest coreml_vocoder_256.strip_steps={man_steps} must be > 2 * strip_halo ({2 * halo})"
-                    )
-                if disk_layout is not None and disk_layout != "two_shard":
+                else:
+                    man_halo = halo
+                    if man_steps is not None and man_steps <= 2 * halo:
+                        errors.append(
+                            f"manifest coreml_vocoder_256.strip_steps={man_steps} must be > 2 * strip_halo ({2 * halo})"
+                        )
+                if disk_layout != "two_shard":
                     errors.append(
                         f"manifest coreml_vocoder_256.mode='two_shard' disagrees with disk layout {disk_layout!r}"
                     )
@@ -342,7 +376,7 @@ def _validate_manifest_vocoder_and_warmup(
                     errors.append(
                         f"manifest coreml_vocoder_256.model must be {VOCODER_256_MONO_DIR!r}"
                     )
-                if disk_layout is not None and disk_layout != "monolithic":
+                if disk_layout != "monolithic":
                     errors.append(
                         f"manifest coreml_vocoder_256.mode='monolithic' disagrees with disk layout {disk_layout!r}"
                     )
@@ -354,20 +388,47 @@ def _validate_manifest_vocoder_and_warmup(
         p_tail = bundle_dir / VOCODER_256_TAIL_DIR
         errors.extend(_lint_vocoder_mil_text(p_front))
         errors.extend(_lint_vocoder_mil_text(p_tail))
+        mil_steps: int | None = None
+        mil_ok = True
         try:
             mil_steps = parse_vocoder_tail_strip_steps_from_mil(p_tail)
+        except ValueError as exc:
+            mil_ok = False
+            errors.append(str(exc))
+        if mil_ok:
             if man_steps is not None and mil_steps is not None and man_steps != mil_steps:
                 errors.append(
                     f"vocoder_256_b strip_steps mismatch: manifest={man_steps} vs model.mil={mil_steps}"
                 )
-        except ValueError as exc:
-            errors.append(str(exc))
+            eff_steps = man_steps if man_steps is not None else mil_steps
+            eff_halo = man_halo if man_halo is not None else DEFAULT_VOCODER_STRIP_HALO
+            if eff_steps is None:
+                errors.append(
+                    "two-shard vocoder_256 requires strip_steps from accel_bundle_manifest.json (`coreml_vocoder_256`) or vocoder_256_b.mlmodelc/model.mil"
+                )
+            else:
+                try:
+                    build_vocoder_strip_plan(
+                        strip_steps=eff_steps,
+                        strip_halo=eff_halo,
+                        total_steps=VOCODER_TOTAL_STEPS_256,
+                    )
+                except ValueError as exc:
+                    errors.append(f"invalid two-shard vocoder strip geometry: {exc}")
 
     warmup = manifest.get("coreml_warmup_models")
     if warmup is not None:
-        if not isinstance(warmup, list) or not warmup:
-            errors.append("manifest coreml_warmup_models must be a non-empty list")
+        if not isinstance(warmup, list) or not warmup or len(warmup) > MAX_WARMUP_MODELS:
+            errors.append(
+                f"manifest coreml_warmup_models must be a list with 1..={MAX_WARMUP_MODELS} entries"
+            )
         else:
+            active_set = {f"{name}.mlmodelc" for name in CORE_NON_VOCODER_SUBGRAPHS}
+            if disk_layout == "two_shard":
+                active_set.update({VOCODER_256_FRONT_DIR, VOCODER_256_TAIL_DIR})
+            elif disk_layout == "monolithic":
+                active_set.add(VOCODER_256_MONO_DIR)
+            seen: set[tuple[str, str | None]] = set()
             for idx, entry in enumerate(warmup):
                 if not isinstance(entry, dict):
                     errors.append(f"manifest coreml_warmup_models[{idx}] must be an object")
@@ -382,6 +443,7 @@ def _validate_manifest_vocoder_and_warmup(
                     errors.append(
                         f"manifest coreml_warmup_models[{idx}].model invalid: {model!r}"
                     )
+                    continue
                 fn = entry.get("function")
                 if fn is not None and (
                     not isinstance(fn, str)
@@ -391,6 +453,18 @@ def _validate_manifest_vocoder_and_warmup(
                 ):
                     errors.append(
                         f"manifest coreml_warmup_models[{idx}].function invalid: {fn!r}"
+                    )
+                    continue
+                key = (model, fn)
+                if key in seen:
+                    errors.append(
+                        f"manifest coreml_warmup_models[{idx}] duplicates model={model!r} function={fn!r}"
+                    )
+                else:
+                    seen.add(key)
+                if model not in active_set:
+                    errors.append(
+                        f"manifest coreml_warmup_models[{idx}].model {model!r} is not an active .mlmodelc in this bundle"
                     )
 
     return errors
@@ -408,6 +482,9 @@ def validate_16slot_bundle_static(bundle_dir: Path) -> list[str]:
     manifest_path = bundle_dir / "accel_bundle_manifest.json"
     if manifest_path.is_symlink() or not manifest_path.is_file():
         return [f"missing or symlinked accel_bundle_manifest.json in {bundle_dir}"]
+    man_size = manifest_path.stat().st_size
+    if man_size == 0 or man_size > MAX_BUNDLE_MANIFEST_BYTES:
+        return [f"accel_bundle_manifest.json size {man_size} out of bounds (1..={MAX_BUNDLE_MANIFEST_BYTES})"]
 
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))

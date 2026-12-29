@@ -616,6 +616,16 @@ def _backup_replace_dir(staging: Path, target: Path) -> None:
         shutil.rmtree(backup, ignore_errors=True)
 
 
+def _read_reuse_vocoder_spec(reuse_dir: Path) -> dict | None:
+    man_path = reuse_dir / "accel_bundle_manifest.json"
+    try:
+        doc = json.loads(man_path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    voc = doc.get("coreml_vocoder_256") if isinstance(doc, dict) else None
+    return voc if isinstance(voc, dict) else None
+
+
 def assemble_16slot_bundle(
     *,
     gguf_path: Path,
@@ -630,8 +640,8 @@ def assemble_16slot_bundle(
     vocoder_256_path: Path | None = None,
     vocoder_256_a_path: Path | None = None,
     vocoder_256_b_path: Path | None = None,
-    vocoder_strip_steps: int = DEFAULT_VOCODER_STRIP_STEPS,
-    vocoder_strip_halo: int = DEFAULT_VOCODER_STRIP_HALO,
+    vocoder_strip_steps: int | None = None,
+    vocoder_strip_halo: int | None = None,
     work_dir: Path | None = None,
     compile_bin: Path | None = None,
     overwrite_nonempty: bool = False,
@@ -788,6 +798,25 @@ def assemble_16slot_bundle(
         dit_tag = "dit_bf16_int8" if dit_bf16_path is not None else "dit_int8"
         cpu_tag = f"bf16_{text_quant}" if dit_bf16_path is not None else text_quant
         voc_tag = "voc256ab" if vocoder_mode == "two_shard" else "voc256"
+        eff_strip_steps = vocoder_strip_steps
+        eff_strip_halo = vocoder_strip_halo
+        if (
+            reuse_coreml_dir is not None
+            and vocoder_256_a_path is None
+            and vocoder_256_b_path is None
+            and vocoder_256_path is None
+            and vocoder_mode == "two_shard"
+        ):
+            src_voc = _read_reuse_vocoder_spec(reuse_coreml_dir)
+            if src_voc is not None and src_voc.get("mode") == "two_shard":
+                if eff_strip_steps is None and type(src_voc.get("strip_steps")) is int:
+                    eff_strip_steps = src_voc["strip_steps"]
+                if eff_strip_halo is None and type(src_voc.get("strip_halo")) is int:
+                    eff_strip_halo = src_voc["strip_halo"]
+        if eff_strip_steps is None:
+            eff_strip_steps = DEFAULT_VOCODER_STRIP_STEPS
+        if eff_strip_halo is None:
+            eff_strip_halo = DEFAULT_VOCODER_STRIP_HALO
         write_coreml_manifest_and_audits(
             stage_dir,
             model_fp=model_fp,
@@ -804,8 +833,8 @@ def assemble_16slot_bundle(
             align_lookahead_ms=eff_align_lookahead,
             align_blank_prob=eff_align_blank,
             vocoder_mode=vocoder_mode,
-            vocoder_strip_steps=vocoder_strip_steps,
-            vocoder_strip_halo=vocoder_strip_halo,
+            vocoder_strip_steps=eff_strip_steps,
+            vocoder_strip_halo=eff_strip_halo,
         )
 
         # Gate staged output BEFORE touching `out_dir`.
@@ -846,8 +875,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--vocoder-256", type=Path, default=None, help="Legacy monolithic vocoder_256.mlmodelc")
     p.add_argument("--vocoder-256-a", type=Path, default=None, help="Two-shard front vocoder_256_a.mlmodelc (8GB-safe)")
     p.add_argument("--vocoder-256-b", type=Path, default=None, help="Two-shard tail vocoder_256_b.mlmodelc (8GB-safe)")
-    p.add_argument("--vocoder-strip-steps", type=int, default=DEFAULT_VOCODER_STRIP_STEPS)
-    p.add_argument("--vocoder-strip-halo", type=int, default=DEFAULT_VOCODER_STRIP_HALO)
+    p.add_argument(
+        "--vocoder-strip-steps",
+        type=int,
+        default=None,
+        help="Override two-shard strip width (preserves source manifest on --reuse-coreml-dir, else 160)",
+    )
+    p.add_argument(
+        "--vocoder-strip-halo",
+        type=int,
+        default=None,
+        help="Override two-shard strip halo (preserves source manifest on --reuse-coreml-dir, else 16)",
+    )
     p.add_argument("--work-dir", type=Path, default=None, help="Parent directory for exclusive intermediate .mlpackage scratch dir")
     p.add_argument("--compile-bin", type=Path, default=None, help="Optional custom MLModel.compileModel binary")
     p.add_argument(

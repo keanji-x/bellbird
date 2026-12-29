@@ -13,8 +13,10 @@ lazy so Linux CI imports and tests pure-Python helpers directly.
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -28,11 +30,15 @@ for _p in (str(REPO_ROOT / "tools" / "ace-flash"), str(REPO_ROOT / "tools" / "ac
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from coreml.quant_rules import (  # noqa: E402
+from coreml.manifest_gen import (  # noqa: E402
     DEFAULT_VOCODER_STRIP_HALO,
     DEFAULT_VOCODER_STRIP_STEPS,
-    MAX_WEIGHT_BYTES_PER_SHARD,
     MIN_VOCODER_STRIP_HALO,
+    VOCODER_TOTAL_STEPS_256,
+    build_vocoder_strip_plan,
+)
+from coreml.quant_rules import (  # noqa: E402
+    MAX_WEIGHT_BYTES_PER_SHARD,
     VOCODER_FRONT_MAX_WEIGHT_BYTES,
     validate_mil_program,
 )
@@ -42,100 +48,61 @@ from pack_decoder_vk import (  # noqa: E402
     REQUIRED_NAMES,
 )
 
-VOCODER_TOTAL_STEPS_256 = 1024
 VOCODER_LATENT_FRAMES_256 = 256
 VOCODER_LATENT_DIM = 128
 VOCODER_FEAT_CHANNELS = 512
 VOCODER_FEAT_FREQ = 32
 VOCODER_STFT_BINS = 2048
 
+MAX_LEGACY_VOCODER_MIL_BYTES = 16 * 1024 * 1024  # 16 MiB
+COREML_BLOB_HEADER_BYTES = 64
+
+# Explicit MIL variable name -> canonical `pack_decoder_vk.py` name mapping (never mangles `inverse_beta`).
+_MIL_BASE_NAME_TO_CANONICAL: dict[str, str] = {
+    "bn_sc_weight": "bottleneck.shortcut.weight",
+    "bn_sc_bias": "bottleneck.shortcut.bias",
+    "bn_c1_weight": "bottleneck.conv1.weight",
+    "bn_c1_bias": "bottleneck.conv1.bias",
+    "bn_c2_weight": "bottleneck.conv2.weight",
+    "bn_c2_bias": "bottleneck.conv2.bias",
+    "bn_a1": "bottleneck.act.alpha",
+    "bn_ib1": "bottleneck.act.inverse_beta",
+    "bn_a2": "bottleneck.act2.alpha",
+    "bn_ib2": "bottleneck.act2.inverse_beta",
+    "out_conv_weight": "output.weight",
+    "out_conv_bias": "output.bias",
+}
+for _i in range(len(BLOCK_SPECS)):
+    _MIL_BASE_NAME_TO_CANONICAL.update(
+        {
+            f"blocks_{_i}_shortcut_weight": f"block.{_i}.shortcut.weight",
+            f"blocks_{_i}_conv1_weight": f"block.{_i}.conv1.weight",
+            f"blocks_{_i}_conv1_bias": f"block.{_i}.conv1.bias",
+            f"blocks_{_i}_upsample_weight": f"block.{_i}.upsample.weight",
+            f"blocks_{_i}_alpha": f"block.{_i}.alpha",
+            f"blocks_{_i}_inv_beta": f"block.{_i}.inverse_beta",
+            f"blocks_{_i}_bias": f"block.{_i}.bias",
+        }
+    )
+
+_MIL_NAME_TO_CANONICAL: dict[str, str] = {name: name for name in REQUIRED_NAMES}
+for _base, _canon in _MIL_BASE_NAME_TO_CANONICAL.items():
+    _MIL_NAME_TO_CANONICAL[_base] = _canon
+    _MIL_NAME_TO_CANONICAL[f"{_base}_to_fp16"] = _canon
+
 _MIL_CONST_BLOB_RE = re.compile(
-    r"tensor<\s*(fp16|fp32)\s*,\s*\[([^\]]*)\]\s*>\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*const\s*\(\s*\)\s*"
+    r"tensor<\s*(fp16|fp32)\s*,\s*\[([^\]]*)\]\s*>\s+([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*const\s*\(\s*\)\s*"
     r"\[[^\]]*val\s*=\s*tensor<\s*(?:fp16|fp32)\s*,\s*\[[^\]]*\]\s*>\s*\(\s*"
-    r"BLOBFILE\s*\(\s*path\s*=\s*string\(\s*\"@model_path/weights/([^\"]+)\"\s*\)\s*,\s*"
+    r"BLOBFILE\s*\(\s*path\s*=\s*string\(\s*\"([^\"]+)\"\s*\)\s*,\s*"
     r"offset\s*=\s*uint64\(\s*(\d+)\s*\)\s*\)\s*\)",
     re.MULTILINE,
 )
 
-_MIL_CONST_HEX_RE = re.compile(
-    r"tensor<\s*(fp16|fp32)\s*,\s*\[([^\]]*)\]\s*>\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*const\s*\(\s*\)\s*"
+_MIL_CONST_INLINE_RE = re.compile(
+    r"tensor<\s*(fp16|fp32)\s*,\s*\[([^\]]*)\]\s*>\s+([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*const\s*\(\s*\)\s*"
     r"\[[^\]]*val\s*=\s*tensor<\s*(?:fp16|fp32)\s*,\s*\[[^\]]*\]\s*>\s*\(\s*\[([^\]]*)\]\s*\)",
     re.MULTILINE,
 )
-
-
-def build_vocoder_strip_plan(
-    strip_steps: int = DEFAULT_VOCODER_STRIP_STEPS,
-    strip_halo: int = DEFAULT_VOCODER_STRIP_HALO,
-    total_steps: int = VOCODER_TOTAL_STEPS_256,
-) -> list[dict[str, int]]:
-    """Compute exact overlapping strip plan covering `0..total_steps` (matches Rust `bundle.rs` 1:1)."""
-    if (
-        isinstance(total_steps, bool)
-        or not isinstance(total_steps, int)
-        or isinstance(strip_steps, bool)
-        or not isinstance(strip_steps, int)
-        or isinstance(strip_halo, bool)
-        or not isinstance(strip_halo, int)
-    ):
-        raise ValueError("total_steps, strip_steps, and strip_halo must be strict ints")
-    if total_steps <= 0:
-        raise ValueError(f"total_steps must be > 0, got {total_steps}")
-    if strip_halo < MIN_VOCODER_STRIP_HALO:
-        raise ValueError(f"strip_halo={strip_halo} must be >= {MIN_VOCODER_STRIP_HALO}")
-    if strip_steps <= 2 * strip_halo:
-        raise ValueError(f"strip_steps={strip_steps} must be > 2 * strip_halo ({2 * strip_halo})")
-    if strip_steps > total_steps:
-        raise ValueError(f"strip_steps={strip_steps} must be <= total_steps={total_steps}")
-
-    valid = strip_steps - 2 * strip_halo
-    strips: list[dict[str, int]] = []
-    pos = 0
-    while pos < total_steps:
-        if pos == 0:
-            take = min(valid, total_steps)
-            plan = {
-                "src_start": 0,
-                "src_end": strip_steps,
-                "crop_start": 0,
-                "crop_end": take,
-                "dst_start": 0,
-            }
-        elif total_steps - pos <= valid:
-            take = total_steps - pos
-            plan = {
-                "src_start": total_steps - strip_steps,
-                "src_end": total_steps,
-                "crop_start": strip_steps - take,
-                "crop_end": strip_steps,
-                "dst_start": pos,
-            }
-        else:
-            src_start = min(max(0, pos - strip_halo), total_steps - strip_steps)
-            crop_start = pos - src_start
-            plan = {
-                "src_start": src_start,
-                "src_end": src_start + strip_steps,
-                "crop_start": crop_start,
-                "crop_end": crop_start + valid,
-                "dst_start": pos,
-            }
-        take = plan["crop_end"] - plan["crop_start"]
-        if (plan["src_start"] > 0 and plan["crop_start"] < strip_halo) or (
-            plan["src_end"] < total_steps and strip_steps - plan["crop_end"] < strip_halo
-        ):
-            raise ValueError(f"strip plan lacks halo={strip_halo} on inner seam: {plan}")
-        pos = plan["dst_start"] + take
-        strips.append(plan)
-
-    covered = 0
-    for s in strips:
-        if s["dst_start"] != covered:
-            raise ValueError(f"strip plan gap/overlap at dst={s['dst_start']} (expected {covered})")
-        covered += s["crop_end"] - s["crop_start"]
-    if covered != total_steps:
-        raise ValueError(f"strip plan covered {covered} != total_steps={total_steps}")
-    return strips
 
 
 def _canonicalize_weight_dict(raw: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
@@ -147,11 +114,25 @@ def _canonicalize_weight_dict(raw: Mapping[str, np.ndarray]) -> dict[str, np.nda
         arr = np.asarray(raw[k], dtype=np.float32)
         exp = EXPECTED_SHAPES[k]
         if arr.shape != exp:
-            raise ValueError(f"Vocoder weight {k!r}: expected shape {exp}, got {arr.shape}")
+            raise ValueError(f"Vocoder weight {k!r}: expected exact shape {exp}, got {arr.shape}")
         if not np.all(np.isfinite(arr)):
             raise ValueError(f"Vocoder weight {k!r} contains non-finite values")
         out[k] = arr
     return out
+
+
+def _coerce_extracted_shape(key: str, arr: np.ndarray) -> np.ndarray:
+    """Allow singleton broadcast wrapper dims ONLY for 1D vectors; require exact shape for 2D/4D."""
+    exp = EXPECTED_SHAPES[key]
+    if arr.shape == exp:
+        return arr
+    if len(exp) == 1 and arr.ndim <= 4 and arr.size == exp[0]:
+        non_unit = [d for d in arr.shape if d != 1]
+        if len(non_unit) == 1 and non_unit[0] == exp[0]:
+            return arr.reshape(exp)
+    raise ValueError(
+        f"Vocoder weight {key!r}: extracted shape {arr.shape} does not match expected {exp}"
+    )
 
 
 def load_weights_from_npz(npz_path: Path) -> dict[str, np.ndarray]:
@@ -170,91 +151,186 @@ def _parse_shape(shape_str: str) -> tuple[int, ...]:
     return tuple(int(tok.strip()) for tok in s.split(",") if tok.strip())
 
 
-def _normalize_mil_var_name(name: str) -> str:
-    """Normalize common CoreML MIL exported variable names to canonical `pack_decoder_vk` names."""
-    if name in EXPECTED_SHAPES:
-        return name
-    n = name.replace("_", ".")
-    if n in EXPECTED_SHAPES:
-        return n
-    for suf in (".to.fp16", ".cast.0", ".weight.0", ".bias.0"):
-        if name.endswith(suf):
-            cand = name[: -len(suf)]
-            if cand in EXPECTED_SHAPES:
-                return cand
-    return name
+def _normalize_mil_var_name(name: str) -> str | None:
+    """Explicitly map a MIL variable name to its canonical `pack_decoder_vk` key (or `None`)."""
+    return _MIL_NAME_TO_CANONICAL.get(name)
+
+
+def _resolve_confined_blob_path(mlc_dir: Path, mlc_resolved: Path, raw_path: str) -> Path:
+    """Resolve `@model_path/<rel>` strictly inside `mlc_dir`, rejecting symlinks/traversal/abs paths."""
+    prefix = "@model_path/"
+    if not raw_path.startswith(prefix):
+        raise ValueError(f"BLOBFILE path must start with {prefix!r}, got {raw_path!r}")
+    rel_str = raw_path[len(prefix) :]
+    if (
+        not rel_str
+        or rel_str.startswith("/")
+        or "\\" in rel_str
+        or "\x00" in rel_str
+    ):
+        raise ValueError(f"Unsafe BLOBFILE relative path: {raw_path!r}")
+    parts = rel_str.split("/")
+    for part in parts:
+        if not part or part in (".", ".."):
+            raise ValueError(f"Traversal or empty segment in BLOBFILE path: {raw_path!r}")
+
+    cur = mlc_dir
+    for part in parts:
+        cur = cur / part
+        try:
+            st = cur.lstat()
+        except OSError as exc:
+            raise FileNotFoundError(f"Missing BLOBFILE target {raw_path!r}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"Symlink rejected in BLOBFILE path: {raw_path!r}")
+
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"BLOBFILE target must be a regular file: {raw_path!r}")
+    resolved = cur.resolve()
+    try:
+        resolved.relative_to(mlc_resolved)
+    except ValueError as exc:
+        raise ValueError(f"BLOBFILE target escapes {mlc_dir}: {raw_path!r}") from exc
+    return resolved
+
+
+def _parse_inline_float_token(tok: str) -> float:
+    """Parse CoreML MIL inline float tokens including C99 hex floats (e.g. `0x1.098p-7`, `-0x1.fp+1`)."""
+    t = tok.strip()
+    if not t:
+        raise ValueError("Empty inline float token in model.mil")
+    low = t.lower()
+    if "0x" in low:
+        return float.fromhex(t)
+    return float(t)
 
 
 def extract_weights_from_mlmodelc(mlc_dir: Path) -> dict[str, np.ndarray]:
     """Losslessly extract all 68 decoder weights from a legacy `vocoder_256.mlmodelc` directory.
 
-    Supports both `BLOBFILE(..., offset=uint64(off))` (with CoreML's 64-byte blob header) and
-    inline FP16/FP32 constant arrays in `model.mil`. Rejects symlinks and incomplete weight sets.
+    Confines all reads inside `mlc_dir` (rejecting symlinks, absolute paths, and `..` traversal),
+    bounds `model.mil` (`<= 16 MiB`) and blob slice ranges, supports C99 hex-float inline constants
+    via `float.fromhex`, rejects duplicate normalized keys, and validates exact shapes.
     """
     if mlc_dir.is_symlink() or not mlc_dir.is_dir():
         raise FileNotFoundError(f"Invalid legacy vocoder .mlmodelc directory: {mlc_dir}")
+    mlc_resolved = mlc_dir.resolve()
     mil_path = mlc_dir / "model.mil"
     if mil_path.is_symlink() or not mil_path.is_file():
         raise FileNotFoundError(f"Missing or symlinked model.mil in {mlc_dir}")
+    mil_size = mil_path.stat().st_size
+    if mil_size == 0 or mil_size > MAX_LEGACY_VOCODER_MIL_BYTES:
+        raise ValueError(
+            f"model.mil size {mil_size} out of bounds (1..={MAX_LEGACY_VOCODER_MIL_BYTES}): {mil_path}"
+        )
 
     mil_text = mil_path.read_text(encoding="utf-8")
     raw_extracted: dict[str, np.ndarray] = {}
-    blob_cache: dict[str, bytes] = {}
+    blob_cache: dict[Path, bytes] = {}
+
+    def _store(key: str, var_name: str, arr_f32: np.ndarray) -> None:
+        if key in raw_extracted:
+            raise ValueError(f"Duplicate vocoder weight for {key!r} (from MIL var {var_name!r})")
+        raw_extracted[key] = _coerce_extracted_shape(key, arr_f32)
 
     for match in _MIL_CONST_BLOB_RE.finditer(mil_text):
-        dtype_s, shape_s, var_name, rel_blob, off_s = match.groups()
+        dtype_s, shape_s, var_name, raw_blob_path, off_s = match.groups()
         key = _normalize_mil_var_name(var_name)
+        if key is None:
+            continue
         shape = _parse_shape(shape_s)
         offset = int(off_s)
-        if rel_blob not in blob_cache:
-            bp = mlc_dir / "weights" / rel_blob
-            if bp.is_symlink() or not bp.is_file():
-                raise FileNotFoundError(f"Missing or symlinked weight blob: {bp}")
-            blob_cache[rel_blob] = bp.read_bytes()
-        blob = blob_cache[rel_blob]
+        if offset < 0:
+            raise ValueError(f"Negative BLOBFILE offset for {var_name!r}: {offset}")
+        bp = _resolve_confined_blob_path(mlc_dir, mlc_resolved, raw_blob_path)
+        if bp not in blob_cache:
+            blob_cache[bp] = bp.read_bytes()
+        blob = blob_cache[bp]
         np_dt = np.float16 if dtype_s == "fp16" else np.float32
         count = int(np.prod(shape)) if shape else 1
-        data_start = offset + 64
+        if count <= 0:
+            raise ValueError(f"Invalid empty shape {shape} for {var_name!r}")
+        data_start = offset + COREML_BLOB_HEADER_BYTES
         data_end = data_start + count * np.dtype(np_dt).itemsize
-        if data_end > len(blob):
+        if data_start > len(blob) or data_end > len(blob):
             raise ValueError(
                 f"Blob slice out of bounds for {var_name!r}: [{data_start}:{data_end}] > {len(blob)}"
             )
         arr = np.frombuffer(blob[data_start:data_end], dtype=np_dt).copy().reshape(shape)
-        arr_f32 = arr.astype(np.float32)
-        if key in EXPECTED_SHAPES:
-            exp = EXPECTED_SHAPES[key]
-            if arr_f32.shape != exp and arr_f32.size == int(np.prod(exp)):
-                arr_f32 = arr_f32.reshape(exp)
-        raw_extracted[key] = arr_f32
+        _store(key, var_name, arr.astype(np.float32))
 
-    for match in _MIL_CONST_HEX_RE.finditer(mil_text):
+    for match in _MIL_CONST_INLINE_RE.finditer(mil_text):
         dtype_s, shape_s, var_name, vals_s = match.groups()
         key = _normalize_mil_var_name(var_name)
-        if key in raw_extracted:
+        if key is None:
             continue
         shape = _parse_shape(shape_s)
         tokens = [t.strip() for t in vals_s.split(",") if t.strip()]
-        vals: list[float] = []
-        for tok in tokens:
-            if tok.lower().startswith("0x") and dtype_s == "fp16":
-                vals.append(float(np.uint16(int(tok, 16)).view(np.float16)))
-            else:
-                vals.append(float(tok))
-        arr_f32 = np.asarray(vals, dtype=np.float32).reshape(shape)
-        if key in EXPECTED_SHAPES:
-            exp = EXPECTED_SHAPES[key]
-            if arr_f32.shape != exp and arr_f32.size == int(np.prod(exp)):
-                arr_f32 = arr_f32.reshape(exp)
-        raw_extracted[key] = arr_f32
+        vals = [_parse_inline_float_token(tok) for tok in tokens]
+        np_dt = np.float16 if dtype_s == "fp16" else np.float32
+        arr_f32 = np.asarray(vals, dtype=np_dt).astype(np.float32).reshape(shape)
+        _store(key, var_name, arr_f32)
 
     return _canonicalize_weight_dict(raw_extracted)
+
+
+def _compute_fp16_weight_bytes(mod: Any, mil_prog: Any) -> int:
+    """Compute actual serialized FP16 weight bytes before saving/compiling."""
+    mil_bytes = 0
+    functions = getattr(mil_prog, "functions", None)
+    if isinstance(functions, Mapping):
+        for fn in functions.values():
+            for op in getattr(fn, "operations", ()) or ():
+                if str(getattr(op, "op_type", "")).lower() != "const":
+                    continue
+                attrs = getattr(op, "attrs", None) or {}
+                val_var = attrs.get("val") if isinstance(attrs, Mapping) else None
+                val = getattr(val_var, "val", None)
+                if isinstance(val, np.ndarray):
+                    mil_bytes += int(val.nbytes)
+    if mil_bytes > 0:
+        return mil_bytes
+    return sum(int(t.numel()) * 2 for t in mod.state_dict().values())
 
 
 def _dir_size_bytes(path: Path) -> int:
     if path.is_file():
         return path.stat().st_size
     return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+
+
+def _publish_two_shards(stage_a: Path, stage_b: Path, dst_a: Path, dst_b: Path) -> None:
+    """Publish both compiled shards into `out_dir`, restoring backups if the second replace fails."""
+    pairs = [(stage_a, dst_a), (stage_b, dst_b)]
+    backups: list[tuple[Path, Path]] = []
+    replaced: list[tuple[Path, Path | None]] = []
+    try:
+        for _src, dst in pairs:
+            if dst.exists() or dst.is_symlink():
+                bak = Path(tempfile.mkdtemp(prefix=f".{dst.name}.bak-", dir=dst.parent))
+                bak.rmdir()
+                os.replace(dst, bak)
+                backups.append((dst, bak))
+        bak_map = dict(backups)
+        for src, dst in pairs:
+            os.replace(src, dst)
+            replaced.append((dst, bak_map.get(dst)))
+    except BaseException:
+        for dst, bak in reversed(replaced):
+            if dst.exists() or dst.is_symlink():
+                if dst.is_dir() and not dst.is_symlink():
+                    shutil.rmtree(dst, ignore_errors=True)
+                else:
+                    dst.unlink(missing_ok=True)
+            if bak is not None and bak.exists():
+                os.replace(bak, dst)
+        for dst, bak in backups:
+            if bak.exists() and not dst.exists():
+                os.replace(bak, dst)
+        raise
+    for _dst, bak in backups:
+        if bak.exists():
+            shutil.rmtree(bak, ignore_errors=True)
 
 
 def export_vocoder_256_ab(
@@ -266,7 +342,7 @@ def export_vocoder_256_ab(
     compile_bin: Path | None = None,
     work_dir: Path | None = None,
 ) -> tuple[Path, Path]:
-    """Trace, MIL-lint (Bug #9 + 5D ban), and compile pure-FP16 `vocoder_256_a/b.mlmodelc`."""
+    """Trace, MIL-lint (Bug #9 + 5D ban + weight budget), stage, and compile pure-FP16 `vocoder_256_a/b`."""
     import coremltools as ct
     import torch
     import torch.nn as nn
@@ -275,13 +351,29 @@ def export_vocoder_256_ab(
     from coreml.ane_layers import compile_mlpackage
 
     canon = _canonicalize_weight_dict(weights)
-    _ = build_vocoder_strip_plan(strip_steps=strip_steps, strip_halo=strip_halo)
+    _ = build_vocoder_strip_plan(
+        strip_steps=strip_steps, strip_halo=strip_halo, total_steps=VOCODER_TOTAL_STEPS_256
+    )
 
-    class _Snake4D(nn.Module):
+    class _SnakeLinear(nn.Module):
+        """Bottleneck Snake activation over `[N, C]` (broadcast shape `[1, C]`)."""
+
         def __init__(self, alpha: np.ndarray, inv_beta: np.ndarray) -> None:
             super().__init__()
-            self.register_buffer("alpha", torch.from_numpy(alpha).view(1, -1, 1, 1))
-            self.register_buffer("inv_beta", torch.from_numpy(inv_beta).view(1, -1, 1, 1))
+            self.register_buffer("alpha", torch.from_numpy(alpha).view(1, -1))
+            self.register_buffer("inv_beta", torch.from_numpy(inv_beta).view(1, -1))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            s = torch.sin(x * self.alpha)
+            return x + (s * s) * self.inv_beta
+
+    class _SnakeFreq4D(nn.Module):
+        """Block Snake activation over `[B, C, H, F]` (broadcast along width axis `[1, 1, 1, F]`)."""
+
+        def __init__(self, alpha: np.ndarray, inv_beta: np.ndarray) -> None:
+            super().__init__()
+            self.register_buffer("alpha", torch.from_numpy(alpha).view(1, 1, 1, -1))
+            self.register_buffer("inv_beta", torch.from_numpy(inv_beta).view(1, 1, 1, -1))
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             s = torch.sin(x * self.alpha)
@@ -292,7 +384,7 @@ def export_vocoder_256_ab(
 
         def __init__(self, idx: int, batch_size: int, h_in: int, w_in: int) -> None:
             super().__init__()
-            ci, co, st, sf, ukh, ukw, _f_in = BLOCK_SPECS[idx]
+            ci, co, st, sf, ukh, ukw, f_in = BLOCK_SPECS[idx]
             p = f"block.{idx}"
             self.batch_size = int(batch_size)
             self.co = int(co)
@@ -302,9 +394,12 @@ def export_vocoder_256_ab(
             self.w_in = int(w_in)
             self.h_out = int(h_in * st)
             self.w_out = int(w_in * sf)
+            if w_in != f_in:
+                raise ValueError(f"block.{idx}: w_in={w_in} != expected f_in={f_in}")
 
-            self.snake1 = _Snake4D(canon[f"{p}.alpha"], canon[f"{p}.inverse_beta"])
-            self.snake2 = _Snake4D(canon[f"{p}.alpha"], canon[f"{p}.inverse_beta"])
+            # Block Snake parameters are frequency-sized `(F,)`, broadcast on width axis `[1, 1, 1, F]`.
+            self.snake1 = _SnakeFreq4D(canon[f"{p}.alpha"], canon[f"{p}.inverse_beta"])
+            self.snake2 = _SnakeFreq4D(canon[f"{p}.alpha"], canon[f"{p}.inverse_beta"])
             self.shortcut = nn.Conv2d(ci, co, kernel_size=1, bias=False)
             self.conv1 = nn.Conv2d(ci, co, kernel_size=3, padding=1, bias=True)
             self.upsample = nn.Conv2d(co, co * st * sf, kernel_size=(ukh, ukw), padding=0, bias=False)
@@ -358,8 +453,8 @@ def export_vocoder_256_ab(
     class _Vocoder256Front(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.bn_act1 = _Snake4D(canon["bottleneck.act.alpha"], canon["bottleneck.act.inverse_beta"])
-            self.bn_act2 = _Snake4D(canon["bottleneck.act2.alpha"], canon["bottleneck.act2.inverse_beta"])
+            self.bn_act1 = _SnakeLinear(canon["bottleneck.act.alpha"], canon["bottleneck.act.inverse_beta"])
+            self.bn_act2 = _SnakeLinear(canon["bottleneck.act2.alpha"], canon["bottleneck.act2.inverse_beta"])
             self.bn_sc = nn.Linear(128, 8192, bias=True)
             self.bn_c1 = nn.Linear(128, 8192, bias=True)
             self.bn_c2 = nn.Linear(8192, 8192, bias=True)
@@ -377,11 +472,8 @@ def export_vocoder_256_ab(
         def forward(self, latents: torch.Tensor) -> torch.Tensor:
             # latents: [256, 128] FP16
             sc = self.bn_sc(latents)
-            x4 = latents.transpose(0, 1).reshape(1, 128, 1, VOCODER_LATENT_FRAMES_256)
-            h = self.bn_act1(x4).reshape(128, VOCODER_LATENT_FRAMES_256).transpose(0, 1)
-            h = self.bn_c1(h).transpose(0, 1).reshape(1, 8192, 1, VOCODER_LATENT_FRAMES_256)
-            h = self.bn_act2(h).reshape(8192, VOCODER_LATENT_FRAMES_256).transpose(0, 1)
-            bn = self.bn_c2(h) + sc
+            h = self.bn_c1(self.bn_act1(latents))
+            bn = self.bn_c2(self.bn_act2(h)) + sc
             # [256, 8192] -> [1, 1024, 256, 8]
             f0 = bn.transpose(0, 1).reshape(1, 1024, 8, VOCODER_LATENT_FRAMES_256).permute(0, 1, 3, 2)
             y0 = self.b0(f0)  # [1, 2048, 256, 8]
@@ -405,10 +497,17 @@ def export_vocoder_256_ab(
             h = self.b7(self.b6(self.b5(self.b4(self.b3(feat)))))
             return self.out_conv(h)
 
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_resolved = out_dir.resolve()
+    out_resolved.mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(
+        tempfile.mkdtemp(prefix=f".voc256_ab.staging-{os.getpid()}-", dir=out_resolved.parent)
+    )
     own_work = work_dir is None
-    eff_work = Path(tempfile.mkdtemp(prefix="voc256_ab_")) if own_work else work_dir
-    assert eff_work is not None
+    eff_work = (
+        Path(tempfile.mkdtemp(prefix=f".voc256_ab.pkgs-{os.getpid()}-", dir=out_resolved.parent))
+        if own_work
+        else work_dir.resolve()
+    )
     eff_work.mkdir(parents=True, exist_ok=True)
     try:
         front_mod = _Vocoder256Front().eval()
@@ -432,7 +531,7 @@ def export_vocoder_256_ab(
                 MAX_WEIGHT_BYTES_PER_SHARD,
             ),
         ]
-        paths: list[Path] = []
+        staged_paths: list[Path] = []
         for name, mod, ex_in, in_spec, out_spec, max_w in specs:
             with torch.no_grad():
                 traced = torch.jit.trace(mod, ex_in, check_trace=False)
@@ -442,21 +541,23 @@ def export_vocoder_256_ab(
                 outputs=out_spec,
                 minimum_deployment_target=ct.target.iOS18,
                 compute_precision=ct.precision.FLOAT16,
+                skip_model_load=True,
             )
             mil_prog = getattr(ml, "_mil_program", None)
             if mil_prog is None:
                 raise ValueError(f"{name}: missing _mil_program; cannot run Bug #9 / 5D lint")
+            est_weight_bytes = _compute_fp16_weight_bytes(mod, mil_prog)
             op_count, violations = validate_mil_program(
                 name,
                 mil_prog,
                 num_layers=0,
-                weight_bytes=0,
+                weight_bytes=est_weight_bytes,
                 max_weight_bytes=max_w,
             )
             if violations:
                 raise ValueError(f"MIL gate failed for {name} (ops={op_count}): {violations}")
             pkg = eff_work / f"{name}.mlpackage"
-            mlc = out_dir / f"{name}.mlmodelc"
+            mlc = stage_dir / f"{name}.mlmodelc"
             if pkg.exists():
                 shutil.rmtree(pkg)
             ml.save(str(pkg))
@@ -467,11 +568,17 @@ def export_vocoder_256_ab(
                 raise ValueError(
                     f"{name}: compiled size {size_b / (1024 * 1024):.1f} MiB exceeds {max_w / (1024 * 1024):.1f} MiB"
                 )
-            paths.append(mlc)
-        return paths[0], paths[1]
+            staged_paths.append(mlc)
+
+        dst_a = out_resolved / "vocoder_256_a.mlmodelc"
+        dst_b = out_resolved / "vocoder_256_b.mlmodelc"
+        _publish_two_shards(staged_paths[0], staged_paths[1], dst_a, dst_b)
+        return dst_a, dst_b
     finally:
         if own_work and eff_work.exists():
             shutil.rmtree(eff_work, ignore_errors=True)
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

@@ -1389,6 +1389,31 @@ def test_bug9_depth_to_space_and_5d_tile_mil_lint():
     _, errs_5d = qr.validate_mil_program("vocoder_256_b", _Prog([_Op("tile", 5, 4)]), num_layers=0)
     assert any("rank-5" in e and "tile" in e for e in errs_5d)
 
+    # Dict-style MIL Program op without explicit "rank" must still infer rank from inputs/outputs!
+    dict_prog_in = {
+        "functions": {
+            "main": {
+                "operations": [
+                    {"op_type": "tile", "name": "in5d", "inputs": {"x": {"shape": [1, 2, 3, 4, 5]}}, "outputs": [{"shape": [1, 2, 3, 4]}]}
+                ]
+            }
+        }
+    }
+    _, errs_dict_in = qr.validate_mil_program("vocoder_256_b", dict_prog_in, num_layers=0)
+    assert any("rank-5" in e and "tile" in e for e in errs_dict_in)
+
+    dict_prog_out = {
+        "functions": {
+            "main": {
+                "operations": [
+                    {"op_type": "repeat_interleave", "name": "out5d", "outputs": [{"shape": (1, 2, 3, 4, 5)}]}
+                ]
+            }
+        }
+    }
+    _, errs_dict_out = qr.validate_mil_program("vocoder_256_b", dict_prog_out, num_layers=0)
+    assert any("rank-5" in e and "repeat_interleave" in e for e in errs_dict_out)
+
     # Custom max_weight_bytes allows 329.4 MiB vocoder_256_a under 350 MiB ceiling.
     assert qr.validate_safe_envelope(
         "vocoder_256_a", 0, 500, int(329.4 * 1024 * 1024), max_weight_bytes=qr.VOCODER_FRONT_MAX_WEIGHT_BYTES
@@ -1438,10 +1463,141 @@ def test_vocoder_strip_plan_and_manifest_warmup(tmp_path: Path):
     assert len(man_mono["coreml_warmup_models"]) == 16
 
 
+def test_vocoder_extract_c99_hex_floats_names_confinement_and_staging(tmp_path: Path):
+    from coreml import export_vocoder_256_ab as ev
+
+    # C99 hex floats must parse cleanly (never int(..., 16)).
+    assert ev._parse_inline_float_token("0x1.098p-7") == pytest.approx(float.fromhex("0x1.098p-7"))
+    assert ev._parse_inline_float_token("-0x1.fp+1") == pytest.approx(-3.875)
+    assert ev._parse_inline_float_token("0x0p+0") == 0.0
+
+    # Explicit MIL name mapping preserves inverse_beta without mangling.
+    assert ev._normalize_mil_var_name("blocks_0_inv_beta_to_fp16") == "block.0.inverse_beta"
+    assert ev._normalize_mil_var_name("bn_ib2_to_fp16") == "bottleneck.act2.inverse_beta"
+    assert ev._normalize_mil_var_name("out_conv_weight_to_fp16") == "output.weight"
+    assert ev._normalize_mil_var_name("block.3.inverse_beta") == "block.3.inverse_beta"
+    assert ev._normalize_mil_var_name("unknown_random_tensor") is None
+
+    # Exact shape enforcement: singleton wrappers allowed only for 1D, never axis swap on 2D/4D.
+    assert ev._coerce_extracted_shape("block.0.alpha", np.zeros((1, 1, 1, 8), dtype=np.float32)).shape == (8,)
+    with pytest.raises(ValueError, match="expected"):
+        ev._coerce_extracted_shape("block.0.shortcut.weight", np.zeros((1024, 2048, 1, 1), dtype=np.float32))
+
+    # Full BLOBFILE + C99 hex-float round-trip extraction with confinement checks.
+    mlc = tmp_path / "legacy_voc.mlmodelc"
+    (mlc / "weights").mkdir(parents=True)
+    blob_parts: list[bytes] = []
+    blob_off = 0
+    mil_lines: list[str] = []
+    for idx, key in enumerate(ev.REQUIRED_NAMES):
+        shape = ev.EXPECTED_SHAPES[key]
+        arr = np.full(shape, (idx + 1) * 0.001, dtype=np.float16)
+        # Emit MIL names matching exported vocoder_256.mlmodelc (including _inv_beta & _to_fp16).
+        if key == "bottleneck.act.alpha":
+            mil_name = "bn_a1_to_fp16"
+        elif key == "bottleneck.act.inverse_beta":
+            mil_name = "bn_ib1_to_fp16"
+        elif key == "bottleneck.act2.alpha":
+            mil_name = "bn_a2_to_fp16"
+        elif key == "bottleneck.act2.inverse_beta":
+            mil_name = "bn_ib2_to_fp16"
+        elif key.startswith("bottleneck."):
+            mil_name = key.replace("bottleneck.shortcut.", "bn_sc_").replace("bottleneck.conv1.", "bn_c1_").replace("bottleneck.conv2.", "bn_c2_") + "_to_fp16"
+        elif key.startswith("block."):
+            parts = key.split(".")
+            bi = parts[1]
+            rest = "_".join(parts[2:]).replace("inverse_beta", "inv_beta")
+            mil_name = f"blocks_{bi}_{rest}_to_fp16"
+        else:
+            mil_name = key.replace("output.", "out_conv_") + "_to_fp16"
+
+        if key == "output.bias":
+            mil_lines.append(
+                f"tensor<fp16, [2]> {mil_name} = const()[name = string(\"{mil_name}\"), val = tensor<fp16, [2]>([0x1.098p-7, -0x1.fp+1])];"
+            )
+        elif key == "block.0.alpha":
+            hex_vals = ", ".join(["0x1.098p-7"] * 8)
+            mil_lines.append(
+                f"tensor<fp16, [1, 1, 1, 8]> {mil_name} = const()[name = string(\"{mil_name}\"), val = tensor<fp16, [1, 1, 1, 8]>([{hex_vals}])];"
+            )
+        else:
+            blob_parts.append(b"\x00" * 64 + arr.tobytes())
+            sh_s = ", ".join(str(d) for d in shape)
+            mil_lines.append(
+                f"tensor<fp16, [{sh_s}]> {mil_name} = const()[name = string(\"{mil_name}\"), val = tensor<fp16, [{sh_s}]>(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64({blob_off})))];"
+            )
+            blob_off += 64 + arr.nbytes
+
+    (mlc / "weights" / "weight.bin").write_bytes(b"".join(blob_parts))
+    (mlc / "model.mil").write_text("\n".join(mil_lines), encoding="utf-8")
+    extracted = ev.extract_weights_from_mlmodelc(mlc)
+    assert len(extracted) == 68
+    assert extracted["output.bias"][0] == pytest.approx(float(np.float16(float.fromhex("0x1.098p-7"))))
+    assert extracted["output.bias"][1] == pytest.approx(-3.875)
+    assert extracted["block.0.alpha"].shape == (8,)
+
+    # Reject duplicate normalized key.
+    (mlc / "model.mil").write_text(
+        "\n".join(mil_lines) + "\ntensor<fp16, [2]> output.bias = const()[val = tensor<fp16, [2]>([0.0, 0.0])];",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate"):
+        ev.extract_weights_from_mlmodelc(mlc)
+
+    # Reject traversal / absolute path / symlink in BLOBFILE path.
+    for bad_path in ("@model_path/../escape.bin", "/etc/passwd", "@model_path/weights/link.bin"):
+        if bad_path.endswith("link.bin"):
+            ext = tmp_path / "ext.bin"
+            ext.write_bytes(b"\x00" * 128)
+            (mlc / "weights" / "link.bin").symlink_to(ext)
+        (mlc / "model.mil").write_text(
+            f'tensor<fp16, [2]> output.bias = const()[val = tensor<fp16, [2]>(BLOBFILE(path = string("{bad_path}"), offset = uint64(0)))];',
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError):
+            ev.extract_weights_from_mlmodelc(mlc)
+
+    # Verify Snake frequency-axis broadcasting matches [1, 1, 1, F] (block) vs [1, C] (bottleneck) in source.
+    src_text = (HERE / "export_vocoder_256_ab.py").read_text(encoding="utf-8")
+    assert ".view(1, 1, 1, -1)" in src_text
+    assert ".view(1, -1)" in src_text
+    assert "skip_model_load=True" in src_text
+
+    # Two-shard publish helper restores backup cleanly when second replace fails.
+    pub_dir = tmp_path / "pub"
+    pub_dir.mkdir()
+    _write_fake_mlc(pub_dir / "vocoder_256_a.mlmodelc")
+    _write_fake_mlc(pub_dir / "vocoder_256_b.mlmodelc")
+    (pub_dir / "vocoder_256_a.mlmodelc" / "sentinel.txt").write_text("old_a", encoding="utf-8")
+    sa = tmp_path / "sa" / "vocoder_256_a.mlmodelc"
+    sb = tmp_path / "sb" / "vocoder_256_b.mlmodelc"
+    _write_fake_mlc(sa)
+    _write_fake_mlc(sb)
+    (sa / "sentinel.txt").write_text("new_a", encoding="utf-8")
+    real_replace = ev.os.replace
+    calls = {"n": 0}
+
+    def _flaky_replace(src, dst):
+        calls["n"] += 1
+        # Fail on second new-shard replace (after 2 backup moves + 1 new move).
+        if calls["n"] == 4:
+            raise OSError("simulated replace failure")
+        return real_replace(src, dst)
+
+    ev.os.replace = _flaky_replace
+    try:
+        with pytest.raises(OSError, match="simulated"):
+            ev._publish_two_shards(sa, sb, pub_dir / "vocoder_256_a.mlmodelc", pub_dir / "vocoder_256_b.mlmodelc")
+    finally:
+        ev.os.replace = real_replace
+    assert (pub_dir / "vocoder_256_a.mlmodelc" / "sentinel.txt").read_text(encoding="utf-8") == "old_a"
+    assert (pub_dir / "vocoder_256_b.mlmodelc").is_dir()
+
+
 def test_compat_gate_and_reuse_upgrade_for_two_shard_vocoder(tmp_path: Path):
     fp = "f" * 32
 
-    def _make_two_shard(bundle_dir: Path, strip_steps: int = 160, strip_halo: int = 16, mil_steps: int | None = 160) -> None:
+    def _make_two_shard(bundle_dir: Path, strip_steps: int = 160, strip_halo: int = 16, mil_steps: int | None = 160, write_voc_meta: bool = True) -> None:
         _build_fake_16slot_bundle(bundle_dir, fp)
         shutil.rmtree(bundle_dir / "vocoder_256.mlmodelc")
         _write_fake_mlc(bundle_dir / "vocoder_256_a.mlmodelc")
@@ -1458,6 +1614,11 @@ def test_compat_gate_and_reuse_upgrade_for_two_shard_vocoder(tmp_path: Path):
             vocoder_strip_steps=strip_steps,
             vocoder_strip_halo=strip_halo,
         )
+        if not write_voc_meta:
+            mp = bundle_dir / "accel_bundle_manifest.json"
+            doc = json.loads(mp.read_text(encoding="utf-8"))
+            doc.pop("coreml_vocoder_256", None)
+            mp.write_text(json.dumps(doc), encoding="utf-8")
 
     good_2s = tmp_path / "good_2s"
     _make_two_shard(good_2s)
@@ -1491,6 +1652,36 @@ def test_compat_gate_and_reuse_upgrade_for_two_shard_vocoder(tmp_path: Path):
     _make_two_shard(mismatch, strip_steps=160, mil_steps=224)
     assert any("mismatch" in e for e in compat_gate.validate_16slot_bundle_static(mismatch))
 
+    # MIL-only invalid strip widths (1, 32, 1025) and missing both manifest+MIL must fail closed.
+    for bad_t in (1, 32, 1025):
+        bad_mil_t = tmp_path / f"bad_mil_t_{bad_t}"
+        _make_two_shard(bad_mil_t, mil_steps=bad_t, write_voc_meta=False)
+        assert any("strip geometry" in e for e in compat_gate.validate_16slot_bundle_static(bad_mil_t))
+
+    no_strip_src = tmp_path / "no_strip_src"
+    _make_two_shard(no_strip_src, mil_steps=None, write_voc_meta=False)
+    assert any("requires strip_steps" in e for e in compat_gate.validate_16slot_bundle_static(no_strip_src))
+
+    # Strict warmup checks in Python: bogus name, duplicate, inactive head.mlmodelc.
+    for bad_warm in (
+        [{"model": "bogus.mlmodelc"}],
+        [{"model": "head.mlmodelc"}],
+        [{"model": "music0.mlmodelc", "function": "verify_8"}, {"model": "music0.mlmodelc", "function": "verify_8"}],
+    ):
+        bw = tmp_path / f"bw_{len(bad_warm)}_{bad_warm[0]['model']}"
+        _make_two_shard(bw)
+        mp = bw / "accel_bundle_manifest.json"
+        doc = json.loads(mp.read_text(encoding="utf-8"))
+        doc["coreml_warmup_models"] = bad_warm
+        mp.write_text(json.dumps(doc), encoding="utf-8")
+        assert compat_gate.validate_16slot_bundle_static(bw)
+
+    # Regular file at reserved vocoder path rejected.
+    bad_file = tmp_path / "bad_file_voc"
+    _make_two_shard(bad_file)
+    (bad_file / "vocoder_128.mlmodelc").write_bytes(b"oops")
+    assert any("must be a directory" in e for e in compat_gate.validate_16slot_bundle_static(bad_file))
+
     # Bug #9 depth_to_space and 5D tensor in model.mil rejected.
     bad_d2s = tmp_path / "bad_d2s"
     _make_two_shard(bad_d2s)
@@ -1505,6 +1696,12 @@ def test_compat_gate_and_reuse_upgrade_for_two_shard_vocoder(tmp_path: Path):
         "tensor<fp16, [1, 2, 3, 4, 5]> tmp = const();\n", encoding="utf-8"
     )
     assert any("rank-5" in e for e in compat_gate.validate_16slot_bundle_static(bad_5d))
+
+    # Reuse preserves source manifest non-default (strip_steps=224, strip_halo=20).
+    custom_2s = tmp_path / "custom_2s"
+    _make_two_shard(custom_2s, strip_steps=224, strip_halo=20, mil_steps=224)
+    src_voc = exp16._read_reuse_vocoder_spec(custom_2s)
+    assert src_voc is not None and src_voc["strip_steps"] == 224 and src_voc["strip_halo"] == 20
 
     # export_16slot_bundle reuse upgrade replaces monolithic vocoder_256 with _a + _b.
     va = tmp_path / "src_a" / "vocoder_256_a.mlmodelc"
