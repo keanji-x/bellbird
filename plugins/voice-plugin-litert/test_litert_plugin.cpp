@@ -2,6 +2,7 @@
 #include "litert_plan.h"
 
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cassert>
@@ -595,12 +596,7 @@ int main() {
                    "/data/user/0/io.bellbird.tts/cache/accel/litert/gen_nothex",
                    "2.5.0_abcdef012345", voice_litert::NpuVendor::MediaTek, rdir_a).empty());
 
-        const std::string iso_base =
-            (env_tmp != nullptr && env_tmp[0] != '\0')
-                ? std::string(env_tmp)
-                : std::string("/mnt/data2/kenji/tmp/trk_5c2610a6ad7c4927812a41d2801d6590");
-        const std::string iso_root =
-            voice_qnn::join_path_simple(iso_base, "voice_litert_iso_test_" + std::to_string(::getpid()));
+        const std::string iso_root = voice_qnn::join_path_simple(tmp, "vendor_dispatch");
         std::filesystem::remove_all(iso_root);
         assert(::mkdir(iso_root.c_str(), 0700) == 0);
 
@@ -617,11 +613,10 @@ int main() {
         assert(!voice_litert::inspect_runtime_dir_vendor_conflict(
             voice_qnn::join_path_simple(iso_root, "missing_rt"),
             voice_litert::NpuVendor::MediaTek, &has_conflict, &iso_err));
+        assert(!voice_litert::inspect_runtime_dir_vendor_conflict(
+            rdir_mtk_only, voice_litert::NpuVendor::None, &has_conflict, &iso_err));
         assert(voice_litert::inspect_runtime_dir_vendor_conflict(
             rdir_mtk_only, voice_litert::NpuVendor::MediaTek, &has_conflict, &iso_err));
-        assert(!has_conflict);
-        assert(voice_litert::inspect_runtime_dir_vendor_conflict(
-            rdir_mtk_only, voice_litert::NpuVendor::None, &has_conflict, &iso_err));
         assert(!has_conflict);
         assert(voice_litert::inspect_runtime_dir_vendor_conflict(
             rdir_mtk_only, voice_litert::NpuVendor::GoogleTensor, &has_conflict, &iso_err));
@@ -642,9 +637,8 @@ int main() {
         assert(voice_litert::inspect_runtime_dir_vendor_conflict(
             rdir_dual, voice_litert::NpuVendor::GoogleTensor, &has_conflict, &iso_err));
         assert(has_conflict);
-        assert(voice_litert::inspect_runtime_dir_vendor_conflict(
+        assert(!voice_litert::inspect_runtime_dir_vendor_conflict(
             rdir_dual, voice_litert::NpuVendor::None, &has_conflict, &iso_err));
-        assert(has_conflict);
 
         // Unknown third dispatch lib triggers conflict
         const std::string rdir_third = voice_qnn::join_path_simple(iso_root, "rt_third");
@@ -705,9 +699,18 @@ int main() {
         auto read_link_eq = [](const std::string& p, const std::string& expected_target) {
             struct stat st {};
             assert(::lstat(p.c_str(), &st) == 0 && S_ISLNK(st.st_mode));
-            std::string actual;
-            assert(voice_litert::read_symlink_target(p, st.st_size, &actual));
+            std::string actual(std::max<size_t>(static_cast<size_t>(st.st_size) + 2u, 256u), '\0');
+            const ssize_t n = ::readlink(p.c_str(), actual.data(), actual.size());
+            assert(n >= 0 && static_cast<size_t>(n) < actual.size());
+            actual.resize(static_cast<size_t>(n));
             assert(actual == expected_target);
+        };
+        auto assert_no_tmp_or_old_residue = [](const std::string& parent_dir) {
+            for (const auto& ent : std::filesystem::directory_iterator(parent_dir)) {
+                const std::string name = ent.path().filename().string();
+                assert(name.compare(0, 5, ".tmp_") != 0);
+                assert(name.compare(0, 5, ".old_") != 0);
+            }
         };
         const std::string staged_mtk_d =
             voice_qnn::join_path_simple(staging_mtk, voice_litert::kMtkDispatchLib);
@@ -716,15 +719,22 @@ int main() {
         read_link_eq(staged_mtk_d, voice_qnn::join_path_simple(real_rdir_dual, voice_litert::kMtkDispatchLib));
         read_link_eq(staged_mtk_c, voice_qnn::join_path_simple(real_rdir_dual, voice_litert::kMtkCompilerPluginLib));
         assert(::lstat(voice_qnn::join_path_simple(staging_mtk, voice_litert::kGoogleTensorDispatchLib).c_str(), &st_stage) != 0);
+        assert_no_tmp_or_old_residue(staging_parent);
 
-        // Idempotent re-run preserves existing exact symlinks
+        // Idempotent re-run hits fast path and preserves both directory and symlink inodes
+        struct stat st_dir_before {};
         struct stat st_before {};
+        assert(::lstat(staging_mtk.c_str(), &st_dir_before) == 0);
         assert(::lstat(staged_mtk_d.c_str(), &st_before) == 0);
         assert(voice_litert::reconcile_vendor_library_dir(
             rdir_dual, staging_mtk, voice_litert::NpuVendor::MediaTek, &iso_err));
+        struct stat st_dir_after {};
         struct stat st_after {};
+        assert(::lstat(staging_mtk.c_str(), &st_dir_after) == 0);
         assert(::lstat(staged_mtk_d.c_str(), &st_after) == 0);
+        assert(st_dir_before.st_ino == st_dir_after.st_ino);
         assert(st_before.st_ino == st_after.st_ino);
+        assert_no_tmp_or_old_residue(staging_parent);
 
         // Purges stale opposite-vendor symlink, unexpected regular file, and fixes mismatched symlink
         const std::string stale_gt =
@@ -741,6 +751,7 @@ int main() {
         assert(::lstat(stale_reg.c_str(), &st_stage) != 0);
         read_link_eq(staged_mtk_d, voice_qnn::join_path_simple(real_rdir_dual, voice_litert::kMtkDispatchLib));
         read_link_eq(staged_mtk_c, voice_qnn::join_path_simple(real_rdir_dual, voice_litert::kMtkCompilerPluginLib));
+        assert_no_tmp_or_old_residue(staging_parent);
 
         // Optional compiler plugin removed from runtime_dir -> stale compiler symlink purged
         const std::string rdir_mtk_no_compiler = voice_qnn::join_path_simple(iso_root, "rt_mtk_nc");
@@ -751,21 +762,26 @@ int main() {
             rdir_mtk_no_compiler, staging_mtk, voice_litert::NpuVendor::MediaTek, &iso_err));
         read_link_eq(staged_mtk_d, voice_qnn::join_path_simple(real_rdir_nc, voice_litert::kMtkDispatchLib));
         assert(::lstat(staged_mtk_c.c_str(), &st_stage) != 0);
+        assert_no_tmp_or_old_residue(staging_parent);
 
-        // Fails closed on unexpected subdirectory inside staging_dir
+        // Fails closed on unexpected subdirectory inside staging_dir (original untouched, zero residue)
         const std::string bad_subdir = voice_qnn::join_path_simple(staging_mtk, "nested");
         assert(::mkdir(bad_subdir.c_str(), 0700) == 0);
         assert(!voice_litert::reconcile_vendor_library_dir(
             rdir_dual, staging_mtk, voice_litert::NpuVendor::MediaTek, &iso_err));
+        assert(::lstat(bad_subdir.c_str(), &st_stage) == 0 && S_ISDIR(st_stage.st_mode));
+        assert_no_tmp_or_old_residue(staging_parent);
         assert(::rmdir(bad_subdir.c_str()) == 0);
 
-        // Fails closed on symlinked staging dir
+        // Fails closed on symlinked staging dir (original symlink untouched, zero residue)
         const std::string sym_target = voice_qnn::join_path_simple(iso_root, "sym_target_dir");
         assert(::mkdir(sym_target.c_str(), 0700) == 0);
         const std::string sym_stage = voice_qnn::join_path_simple(staging_parent, "sym_stage");
         assert(::symlink(sym_target.c_str(), sym_stage.c_str()) == 0);
         assert(!voice_litert::reconcile_vendor_library_dir(
             rdir_dual, sym_stage, voice_litert::NpuVendor::MediaTek, &iso_err));
+        read_link_eq(sym_stage, sym_target);
+        assert_no_tmp_or_old_residue(staging_parent);
 
         // Fails closed on symlinked parent dir
         const std::string sym_parent = voice_qnn::join_path_simple(iso_root, "sym_parent");
@@ -776,13 +792,78 @@ int main() {
             voice_litert::NpuVendor::MediaTek,
             &iso_err));
 
-        // Fails closed when required dispatch lib is missing or active_vendor is None
+        // Fails closed when required dispatch lib is missing or active_vendor is None (zero residue)
         const std::string rdir_empty = voice_qnn::join_path_simple(iso_root, "rt_empty");
         assert(::mkdir(rdir_empty.c_str(), 0700) == 0);
         assert(!voice_litert::reconcile_vendor_library_dir(
             rdir_empty, staging_mtk, voice_litert::NpuVendor::MediaTek, &iso_err));
         assert(!voice_litert::reconcile_vendor_library_dir(
             rdir_dual, staging_mtk, voice_litert::NpuVendor::None, &iso_err));
+        assert_no_tmp_or_old_residue(staging_parent);
+
+        // 8d. Dual-process (fork) concurrent cold-start creation & stale repair
+        auto run_dual_proc_reconcile = [&](const std::string& target_staging,
+                                           const std::string& target_rdir) {
+            int gate[2] = {-1, -1};
+            assert(::pipe(gate) == 0);
+            std::cout.flush();
+            std::cerr.flush();
+            const pid_t pid = ::fork();
+            assert(pid >= 0);
+            if (pid == 0) {
+                ::close(gate[1]);
+                char b = 0;
+                const ssize_t r = ::read(gate[0], &b, 1);
+                ::close(gate[0]);
+                if (r != 1) _exit(2);
+                std::string child_err;
+                const bool ok = voice_litert::reconcile_vendor_library_dir(
+                    target_rdir, target_staging, voice_litert::NpuVendor::MediaTek, &child_err);
+                _exit(ok ? 0 : 1);
+            }
+            ::close(gate[0]);
+            const char go = 'g';
+            assert(::write(gate[1], &go, 1) == 1);
+            ::close(gate[1]);
+            std::string parent_err;
+            const bool parent_ok = voice_litert::reconcile_vendor_library_dir(
+                target_rdir, target_staging, voice_litert::NpuVendor::MediaTek, &parent_err);
+            int status = 0;
+            assert(::waitpid(pid, &status, 0) == pid);
+            assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+            assert(parent_ok);
+        };
+
+        const std::string race_cold_stage =
+            voice_qnn::join_path_simple(staging_parent, "2.5.0_mtk_race_cold");
+        run_dual_proc_reconcile(race_cold_stage, rdir_dual);
+        read_link_eq(
+            voice_qnn::join_path_simple(race_cold_stage, voice_litert::kMtkDispatchLib),
+            voice_qnn::join_path_simple(real_rdir_dual, voice_litert::kMtkDispatchLib));
+        read_link_eq(
+            voice_qnn::join_path_simple(race_cold_stage, voice_litert::kMtkCompilerPluginLib),
+            voice_qnn::join_path_simple(real_rdir_dual, voice_litert::kMtkCompilerPluginLib));
+        assert_no_tmp_or_old_residue(staging_parent);
+
+        // Concurrent repair of a stale/mismatched staging directory
+        const std::string race_stale_stage =
+            voice_qnn::join_path_simple(staging_parent, "2.5.0_mtk_race_stale");
+        assert(::mkdir(race_stale_stage.c_str(), 0700) == 0);
+        assert(::symlink("/nonexistent/stale.so",
+                         voice_qnn::join_path_simple(race_stale_stage, voice_litert::kMtkDispatchLib).c_str()) == 0);
+        assert(::symlink("/nonexistent/gt.so",
+                         voice_qnn::join_path_simple(race_stale_stage, voice_litert::kGoogleTensorDispatchLib).c_str()) == 0);
+        write_file(voice_qnn::join_path_simple(race_stale_stage, "junk.so"), "junk");
+        run_dual_proc_reconcile(race_stale_stage, rdir_dual);
+        read_link_eq(
+            voice_qnn::join_path_simple(race_stale_stage, voice_litert::kMtkDispatchLib),
+            voice_qnn::join_path_simple(real_rdir_dual, voice_litert::kMtkDispatchLib));
+        read_link_eq(
+            voice_qnn::join_path_simple(race_stale_stage, voice_litert::kMtkCompilerPluginLib),
+            voice_qnn::join_path_simple(real_rdir_dual, voice_litert::kMtkCompilerPluginLib));
+        assert(::lstat(voice_qnn::join_path_simple(race_stale_stage, voice_litert::kGoogleTensorDispatchLib).c_str(), &st_stage) != 0);
+        assert(::lstat(voice_qnn::join_path_simple(race_stale_stage, "junk.so").c_str(), &st_stage) != 0);
+        assert_no_tmp_or_old_residue(staging_parent);
 
         std::filesystem::remove_all(iso_root);
     }

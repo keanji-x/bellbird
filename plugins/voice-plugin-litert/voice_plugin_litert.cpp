@@ -146,6 +146,19 @@ bool check_google_tensor_npu_ready(const std::string& runtime_dir, std::string* 
     return false;
 }
 
+voice_litert::NpuVendor detect_active_npu_vendor(
+    const std::string& runtime_dir,
+    std::string*       matched_adapter = nullptr
+) {
+    if (check_mtk_npu_ready(runtime_dir, matched_adapter)) {
+        return voice_litert::NpuVendor::MediaTek;
+    }
+    if (check_google_tensor_npu_ready(runtime_dir, matched_adapter)) {
+        return voice_litert::NpuVendor::GoogleTensor;
+    }
+    return voice_litert::NpuVendor::None;
+}
+
 bool check_gpu_ready(const std::string& runtime_dir) {
     const std::string gpu_accel_path =
         voice_qnn::join_path_simple(runtime_dir, "libLiteRtClGlAccelerator.so");
@@ -457,11 +470,11 @@ VOICE_EXPORT int32_t voice_accel_probe_v3(
             chosen_tag = voice_litert::kTargetCpu;
             chosen_name = "litert-cpu-host";
         } else if (kind == voice_litert::TargetKind::Npu || kind == voice_litert::TargetKind::AutoSelfProbe) {
-            std::string adapter;
-            if (check_mtk_npu_ready(rdir, &adapter)) {
+            const auto vendor = detect_active_npu_vendor(rdir, nullptr);
+            if (vendor == voice_litert::NpuVendor::MediaTek) {
                 chosen_tag = voice_litert::kTargetNpu;
                 chosen_name = "litert-mtk-npu";
-            } else if (check_google_tensor_npu_ready(rdir, &adapter)) {
+            } else if (vendor == voice_litert::NpuVendor::GoogleTensor) {
                 chosen_tag = voice_litert::kTargetNpu;
                 chosen_name = "litert-tensor-npu";
             } else if (kind == voice_litert::TargetKind::Npu) {
@@ -600,11 +613,8 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         std::string dispatch_dir = rdir;
         std::string compiler_dir = rdir;
         if (kind == voice_litert::TargetKind::Npu) {
-            if (check_mtk_npu_ready(rdir, nullptr)) {
-                active_vendor = voice_litert::NpuVendor::MediaTek;
-            } else if (check_google_tensor_npu_ready(rdir, nullptr)) {
-                active_vendor = voice_litert::NpuVendor::GoogleTensor;
-            } else {
+            active_vendor = detect_active_npu_vendor(rdir, nullptr);
+            if (active_vendor == voice_litert::NpuVendor::None) {
                 return h->fail(
                     VOICE_ACCEL_ERR_UNSUP,
                     "open_v3: litert:npu dispatch runtime or vendor driver unavailable");
