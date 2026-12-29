@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-27",
+  "updatedAt": "2026-12-29",
   "models": [
     {
       "id": "voxcpm2",
@@ -94,7 +94,7 @@
     {
       "id": "ming_dense",
       "name": "Ming 3.0 TTS 0.5B",
-      "sizeBytes": 2170096503,
+      "sizeBytes": 2170098063,
       "capabilities": [
         "tts"
       ],
@@ -110,40 +110,40 @@
       "status": "available",
       "targets": {
         "v79": {
-          "version": "ming-v3",
+          "version": "ming-v4",
           "fileName": "bellbird-ming-v79.bbpack",
-          "sizeBytes": 2170096503,
-          "sha256": "2046b26f11efa5b1a6d8d358e0d4eecac4c459731706edb198e4c1882ef58243",
+          "sizeBytes": 2170098063,
+          "sha256": "5cfca912547368a8b9315bae7239d1a81def4fba7168c861e956623d955c0b36",
           "minAppVersionCode": 40099,
-          "cnPath": "releases/ming-v3/bellbird-ming-v79.bbpack",
-          "intlUrl": "https://huggingface.co/xiejiann/bellbird/resolve/main/releases/ming-v3/bellbird-ming-v79.bbpack"
+          "cnPath": "releases/ming-v4/bellbird-ming-v79.bbpack",
+          "intlUrl": "https://huggingface.co/xiejiann/bellbird/resolve/main/releases/ming-v4/bellbird-ming-v79.bbpack"
         },
         "v75": {
-          "version": "ming-v3",
+          "version": "ming-v4",
           "fileName": "bellbird-ming-v75.bbpack",
-          "sizeBytes": 2170040648,
-          "sha256": "4d49b8248cebf195d951b3079ead1e13f59e461dec5bb186b3aee688d23f4e7e",
+          "sizeBytes": 2170042008,
+          "sha256": "4d4567c01224bc290fb211dcff36216d85b91b73319e963cb06709db3abd6c0f",
           "minAppVersionCode": 40099,
-          "cnPath": "releases/ming-v3/bellbird-ming-v75.bbpack",
-          "intlUrl": "https://huggingface.co/xiejiann/bellbird/resolve/main/releases/ming-v3/bellbird-ming-v75.bbpack"
+          "cnPath": "releases/ming-v4/bellbird-ming-v75.bbpack",
+          "intlUrl": "https://huggingface.co/xiejiann/bellbird/resolve/main/releases/ming-v4/bellbird-ming-v75.bbpack"
         },
         "v81": {
-          "version": "ming-v3",
+          "version": "ming-v4",
           "fileName": "bellbird-ming-v81.bbpack",
-          "sizeBytes": 2170855339,
-          "sha256": "c243ab4321ebd3743585b1fe5ea994f38ae9f8cfd2a46537546d73ab8d6d4ae6",
+          "sizeBytes": 2170857118,
+          "sha256": "82326aeade61d9e6e9d1e5b1b469ceaf09db03e402a743d54cc03a0ab7ca1ba1",
           "minAppVersionCode": 40099,
-          "cnPath": "releases/ming-v3/bellbird-ming-v81.bbpack",
-          "intlUrl": "https://huggingface.co/xiejiann/bellbird/resolve/main/releases/ming-v3/bellbird-ming-v81.bbpack"
+          "cnPath": "releases/ming-v4/bellbird-ming-v81.bbpack",
+          "intlUrl": "https://huggingface.co/xiejiann/bellbird/resolve/main/releases/ming-v4/bellbird-ming-v81.bbpack"
         },
         "v73": {
-          "version": "ming-v3",
+          "version": "ming-v4",
           "fileName": "bellbird-ming-v73.bbpack",
-          "sizeBytes": 2170055432,
-          "sha256": "1854daffa9b00e737b55a72e30092b1e6222ccc4da2ccab00173aa7db1fdabb6",
+          "sizeBytes": 2170057223,
+          "sha256": "3516ea2383c6c0a354f7a3cfe2575e63a8aa3bd7a01e45328c23a02e92fce2c9",
           "minAppVersionCode": 40099,
-          "cnPath": "releases/ming-v3/bellbird-ming-v73.bbpack",
-          "intlUrl": "https://huggingface.co/xiejiann/bellbird/resolve/main/releases/ming-v3/bellbird-ming-v73.bbpack"
+          "cnPath": "releases/ming-v4/bellbird-ming-v73.bbpack",
+          "intlUrl": "https://huggingface.co/xiejiann/bellbird/resolve/main/releases/ming-v4/bellbird-ming-v73.bbpack"
         },
         "litert_npu": {
           "version": "ming-v3",
@@ -155,13 +155,13 @@
           "intlUrl": "https://huggingface.co/xiejiann/bellbird/resolve/main/releases/ming-v3/bellbird-ming-litert-npu.bbpack"
         },
         "v85": {
-          "version": "ming-v3",
+          "version": "ming-v4",
           "fileName": "bellbird-ming-v85.bbpack",
-          "sizeBytes": 2170648195,
-          "sha256": "e050a693d96bc4ff8ab667bae7416dfb450b960aa47856be049a1967458286ed",
+          "sizeBytes": 2170647323,
+          "sha256": "6e4848f4f8e73e12538cc2c653a840b4836da2315ec63344464eab7215aa261b",
           "minAppVersionCode": 40099,
-          "cnPath": "releases/ming-v3/bellbird-ming-v85.bbpack",
-          "intlUrl": "https://huggingface.co/xiejiann/bellbird/resolve/main/releases/ming-v3/bellbird-ming-v85.bbpack"
+          "cnPath": "releases/ming-v4/bellbird-ming-v85.bbpack",
+          "intlUrl": "https://huggingface.co/xiejiann/bellbird/resolve/main/releases/ming-v4/bellbird-ming-v85.bbpack"
         }
       }
     },
