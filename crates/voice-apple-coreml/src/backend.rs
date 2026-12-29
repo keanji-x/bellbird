@@ -770,6 +770,18 @@ impl Drop for CoreMlCompiledSubgraph {
     }
 }
 
+fn run_with_staged_model<R>(
+    staged: &StagedCoreMlFn,
+    f: impl FnOnce(&crate::ffi::CoreMlModel) -> Result<R, String>,
+) -> Result<R, String> {
+    staged
+        .with_model(|model| f(model).map_err(TtsError::Internal))
+        .map_err(|e| match e {
+            TtsError::Internal(msg) => msg,
+            other => other.to_string(),
+        })
+}
+
 fn run_chained_4d(
     models: &[StagedCoreMlFn],
     mut cur_f16: Vec<u16>,
@@ -788,49 +800,51 @@ fn run_chained_4d(
         Vec::new()
     };
     for (idx, staged) in models.iter().enumerate() {
-        let model = staged.acquire().map_err(|e| e.to_string())?;
-        let is_last = idx == last;
-        let x_t = CoreMlInput::f16(c"x", &[1, c_in as u32, 1, n as u32], &cur_f16)?;
-        if let Some(vm) = vm_f16 {
-            let c_ins = [
-                x_t,
-                CoreMlInput::f16(c"valid_mask", &[1, 1, 1, n as u32], vm)?,
-            ];
-            if is_last {
-                let mut c_outs = [CoreMlOutput::f16(
-                    out_name,
-                    &[1, c_out as u32, 1, n_out as u32],
-                    &mut y_f16,
-                )?];
-                model.predict(&c_ins, &mut c_outs)?;
+        run_with_staged_model(staged, |model| {
+            let is_last = idx == last;
+            let x_t = CoreMlInput::f16(c"x", &[1, c_in as u32, 1, n as u32], &cur_f16)?;
+            if let Some(vm) = vm_f16 {
+                let c_ins = [
+                    x_t,
+                    CoreMlInput::f16(c"valid_mask", &[1, 1, 1, n as u32], vm)?,
+                ];
+                if is_last {
+                    let mut c_outs = [CoreMlOutput::f16(
+                        out_name,
+                        &[1, c_out as u32, 1, n_out as u32],
+                        &mut y_f16,
+                    )?];
+                    model.predict(&c_ins, &mut c_outs)?;
+                } else {
+                    let mut c_outs = [CoreMlOutput::f16(
+                        c"y",
+                        &[1, c_in as u32, 1, n as u32],
+                        &mut mid_f16,
+                    )?];
+                    model.predict(&c_ins, &mut c_outs)?;
+                    std::mem::swap(&mut cur_f16, &mut mid_f16);
+                }
             } else {
-                let mut c_outs = [CoreMlOutput::f16(
-                    c"y",
-                    &[1, c_in as u32, 1, n as u32],
-                    &mut mid_f16,
-                )?];
-                model.predict(&c_ins, &mut c_outs)?;
-                std::mem::swap(&mut cur_f16, &mut mid_f16);
+                let c_ins = [x_t];
+                if is_last {
+                    let mut c_outs = [CoreMlOutput::f16(
+                        out_name,
+                        &[1, c_out as u32, 1, n_out as u32],
+                        &mut y_f16,
+                    )?];
+                    model.predict(&c_ins, &mut c_outs)?;
+                } else {
+                    let mut c_outs = [CoreMlOutput::f16(
+                        c"y",
+                        &[1, c_in as u32, 1, n as u32],
+                        &mut mid_f16,
+                    )?];
+                    model.predict(&c_ins, &mut c_outs)?;
+                    std::mem::swap(&mut cur_f16, &mut mid_f16);
+                }
             }
-        } else {
-            let c_ins = [x_t];
-            if is_last {
-                let mut c_outs = [CoreMlOutput::f16(
-                    out_name,
-                    &[1, c_out as u32, 1, n_out as u32],
-                    &mut y_f16,
-                )?];
-                model.predict(&c_ins, &mut c_outs)?;
-            } else {
-                let mut c_outs = [CoreMlOutput::f16(
-                    c"y",
-                    &[1, c_in as u32, 1, n as u32],
-                    &mut mid_f16,
-                )?];
-                model.predict(&c_ins, &mut c_outs)?;
-                std::mem::swap(&mut cur_f16, &mut mid_f16);
-            }
-        }
+            Ok(())
+        })?;
     }
     Ok(y_f16)
 }
@@ -967,8 +981,10 @@ impl CompiledSubgraph for CoreMlCompiledSubgraph {
                     &[1, DIT_HIDDEN_DIM as u32, 1, f as u32],
                     &mut out_f16,
                 )?];
-                let model = model.acquire().map_err(|e| e.to_string())?;
-                model.predict(&c_ins, &mut c_outs)?;
+                run_with_staged_model(model, |m| {
+                    m.predict(&c_ins, &mut c_outs)?;
+                    Ok(())
+                })?;
                 unpack_4d_f16_to_2d_f32(&out_f16, f, DIT_HIDDEN_DIM, outputs[0].data)?;
                 Ok(())
             }
@@ -1009,8 +1025,10 @@ impl CompiledSubgraph for CoreMlCompiledSubgraph {
                         &mut dx_f16,
                     )?,
                 ];
-                let model = model.acquire().map_err(|e| e.to_string())?;
-                model.predict(&c_ins, &mut c_outs)?;
+                run_with_staged_model(model, |m| {
+                    m.predict(&c_ins, &mut c_outs)?;
+                    Ok(())
+                })?;
                 let out_slice = &mut outputs[0].data;
                 checked_f16_to_f32(&trow_f16, &mut out_slice[..DIT_HIDDEN_DIM])?;
                 unpack_4d_f16_to_2d_f32(
@@ -1039,60 +1057,62 @@ impl CompiledSubgraph for CoreMlCompiledSubgraph {
                         fn_n * 2
                     ));
                 }
-                let model = model.acquire().map_err(|e| e.to_string())?;
-                let mut x_pad = if n < fn_n {
-                    vec![0.0f32; fn_n * c_in]
-                } else {
-                    Vec::new()
-                };
-                let mut y_pad = if n < fn_n {
-                    vec![0.0f32; fn_n * c_out]
-                } else {
-                    Vec::new()
-                };
-                let mut x_f16 = vec![0u16; fn_n * c_in];
-                let mut y_f16 = vec![0u16; fn_n * c_out];
-                let mut off = 0usize;
-                while off < n {
-                    let take = (n - off).min(fn_n);
-                    if take == fn_n {
-                        pack_2d_f32_to_4d_f16(
-                            &inp.data[off * c_in..(off + fn_n) * c_in],
-                            fn_n,
-                            c_in,
-                            &mut x_f16,
-                        )?;
+                run_with_staged_model(model, |model| {
+                    let mut x_pad = if n < fn_n {
+                        vec![0.0f32; fn_n * c_in]
                     } else {
-                        x_pad.fill(0.0);
-                        x_pad[..take * c_in]
-                            .copy_from_slice(&inp.data[off * c_in..(off + take) * c_in]);
-                        pack_2d_f32_to_4d_f16(&x_pad, fn_n, c_in, &mut x_f16)?;
-                    }
-                    let c_ins = [CoreMlInput::f16(
-                        c"x",
-                        &[1, c_in as u32, 1, fn_n as u32],
-                        &x_f16,
-                    )?];
-                    let mut c_outs = [CoreMlOutput::f16(
-                        c"y",
-                        &[1, c_out as u32, 1, fn_n as u32],
-                        &mut y_f16,
-                    )?];
-                    model.predict(&c_ins, &mut c_outs)?;
-                    if take == fn_n {
-                        unpack_4d_f16_to_2d_f32(
-                            &y_f16,
-                            fn_n,
-                            c_out,
-                            &mut out.data[off * c_out..(off + fn_n) * c_out],
-                        )?;
+                        Vec::new()
+                    };
+                    let mut y_pad = if n < fn_n {
+                        vec![0.0f32; fn_n * c_out]
                     } else {
-                        unpack_4d_f16_to_2d_f32(&y_f16, fn_n, c_out, &mut y_pad)?;
-                        out.data[off * c_out..(off + take) * c_out]
-                            .copy_from_slice(&y_pad[..take * c_out]);
+                        Vec::new()
+                    };
+                    let mut x_f16 = vec![0u16; fn_n * c_in];
+                    let mut y_f16 = vec![0u16; fn_n * c_out];
+                    let mut off = 0usize;
+                    while off < n {
+                        let take = (n - off).min(fn_n);
+                        if take == fn_n {
+                            pack_2d_f32_to_4d_f16(
+                                &inp.data[off * c_in..(off + fn_n) * c_in],
+                                fn_n,
+                                c_in,
+                                &mut x_f16,
+                            )?;
+                        } else {
+                            x_pad.fill(0.0);
+                            x_pad[..take * c_in]
+                                .copy_from_slice(&inp.data[off * c_in..(off + take) * c_in]);
+                            pack_2d_f32_to_4d_f16(&x_pad, fn_n, c_in, &mut x_f16)?;
+                        }
+                        let c_ins = [CoreMlInput::f16(
+                            c"x",
+                            &[1, c_in as u32, 1, fn_n as u32],
+                            &x_f16,
+                        )?];
+                        let mut c_outs = [CoreMlOutput::f16(
+                            c"y",
+                            &[1, c_out as u32, 1, fn_n as u32],
+                            &mut y_f16,
+                        )?];
+                        model.predict(&c_ins, &mut c_outs)?;
+                        if take == fn_n {
+                            unpack_4d_f16_to_2d_f32(
+                                &y_f16,
+                                fn_n,
+                                c_out,
+                                &mut out.data[off * c_out..(off + fn_n) * c_out],
+                            )?;
+                        } else {
+                            unpack_4d_f16_to_2d_f32(&y_f16, fn_n, c_out, &mut y_pad)?;
+                            out.data[off * c_out..(off + take) * c_out]
+                                .copy_from_slice(&y_pad[..take * c_out]);
+                        }
+                        off += take;
                     }
-                    off += take;
-                }
+                    Ok(())
+                })?;
                 Ok(())
             }
 
@@ -1483,13 +1503,12 @@ impl CoreMlCompiledSubgraph {
                 }
             }
         }
-        let model = lazy_model.acquire().map_err(|e| e.to_string())?;
-
-        let mut guard = slots
-            .lock()
-            .map_err(|_| "LM slot lock poisoned".to_string())?;
-        let cap_u = capacity as u32;
-        let res = Self::run_recurrent_lm_tx(
+        run_with_staged_model(lazy_model, |model| {
+            let mut guard = slots
+                .lock()
+                .map_err(|_| "LM slot lock poisoned".to_string())?;
+            let cap_u = capacity as u32;
+            let res = Self::run_recurrent_lm_tx(
             &mut guard[slot_idx],
             capacity,
             pos,
@@ -1675,9 +1694,10 @@ impl CoreMlCompiledSubgraph {
                 Ok(())
             },
         );
-        drop(guard);
-        model.flush_perf_if_due();
-        res
+            drop(guard);
+            model.flush_perf_if_due();
+            res
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1719,39 +1739,48 @@ impl CoreMlCompiledSubgraph {
             {
                 return Err(format!("dspark_append: invalid shape n={total_n} pos={pos}"));
             }
-            let model = append_n4.acquire().map_err(|e| e.to_string())?;
-            let mut guard = slots
-                .lock()
-                .map_err(|_| "DSpark slot lock poisoned".to_string())?;
-            let res = Self::run_dspark_append_tx(
-                &mut guard[slot_idx],
-                capacity,
-                pos,
-                taps_in.data,
-                rope_in.data,
-                total_n,
-                |taps_f16, rcos, rsin, k_new, v_new| {
-                    let c_u = DSPARK_APPEND_CHUNK as u32;
-                    let c_ins = [
-                        CoreMlInput::f16(
-                            c"taps_in",
-                            &[1, DSPARK_TAP_TOTAL_DIM as u32, 1, c_u],
-                            taps_f16,
-                        )?,
-                        CoreMlInput::f16(c"rope_cos", &[1, c_u, 128], rcos)?,
-                        CoreMlInput::f16(c"rope_sin", &[1, c_u, 128], rsin)?,
-                    ];
-                    let mut c_outs = [
-                        CoreMlOutput::f16(c"k_new", &[5, 2, c_u, DSPARK_HEAD_DIM as u32], k_new)?,
-                        CoreMlOutput::f16(c"v_new", &[5, 2, c_u, DSPARK_HEAD_DIM as u32], v_new)?,
-                    ];
-                    model.predict_no_flush(&c_ins, &mut c_outs)?;
-                    Ok(())
-                },
-            );
-            drop(guard);
-            model.flush_perf_if_due();
-            return res;
+            return run_with_staged_model(append_n4, |model| {
+                let mut guard = slots
+                    .lock()
+                    .map_err(|_| "DSpark slot lock poisoned".to_string())?;
+                let res = Self::run_dspark_append_tx(
+                    &mut guard[slot_idx],
+                    capacity,
+                    pos,
+                    taps_in.data,
+                    rope_in.data,
+                    total_n,
+                    |taps_f16, rcos, rsin, k_new, v_new| {
+                        let c_u = DSPARK_APPEND_CHUNK as u32;
+                        let c_ins = [
+                            CoreMlInput::f16(
+                                c"taps_in",
+                                &[1, DSPARK_TAP_TOTAL_DIM as u32, 1, c_u],
+                                taps_f16,
+                            )?,
+                            CoreMlInput::f16(c"rope_cos", &[1, c_u, 128], rcos)?,
+                            CoreMlInput::f16(c"rope_sin", &[1, c_u, 128], rsin)?,
+                        ];
+                        let mut c_outs = [
+                            CoreMlOutput::f16(
+                                c"k_new",
+                                &[5, 2, c_u, DSPARK_HEAD_DIM as u32],
+                                k_new,
+                            )?,
+                            CoreMlOutput::f16(
+                                c"v_new",
+                                &[5, 2, c_u, DSPARK_HEAD_DIM as u32],
+                                v_new,
+                            )?,
+                        ];
+                        model.predict_no_flush(&c_ins, &mut c_outs)?;
+                        Ok(())
+                    },
+                );
+                drop(guard);
+                model.flush_perf_if_due();
+                res
+            });
         }
 
         let h_in = find_in(inputs, "hidden_in")?;
@@ -1770,51 +1799,52 @@ impl CoreMlCompiledSubgraph {
         if n != 8 || h_dim != LM_WIDTH || cn != n || on != n || oh != LM_WIDTH {
             return Err(format!("dspark_draft: invalid shape n={n} h={h_dim} out=({on},{oh})"));
         }
-        let draft = draft.acquire().map_err(|e| e.to_string())?;
-        let mut guard = slots
-            .lock()
-            .map_err(|_| "DSpark slot lock poisoned".to_string())?;
-        let is_new = guard[slot_idx].is_none();
-        let st = guard[slot_idx].get_or_insert_with(|| Box::new(DsparkSlotState::new(capacity)));
-        if pos == 0 && !is_new {
-            st.zero();
-        }
-        pack_2d_f32_to_4d_f16(h_in.data, n, LM_WIDTH, &mut st.draft_x_f16)?;
-        unpack_dspark_ctrl_to_f16(
-            c_in.data,
-            n,
-            ctrl_w,
-            capacity,
-            &mut st.draft_rcos,
-            &mut st.draft_rsin,
-            &mut st.draft_mask,
-        )?;
-        let n_u = n as u32;
-        let cap_u = capacity as u32;
-        let c_ins = [
-            CoreMlInput::f16(c"hidden_in", &[1, LM_WIDTH as u32, 1, n_u], &st.draft_x_f16)?,
-            CoreMlInput::f16(c"rope_cos", &[1, n_u, 128], &st.draft_rcos)?,
-            CoreMlInput::f16(c"rope_sin", &[1, n_u, 128], &st.draft_rsin)?,
-            CoreMlInput::f16(
-                c"attn_mask",
-                &[1, n_u, (capacity + n) as u32],
-                &st.draft_mask,
-            )?,
-            CoreMlInput::f16(c"k_in", &[5, 2, cap_u, DSPARK_HEAD_DIM as u32], &st.k)?,
-            CoreMlInput::f16(c"v_in", &[5, 2, cap_u, DSPARK_HEAD_DIM as u32], &st.v)?,
-        ];
-        let mut c_outs = [CoreMlOutput::f16(
-            c"hidden_out",
-            &[1, LM_WIDTH as u32, 1, n_u],
-            &mut st.draft_ho_f16,
-        )?];
-        draft.predict_no_flush(&c_ins, &mut c_outs)?;
-        check_f16_slice_finite("dspark_draft.hidden_out", &st.draft_ho_f16)
-            .map_err(|e| e.to_string())?;
-        unpack_4d_f16_to_2d_f32(&st.draft_ho_f16, n, LM_WIDTH, outputs[0].data)?;
-        drop(guard);
-        draft.flush_perf_if_due();
-        Ok(())
+        run_with_staged_model(draft, |draft| {
+            let mut guard = slots
+                .lock()
+                .map_err(|_| "DSpark slot lock poisoned".to_string())?;
+            let is_new = guard[slot_idx].is_none();
+            let st = guard[slot_idx].get_or_insert_with(|| Box::new(DsparkSlotState::new(capacity)));
+            if pos == 0 && !is_new {
+                st.zero();
+            }
+            pack_2d_f32_to_4d_f16(h_in.data, n, LM_WIDTH, &mut st.draft_x_f16)?;
+            unpack_dspark_ctrl_to_f16(
+                c_in.data,
+                n,
+                ctrl_w,
+                capacity,
+                &mut st.draft_rcos,
+                &mut st.draft_rsin,
+                &mut st.draft_mask,
+            )?;
+            let n_u = n as u32;
+            let cap_u = capacity as u32;
+            let c_ins = [
+                CoreMlInput::f16(c"hidden_in", &[1, LM_WIDTH as u32, 1, n_u], &st.draft_x_f16)?,
+                CoreMlInput::f16(c"rope_cos", &[1, n_u, 128], &st.draft_rcos)?,
+                CoreMlInput::f16(c"rope_sin", &[1, n_u, 128], &st.draft_rsin)?,
+                CoreMlInput::f16(
+                    c"attn_mask",
+                    &[1, n_u, (capacity + n) as u32],
+                    &st.draft_mask,
+                )?,
+                CoreMlInput::f16(c"k_in", &[5, 2, cap_u, DSPARK_HEAD_DIM as u32], &st.k)?,
+                CoreMlInput::f16(c"v_in", &[5, 2, cap_u, DSPARK_HEAD_DIM as u32], &st.v)?,
+            ];
+            let mut c_outs = [CoreMlOutput::f16(
+                c"hidden_out",
+                &[1, LM_WIDTH as u32, 1, n_u],
+                &mut st.draft_ho_f16,
+            )?];
+            draft.predict_no_flush(&c_ins, &mut c_outs)?;
+            check_f16_slice_finite("dspark_draft.hidden_out", &st.draft_ho_f16)
+                .map_err(|e| e.to_string())?;
+            unpack_4d_f16_to_2d_f32(&st.draft_ho_f16, n, LM_WIDTH, outputs[0].data)?;
+            drop(guard);
+            draft.flush_perf_if_due();
+            Ok(())
+        })
     }
 }
 

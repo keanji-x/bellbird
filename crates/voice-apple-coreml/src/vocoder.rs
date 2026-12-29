@@ -337,26 +337,25 @@ impl LatentDecoder for CoreMlLatentDecoder {
         }
         if let Some(ref staged) = self.model_128 {
             {
-                // Declare guard before handle so `model` drops before `release_stage` frees it.
                 let _guard = StageReleaseGuard::new(&self.residency, CoreMlStage::Vocoder128);
-                let model = staged.acquire().map_err(|e| {
-                    TtsError::Internal(format!("CoreML vocoder_128 open failed: {e}"))
+                staged.with_model(|model| {
+                    let ins = [CoreMlInput::f32(
+                        c"latents",
+                        &[DECODER_CHUNK_FRAMES as u32, LATENT_DIM as u32],
+                        latents_128x128,
+                    )
+                    .map_err(TtsError::InvalidArgument)?];
+                    let mut outs = [CoreMlOutput::f32(
+                        c"spectrum",
+                        &[2, 2, ACE_STFT_STEPS as u32, ACE_STFT_BINS as u32],
+                        spectrum_out,
+                    )
+                    .map_err(TtsError::InvalidArgument)?];
+                    model.predict(&ins, &mut outs).map_err(|e| {
+                        TtsError::Internal(format!("CoreML vocoder_128 failed: {e}"))
+                    })?;
+                    Ok(())
                 })?;
-                let ins = [CoreMlInput::f32(
-                    c"latents",
-                    &[DECODER_CHUNK_FRAMES as u32, LATENT_DIM as u32],
-                    latents_128x128,
-                )
-                .map_err(TtsError::InvalidArgument)?];
-                let mut outs = [CoreMlOutput::f32(
-                    c"spectrum",
-                    &[2, 2, ACE_STFT_STEPS as u32, ACE_STFT_BINS as u32],
-                    spectrum_out,
-                )
-                .map_err(TtsError::InvalidArgument)?];
-                model
-                    .predict(&ins, &mut outs)
-                    .map_err(|e| TtsError::Internal(format!("CoreML vocoder_128 failed: {e}")))?;
             }
             crate::perf::emit_apple_hw_sample(None);
             return Ok(());
@@ -396,24 +395,24 @@ impl LatentDecoder for CoreMlLatentDecoder {
             Vocoder256Backend::Monolithic(staged) => {
                 {
                     let _guard = StageReleaseGuard::new(&self.residency, CoreMlStage::VocoderMono);
-                    let model = staged.acquire().map_err(|e| {
-                        TtsError::Internal(format!("CoreML vocoder_256 open failed: {e}"))
+                    staged.with_model(|model| {
+                        let ins = [CoreMlInput::f32(
+                            c"latents",
+                            &[DECODER_CHUNK_FRAMES_256 as u32, LATENT_DIM as u32],
+                            latents_256x128,
+                        )
+                        .map_err(TtsError::InvalidArgument)?];
+                        let mut outs = [CoreMlOutput::f32(
+                            c"spectrum",
+                            &[2, 2, ACE_STFT_STEPS_256 as u32, ACE_STFT_BINS as u32],
+                            spectrum_out,
+                        )
+                        .map_err(TtsError::InvalidArgument)?];
+                        model.predict(&ins, &mut outs).map_err(|e| {
+                            TtsError::Internal(format!("CoreML vocoder_256 failed: {e}"))
+                        })?;
+                        Ok(())
                     })?;
-                    let ins = [CoreMlInput::f32(
-                        c"latents",
-                        &[DECODER_CHUNK_FRAMES_256 as u32, LATENT_DIM as u32],
-                        latents_256x128,
-                    )
-                    .map_err(TtsError::InvalidArgument)?];
-                    let mut outs = [CoreMlOutput::f32(
-                        c"spectrum",
-                        &[2, 2, ACE_STFT_STEPS_256 as u32, ACE_STFT_BINS as u32],
-                        spectrum_out,
-                    )
-                    .map_err(TtsError::InvalidArgument)?];
-                    model
-                        .predict(&ins, &mut outs)
-                        .map_err(|e| TtsError::Internal(format!("CoreML vocoder_256 failed: {e}")))?;
                 }
                 crate::perf::emit_apple_hw_sample(None);
                 Ok(())
@@ -432,81 +431,81 @@ impl LatentDecoder for CoreMlLatentDecoder {
                     ));
                 }
 
-                // Stage 1: acquire `vocoder_256_a`, run, and strictly drop & release to `Idle`
-                // BEFORE opening `vocoder_256_b` (frees ~804 MB on 8GB M1 iPad/iPhone).
+                // Stage 1: run `vocoder_256_a` inside its guard, strictly dropping & releasing to
+                // `Idle` BEFORE opening `vocoder_256_b` (frees ~804 MB on 8GB M1 iPad/iPhone).
                 let feat_f16 = {
                     let _front_guard =
                         StageReleaseGuard::new(&self.residency, CoreMlStage::VocoderFront);
-                    let front = front_fn.acquire().map_err(|e| {
-                        TtsError::Internal(format!("CoreML vocoder_256_a open failed: {e}"))
-                    })?;
-                    let mut lat_f16 = vec![0u16; exp_in];
-                    checked_f32_to_f16(latents_256x128, &mut lat_f16)
-                        .map_err(TtsError::Internal)?;
-                    let mut feat_f16 = vec![0u16; VOC_FEAT_F16_LEN];
-                    let f_ins = [CoreMlInput::f16(
-                        c"latents",
-                        &[DECODER_CHUNK_FRAMES_256 as u32, LATENT_DIM as u32],
-                        &lat_f16,
-                    )
-                    .map_err(TtsError::InvalidArgument)?];
-                    let mut f_outs = [CoreMlOutput::f16(
-                        c"feat",
-                        &[
-                            ACE_CHANNELS as u32,
-                            VOC_FEAT_CHANNELS as u32,
-                            ACE_STFT_STEPS_256 as u32,
-                            VOC_FEAT_FREQ as u32,
-                        ],
-                        &mut feat_f16,
-                    )
-                    .map_err(TtsError::InvalidArgument)?];
-                    front.predict(&f_ins, &mut f_outs).map_err(|e| {
-                        TtsError::Internal(format!("CoreML vocoder_256_a failed: {e}"))
-                    })?;
-                    check_f16_slice_finite("vocoder_256_a", &feat_f16)?;
-                    feat_f16
+                    front_fn.with_model(|front| {
+                        let mut lat_f16 = vec![0u16; exp_in];
+                        checked_f32_to_f16(latents_256x128, &mut lat_f16)
+                            .map_err(TtsError::Internal)?;
+                        let mut feat_f16 = vec![0u16; VOC_FEAT_F16_LEN];
+                        let f_ins = [CoreMlInput::f16(
+                            c"latents",
+                            &[DECODER_CHUNK_FRAMES_256 as u32, LATENT_DIM as u32],
+                            &lat_f16,
+                        )
+                        .map_err(TtsError::InvalidArgument)?];
+                        let mut f_outs = [CoreMlOutput::f16(
+                            c"feat",
+                            &[
+                                ACE_CHANNELS as u32,
+                                VOC_FEAT_CHANNELS as u32,
+                                ACE_STFT_STEPS_256 as u32,
+                                VOC_FEAT_FREQ as u32,
+                            ],
+                            &mut feat_f16,
+                        )
+                        .map_err(TtsError::InvalidArgument)?];
+                        front.predict(&f_ins, &mut f_outs).map_err(|e| {
+                            TtsError::Internal(format!("CoreML vocoder_256_a failed: {e}"))
+                        })?;
+                        check_f16_slice_finite("vocoder_256_a", &feat_f16)?;
+                        Ok(feat_f16)
+                    })?
                 };
 
-                // Stage 2: acquire `vocoder_256_b` ONCE for all 16 strips, then release to `Idle`
+                // Stage 2: hold `vocoder_256_b` ONCE across all 16 strips, then release to `Idle`
                 // on both Ok and Err returns.
                 {
                     let _tail_guard =
                         StageReleaseGuard::new(&self.residency, CoreMlStage::VocoderTail);
-                    let tail = tail_fn.acquire().map_err(|e| {
-                        TtsError::Internal(format!("CoreML vocoder_256_b open failed: {e}"))
-                    })?;
                     let t_steps = *strip_steps;
-                    run_two_shard_vocoder_strips(
-                        &feat_f16,
-                        t_steps,
-                        strips,
-                        spectrum_out,
-                        |strip_in, strip_out| {
-                            let t_ins = [CoreMlInput::f16(
-                                c"feat",
-                                &[
-                                    1,
-                                    VOC_FEAT_CHANNELS as u32,
-                                    t_steps as u32,
-                                    VOC_FEAT_FREQ as u32,
-                                ],
-                                strip_in,
-                            )
-                            .map_err(TtsError::InvalidArgument)?];
-                            let mut t_outs = [CoreMlOutput::f16(
-                                c"spec_strip",
-                                &[1, 2, t_steps as u32, ACE_STFT_BINS as u32],
-                                strip_out,
-                            )
-                            .map_err(TtsError::InvalidArgument)?];
-                            tail.predict(&t_ins, &mut t_outs)
-                                .map(|_| ())
-                                .map_err(|e| {
-                                    TtsError::Internal(format!("CoreML vocoder_256_b failed: {e}"))
-                                })
-                        },
-                    )?;
+                    tail_fn.with_model(|tail| {
+                        run_two_shard_vocoder_strips(
+                            &feat_f16,
+                            t_steps,
+                            strips,
+                            spectrum_out,
+                            |strip_in, strip_out| {
+                                let t_ins = [CoreMlInput::f16(
+                                    c"feat",
+                                    &[
+                                        1,
+                                        VOC_FEAT_CHANNELS as u32,
+                                        t_steps as u32,
+                                        VOC_FEAT_FREQ as u32,
+                                    ],
+                                    strip_in,
+                                )
+                                .map_err(TtsError::InvalidArgument)?];
+                                let mut t_outs = [CoreMlOutput::f16(
+                                    c"spec_strip",
+                                    &[1, 2, t_steps as u32, ACE_STFT_BINS as u32],
+                                    strip_out,
+                                )
+                                .map_err(TtsError::InvalidArgument)?];
+                                tail.predict(&t_ins, &mut t_outs)
+                                    .map(|_| ())
+                                    .map_err(|e| {
+                                        TtsError::Internal(format!(
+                                            "CoreML vocoder_256_b failed: {e}"
+                                        ))
+                                    })
+                            },
+                        )
+                    })?;
                 }
                 crate::perf::emit_apple_hw_sample(None);
                 Ok(())
