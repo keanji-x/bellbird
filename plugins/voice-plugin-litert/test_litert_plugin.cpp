@@ -36,8 +36,6 @@ struct FaultInjectState {
     int fail_symlink_on = 0;
     int symlink_errno = EIO;
     int rename_calls = 0;
-    int fail_rename_on = 0;
-    int rename_errno = EIO;
     int exchange_calls = 0;
     bool force_exchange_enosys = false;
 
@@ -57,10 +55,6 @@ int fi_symlinkat(const char* target, int newdirfd, const char* linkpath) {
 
 int fi_renameat(int olddirfd, const char* oldpath, int newdirfd, const char* newpath) {
     ++g_fault.rename_calls;
-    if (g_fault.fail_rename_on > 0 && g_fault.rename_calls == g_fault.fail_rename_on) {
-        errno = g_fault.rename_errno;
-        return -1;
-    }
     return voice_litert::detail::default_renameat(olddirfd, oldpath, newdirfd, newpath);
 }
 
@@ -974,38 +968,35 @@ int main() {
         assert(::lstat(voice_qnn::join_path_simple(fi_symlink_stage, "keep_me.so").c_str(), &st_stage) != 0);
         assert_no_tmp_or_old_residue(staging_parent);
 
-        // (b) Fallback swap (exchange returns ENOSYS) + 2nd renameat failure after old dir moved
-        //     aside: noexcept OldDirRollbackGuard restores original leaf_name intact, zero
-        //     .tmp_/.old_ residue, lock released, forked child retries and repairs cleanly.
-        const std::string fi_rollback_stage =
-            voice_qnn::join_path_simple(staging_parent, "2.5.0_mtk_fi_rollback");
-        assert(::mkdir(fi_rollback_stage.c_str(), 0700) == 0);
+        // (b) Exchange unsupported (ENOSYS): fails closed without touching existing leaf_name,
+        //     zero .tmp_/.old_ residue, lock released, forked child retries and repairs cleanly.
+        const std::string fi_enosys_stage =
+            voice_qnn::join_path_simple(staging_parent, "2.5.0_mtk_fi_enosys");
+        assert(::mkdir(fi_enosys_stage.c_str(), 0700) == 0);
         assert(::symlink("/nonexistent/orig_rb.so",
-                         voice_qnn::join_path_simple(fi_rollback_stage, voice_litert::kMtkDispatchLib).c_str()) == 0);
-        write_file(voice_qnn::join_path_simple(fi_rollback_stage, "keep_rb.so"), "orig_rb");
+                         voice_qnn::join_path_simple(fi_enosys_stage, voice_litert::kMtkDispatchLib).c_str()) == 0);
+        write_file(voice_qnn::join_path_simple(fi_enosys_stage, "keep_rb.so"), "orig_rb");
 
         g_fault.reset();
         g_fault.force_exchange_enosys = true;
-        g_fault.fail_rename_on = 2;
-        g_fault.rename_errno = EIO;
         assert(!voice_litert::detail::reconcile_vendor_library_dir_with_ops(
-            rdir_dual, fi_rollback_stage, voice_litert::NpuVendor::MediaTek, fault_ops(), &iso_err));
+            rdir_dual, fi_enosys_stage, voice_litert::NpuVendor::MediaTek, fault_ops(), &iso_err));
         assert(g_fault.exchange_calls == 1);
-        assert(g_fault.rename_calls == 2);
+        assert(g_fault.rename_calls == 0);
         assert_no_tmp_or_old_residue(staging_parent);
         read_link_eq(
-            voice_qnn::join_path_simple(fi_rollback_stage, voice_litert::kMtkDispatchLib),
+            voice_qnn::join_path_simple(fi_enosys_stage, voice_litert::kMtkDispatchLib),
             "/nonexistent/orig_rb.so");
-        assert(read_file_text(voice_qnn::join_path_simple(fi_rollback_stage, "keep_rb.so")) == "orig_rb");
+        assert(read_file_text(voice_qnn::join_path_simple(fi_enosys_stage, "keep_rb.so")) == "orig_rb");
 
-        child_reconcile_ok(fi_rollback_stage, rdir_dual);
+        child_reconcile_ok(fi_enosys_stage, rdir_dual);
         read_link_eq(
-            voice_qnn::join_path_simple(fi_rollback_stage, voice_litert::kMtkDispatchLib),
+            voice_qnn::join_path_simple(fi_enosys_stage, voice_litert::kMtkDispatchLib),
             voice_qnn::join_path_simple(real_rdir_dual, voice_litert::kMtkDispatchLib));
         read_link_eq(
-            voice_qnn::join_path_simple(fi_rollback_stage, voice_litert::kMtkCompilerPluginLib),
+            voice_qnn::join_path_simple(fi_enosys_stage, voice_litert::kMtkCompilerPluginLib),
             voice_qnn::join_path_simple(real_rdir_dual, voice_litert::kMtkCompilerPluginLib));
-        assert(::lstat(voice_qnn::join_path_simple(fi_rollback_stage, "keep_rb.so").c_str(), &st_stage) != 0);
+        assert(::lstat(voice_qnn::join_path_simple(fi_enosys_stage, "keep_rb.so").c_str(), &st_stage) != 0);
         assert_no_tmp_or_old_residue(staging_parent);
 
 #if defined(__linux__) && defined(SYS_renameat2)

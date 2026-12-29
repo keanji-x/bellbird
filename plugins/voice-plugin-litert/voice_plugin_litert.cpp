@@ -116,7 +116,7 @@ bool try_dlopen_symbol(const char* so_name) {
     return false;
 }
 
-bool check_mtk_npu_ready(const std::string& runtime_dir, std::string* matched_adapter) {
+bool check_mtk_npu_ready(const std::string& runtime_dir) {
     const std::string dispatch_path =
         voice_qnn::join_path_simple(runtime_dir, voice_litert::kMtkDispatchLib);
     if (!voice_qnn::file_readable_regular(dispatch_path)) {
@@ -124,14 +124,13 @@ bool check_mtk_npu_ready(const std::string& runtime_dir, std::string* matched_ad
     }
     for (const char* adapter : voice_litert::kMtkNeuronAdapterCandidates) {
         if (try_dlopen_symbol(adapter)) {
-            if (matched_adapter) *matched_adapter = adapter;
             return true;
         }
     }
     return false;
 }
 
-bool check_google_tensor_npu_ready(const std::string& runtime_dir, std::string* matched_lib) {
+bool check_google_tensor_npu_ready(const std::string& runtime_dir) {
     const std::string dispatch_path =
         voice_qnn::join_path_simple(runtime_dir, voice_litert::kGoogleTensorDispatchLib);
     if (!voice_qnn::file_readable_regular(dispatch_path)) {
@@ -139,21 +138,17 @@ bool check_google_tensor_npu_ready(const std::string& runtime_dir, std::string* 
     }
     for (const char* cand : voice_litert::kGoogleTensorLibCandidates) {
         if (try_dlopen_symbol(cand)) {
-            if (matched_lib) *matched_lib = cand;
             return true;
         }
     }
     return false;
 }
 
-voice_litert::NpuVendor detect_active_npu_vendor(
-    const std::string& runtime_dir,
-    std::string*       matched_adapter = nullptr
-) {
-    if (check_mtk_npu_ready(runtime_dir, matched_adapter)) {
+voice_litert::NpuVendor detect_active_npu_vendor(const std::string& runtime_dir) {
+    if (check_mtk_npu_ready(runtime_dir)) {
         return voice_litert::NpuVendor::MediaTek;
     }
-    if (check_google_tensor_npu_ready(runtime_dir, matched_adapter)) {
+    if (check_google_tensor_npu_ready(runtime_dir)) {
         return voice_litert::NpuVendor::GoogleTensor;
     }
     return voice_litert::NpuVendor::None;
@@ -191,6 +186,21 @@ const char* litert_status_string(LiteRtStatus st) {
 std::string litert_err(const char* step, LiteRtStatus st) {
     return std::string(step) + " failed: " + litert_status_string(st) +
            " (code=" + std::to_string(static_cast<int>(st)) + ")";
+}
+
+bool ensure_single_non_symlink_dir(const std::string& path) {
+    if (path.empty()) return false;
+    struct stat st {};
+    if (::lstat(path.c_str(), &st) == 0) {
+        return S_ISDIR(st.st_mode);
+    }
+    if (errno != ENOENT) {
+        return false;
+    }
+    if (::mkdir(path.c_str(), 0700) != 0 && errno != EEXIST) {
+        return false;
+    }
+    return ::lstat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 #ifdef VOICE_LITERT_SDK_VERSION
@@ -253,11 +263,11 @@ bool ensure_writable_compile_cache_dir(
     const size_t slash = resolved.rfind('/');
     if (slash != std::string::npos && slash > 0) {
         const std::string parent = resolved.substr(0, slash);
-        if (!voice_litert::ensure_single_non_symlink_dir(parent)) {
+        if (!ensure_single_non_symlink_dir(parent)) {
             return false;
         }
     }
-    if (!voice_litert::ensure_single_non_symlink_dir(resolved)) {
+    if (!ensure_single_non_symlink_dir(resolved)) {
         return false;
     }
     if (::access(resolved.c_str(), W_OK | X_OK) != 0) {
@@ -470,7 +480,7 @@ VOICE_EXPORT int32_t voice_accel_probe_v3(
             chosen_tag = voice_litert::kTargetCpu;
             chosen_name = "litert-cpu-host";
         } else if (kind == voice_litert::TargetKind::Npu || kind == voice_litert::TargetKind::AutoSelfProbe) {
-            const auto vendor = detect_active_npu_vendor(rdir, nullptr);
+            const auto vendor = detect_active_npu_vendor(rdir);
             if (vendor == voice_litert::NpuVendor::MediaTek) {
                 chosen_tag = voice_litert::kTargetNpu;
                 chosen_name = "litert-mtk-npu";
@@ -613,7 +623,7 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         std::string dispatch_dir = rdir;
         std::string compiler_dir = rdir;
         if (kind == voice_litert::TargetKind::Npu) {
-            active_vendor = detect_active_npu_vendor(rdir, nullptr);
+            active_vendor = detect_active_npu_vendor(rdir);
             if (active_vendor == voice_litert::NpuVendor::None) {
                 return h->fail(
                     VOICE_ACCEL_ERR_UNSUP,

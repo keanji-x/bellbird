@@ -776,47 +776,6 @@ struct ScopedDir {
     ScopedDir& operator=(const ScopedDir&) = delete;
 };
 
-inline bool ensure_single_non_symlink_dir(
-    const std::string& path,
-    std::string*       err_out = nullptr
-) {
-    if (path.empty()) {
-        if (err_out) *err_out = "directory path is empty";
-        return false;
-    }
-    struct stat st {};
-    if (::lstat(path.c_str(), &st) == 0) {
-        if (!S_ISDIR(st.st_mode)) {
-            if (err_out) {
-                *err_out = "path exists and is not a real directory (symlink or non-dir): " + path;
-            }
-            return false;
-        }
-        return true;
-    }
-    if (errno != ENOENT) {
-        const int saved_errno = errno;
-        if (err_out) {
-            *err_out = "lstat failed for '" + path + "': " + std::strerror(saved_errno);
-        }
-        return false;
-    }
-    if (::mkdir(path.c_str(), 0700) != 0 && errno != EEXIST) {
-        const int saved_errno = errno;
-        if (err_out) {
-            *err_out = "mkdir failed for '" + path + "': " + std::strerror(saved_errno);
-        }
-        return false;
-    }
-    if (::lstat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
-        if (err_out) {
-            *err_out = "created path is not a real directory (symlink or non-dir): " + path;
-        }
-        return false;
-    }
-    return true;
-}
-
 inline bool read_symlink_target_at(
     int          dir_fd,
     const char*  name,
@@ -1122,10 +1081,9 @@ inline bool reconcile_vendor_library_dir_with_ops(
     }
 
     // Pre-allocate ALL strings and buffers BEFORE any mutating filesystem call so cleanup
-    // and rollback paths never allocate.
+    // paths never allocate.
     const std::string lock_name = "." + leaf_name + ".lock";
     std::string tmp_buf(leaf_name.size() + 64u, '\0');
-    std::string old_buf(leaf_name.size() + 64u, '\0');
     std::vector<std::pair<std::string, std::string>> expected;
     expected.reserve(2u);
     expected.emplace_back(dispatch_lib, dispatch_target);
@@ -1432,75 +1390,19 @@ inline bool reconcile_vendor_library_dir_with_ops(
         return true;
     }
 
-    // Prefer single-syscall atomic RENAME_EXCHANGE on Linux/Android (zero missing-path window).
-    const int ex_rc = ops.exchange_dir_fn(parent_fd.fd, tmp_buf.c_str(), leaf_name.c_str());
-    if (ex_rc == 0) {
-        tmp_guard.active = false;
-        // `tmp_buf` now holds the old stale directory; remove its entries and rmdir it.
-        remove_flat_dir_best_effort(parent_fd.fd, tmp_buf.c_str());
-        return true;
-    }
-    const int ex_errno = errno;
-    if (ex_errno != ENOSYS && ex_errno != EINVAL && ex_errno != EOPNOTSUPP) {
+    // Single-syscall atomic RENAME_EXCHANGE on Linux/Android (zero missing-path window).
+    // Fail closed without touching `leaf_name` if unsupported or failing.
+    if (ops.exchange_dir_fn(parent_fd.fd, tmp_buf.c_str(), leaf_name.c_str()) != 0) {
+        const int ex_errno = errno;
         if (err_out) {
             *err_out = "renameat2(RENAME_EXCHANGE) failed for vendor staging dir '" +
                        clean_staging + "': " + std::strerror(ex_errno);
         }
         return false;
     }
-
-    // Fallback two-step swap with strictly noexcept rollback guard.
-    struct OldDirRollbackGuard {
-        int parent_fd = -1;
-        const char* old_name = nullptr;
-        const char* leaf_name = nullptr;
-        bool active = false;
-
-        ~OldDirRollbackGuard() noexcept {
-            if (active && parent_fd >= 0 && old_name != nullptr && leaf_name != nullptr) {
-                (void)::renameat(parent_fd, old_name, parent_fd, leaf_name);
-            }
-        }
-    } old_guard{parent_fd.fd, old_buf.c_str(), leaf_name.c_str(), false};
-
-    bool moved_old = false;
-    for (int attempt = 0; attempt < 8; ++attempt) {
-        const int n = std::snprintf(
-            old_buf.data(), old_buf.size(), ".old_%s_%lu_%llu",
-            leaf_name.c_str(), pid_ul, static_cast<unsigned long long>(next_staging_seq()));
-        if (n <= 0 || static_cast<size_t>(n) >= old_buf.size()) {
-            errno = ENAMETOOLONG;
-            break;
-        }
-        if (ops.renameat_fn(parent_fd.fd, leaf_name.c_str(), parent_fd.fd, old_buf.c_str()) == 0) {
-            old_guard.active = true;
-            moved_old = true;
-            break;
-        }
-        if (errno != EEXIST && errno != ENOTEMPTY) {
-            break;
-        }
-    }
-    if (!moved_old) {
-        const int saved_errno = errno;
-        if (err_out) {
-            *err_out = "renameat(old) failed for vendor staging dir '" + clean_staging +
-                       "': " + std::strerror(saved_errno);
-        }
-        return false;
-    }
-
-    if (ops.renameat_fn(parent_fd.fd, tmp_buf.c_str(), parent_fd.fd, leaf_name.c_str()) != 0) {
-        const int saved_errno = errno;
-        if (err_out) {
-            *err_out = "renameat(publish) failed for vendor staging dir '" + clean_staging +
-                       "': " + std::strerror(saved_errno);
-        }
-        return false;
-    }
-    old_guard.active = false;
     tmp_guard.active = false;
-    remove_flat_dir_best_effort(parent_fd.fd, old_buf.c_str());
+    // `tmp_buf` now holds the old stale directory; remove its entries and rmdir it.
+    remove_flat_dir_best_effort(parent_fd.fd, tmp_buf.c_str());
     return true;
 }
 
@@ -1516,9 +1418,10 @@ inline bool reconcile_vendor_library_dir_with_ops(
 //   - Fast-path returns immediately without disk mutation when `leaf_name` already contains
 //     only the exact expected symlinks.
 //   - On cold create or stale repair, populates a private temp dir `.tmp_<leaf>_<pid>_<seq>`,
-//     verifies every symlink with `readlinkat`, and publishes atomically via
-//     `renameat2(RENAME_EXCHANGE)` (or two-step `renameat` with `noexcept` rollback when
-//     unavailable). Strictly `noexcept` RAII guards remove `.tmp_*` on any failure.
+//     verifies every symlink with `readlinkat`, and publishes atomically via `renameat`
+//     (cold create) or `renameat2(RENAME_EXCHANGE)` (stale repair, failing closed without
+//     touching `leaf_name` if unavailable). Strictly `noexcept` `TempDirGuard` removes `.tmp_*`
+//     on any failure.
 //   - All directory operations use dirfd + `*at` syscalls with `O_DIRECTORY | O_NOFOLLOW |
 //     O_CLOEXEC`. Fails closed if parent, lock, or staging dir is a symlink/non-dir, if the
 //     required dispatch lib is missing, or if any subdirectory / non-regular entry exists
