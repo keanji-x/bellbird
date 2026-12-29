@@ -962,12 +962,6 @@ pub(crate) fn apply_apple_worker_qos(role: ClusterRole, qos: ThreadQosClass) -> 
     unsafe { libc::pthread_set_qos_class_self_np(target, 0) == 0 }
 }
 
-#[cfg(not(target_vendor = "apple"))]
-#[inline]
-pub(crate) fn apply_apple_worker_qos(_role: ClusterRole, _qos: ThreadQosClass) -> bool {
-    true
-}
-
 fn worker_loop(worker_id: usize, _core_id: usize, shared: Arc<SharedPool>) {
     #[cfg(target_vendor = "apple")]
     let mut applied_qos =

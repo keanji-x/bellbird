@@ -540,24 +540,29 @@ fn cluster_pool_propagates_qos_and_parks_without_spinning_in_background() {
         vec![0, 1, 2, 3],
         50_000_000,
     );
+    assert_eq!(pool.num_threads(), 4);
     assert_eq!(
         ThreadQosClass::from_u8(pool.shared.active_qos.load(Ordering::Acquire)),
         ThreadQosClass::Foreground
     );
     assert_eq!(pool.shared.worker_qos_transitions.load(Ordering::Acquire), 0);
 
-    // 1. Utility dispatch: Barrier(4) guarantees caller + all 3 workers participate and see Utility.
+    // 1. Utility dispatch: Barrier(4) guarantees caller + all 3 workers participate.
+    //    No assert!/expect() before barrier.wait() so a failure can never deadlock.
     {
         let _u = scoped_thread_qos(ThreadQosClass::Utility);
         let barrier = Barrier::new(4);
-        let hits = AtomicUsize::new(0);
+        let obs = Mutex::new(Vec::new());
         pool.parallel_for(4, 1, |start, end| {
-            assert_eq!(end - start, 1);
-            assert_eq!(current_thread_qos(), ThreadQosClass::Utility);
-            hits.fetch_add(1, Ordering::Relaxed);
+            obs.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((end - start, current_thread_qos()));
             barrier.wait();
         });
-        assert_eq!(hits.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            obs.into_inner().unwrap_or_else(|e| e.into_inner()),
+            vec![(1, ThreadQosClass::Utility); 4]
+        );
     }
     assert_eq!(
         ThreadQosClass::from_u8(pool.shared.active_qos.load(Ordering::Acquire)),
@@ -590,14 +595,17 @@ fn cluster_pool_propagates_qos_and_parks_without_spinning_in_background() {
     {
         let _b = scoped_thread_qos(ThreadQosClass::Background);
         let barrier = Barrier::new(4);
-        let hits = AtomicUsize::new(0);
+        let obs = Mutex::new(Vec::new());
         pool.parallel_for(4, 1, |start, end| {
-            assert_eq!(end - start, 1);
-            assert_eq!(current_thread_qos(), ThreadQosClass::Background);
-            hits.fetch_add(1, Ordering::Relaxed);
+            obs.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((end - start, current_thread_qos()));
             barrier.wait();
         });
-        assert_eq!(hits.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            obs.into_inner().unwrap_or_else(|e| e.into_inner()),
+            vec![(1, ThreadQosClass::Background); 4]
+        );
     }
     assert_eq!(
         ThreadQosClass::from_u8(pool.shared.last_worker_qos.load(Ordering::Acquire)),
@@ -607,14 +615,18 @@ fn cluster_pool_propagates_qos_and_parks_without_spinning_in_background() {
 
     // 3. Subsequent foreground dispatch restores all workers to Foreground (logical + tracker).
     let fg_barrier = Barrier::new(4);
-    let fg_hits = AtomicUsize::new(0);
+    let fg_obs = Mutex::new(Vec::new());
     pool.parallel_for(4, 1, |start, end| {
-        assert_eq!(end - start, 1);
-        assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
-        fg_hits.fetch_add(1, Ordering::Relaxed);
+        fg_obs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((end - start, current_thread_qos()));
         fg_barrier.wait();
     });
-    assert_eq!(fg_hits.load(Ordering::Relaxed), 4);
+    assert_eq!(
+        fg_obs.into_inner().unwrap_or_else(|e| e.into_inner()),
+        vec![(1, ThreadQosClass::Foreground); 4]
+    );
     assert_eq!(
         ThreadQosClass::from_u8(pool.shared.active_qos.load(Ordering::Acquire)),
         ThreadQosClass::Foreground
@@ -634,76 +646,154 @@ fn nested_pool_dispatch_propagates_logical_qos_from_worker_to_inner_pool() {
     let outer = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1]);
     let inner_cluster = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1]);
     let inner_overlapped = OverlappedWorkerPool::new("hal-nested-qos", 1);
+    assert_eq!(outer.num_threads(), 2);
+    assert_eq!(inner_cluster.num_threads(), 2);
+    assert_eq!(inner_overlapped.num_extra_workers(), 1);
     let caller_tid = thread::current().id();
     let worker_ran_nested = AtomicBool::new(false);
 
     // Dispatch from a Utility caller -> outer worker -> inner_cluster & inner_overlapped.
+    // All assertions run AFTER barrier joins so a failure can never deadlock.
+    let outer_util_obs = Mutex::new(Vec::new());
+    let inner_cluster_util_obs = Mutex::new(Vec::new());
+    let inner_ov_util_obs = Mutex::new(Vec::new());
+    let inner_ov_util_res: Mutex<Option<Option<Result<(), ()>>>> = Mutex::new(None);
     {
         let _u = scoped_thread_qos(ThreadQosClass::Utility);
         let outer_barrier = Barrier::new(2);
         outer.parallel_for(2, 1, |_, _| {
-            assert_eq!(current_thread_qos(), ThreadQosClass::Utility);
+            outer_util_obs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(current_thread_qos());
             outer_barrier.wait();
             if thread::current().id() != caller_tid {
-                // Inner ClusterThreadPool must observe Utility from the outer worker's TLS.
                 let inner_b = Barrier::new(2);
                 inner_cluster.parallel_for(2, 1, |_, _| {
-                    assert_eq!(current_thread_qos(), ThreadQosClass::Utility);
+                    inner_cluster_util_obs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(current_thread_qos());
                     inner_b.wait();
                 });
-                // Inner OverlappedWorkerPool must also observe Utility from the outer worker's TLS.
                 let ov_b = Barrier::new(2);
                 let res: Option<Result<(), ()>> = inner_overlapped.dispatch_overlapped(
                     1,
                     &|_| {
-                        assert_eq!(current_thread_qos(), ThreadQosClass::Utility);
+                        inner_ov_util_obs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(current_thread_qos());
                         ov_b.wait();
                     },
                     &|| false,
                     || {
-                        assert_eq!(current_thread_qos(), ThreadQosClass::Utility);
+                        inner_ov_util_obs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(current_thread_qos());
                         ov_b.wait();
                         Ok(())
                     },
                 );
-                assert_eq!(res, Some(Ok(())));
+                *inner_ov_util_res.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
                 worker_ran_nested.store(true, Ordering::Release);
             }
         });
     }
     assert!(worker_ran_nested.load(Ordering::Acquire));
+    assert_eq!(
+        outer_util_obs.into_inner().unwrap_or_else(|e| e.into_inner()),
+        vec![ThreadQosClass::Utility; 2]
+    );
+    assert_eq!(
+        inner_cluster_util_obs
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner()),
+        vec![ThreadQosClass::Utility; 2]
+    );
+    assert_eq!(
+        inner_ov_util_obs
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner()),
+        vec![ThreadQosClass::Utility; 2]
+    );
+    assert_eq!(
+        inner_ov_util_res
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner()),
+        Some(Some(Ok(())))
+    );
 
     // Subsequent foreground outer dispatch must restore logical Foreground on inner pools too.
     let fg_worker_ran = AtomicBool::new(false);
+    let outer_fg_obs = Mutex::new(Vec::new());
+    let inner_cluster_fg_obs = Mutex::new(Vec::new());
+    let inner_ov_fg_obs = Mutex::new(Vec::new());
+    let inner_ov_fg_res: Mutex<Option<Option<Result<(), ()>>>> = Mutex::new(None);
     let fg_outer_b = Barrier::new(2);
     outer.parallel_for(2, 1, |_, _| {
-        assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
+        outer_fg_obs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(current_thread_qos());
         fg_outer_b.wait();
         if thread::current().id() != caller_tid {
             let inner_b = Barrier::new(2);
             inner_cluster.parallel_for(2, 1, |_, _| {
-                assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
+                inner_cluster_fg_obs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(current_thread_qos());
                 inner_b.wait();
             });
             let ov_b = Barrier::new(2);
             let res: Option<Result<(), ()>> = inner_overlapped.dispatch_overlapped(
                 1,
                 &|_| {
-                    assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
+                    inner_ov_fg_obs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(current_thread_qos());
                     ov_b.wait();
                 },
                 &|| false,
                 || {
-                    assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
+                    inner_ov_fg_obs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(current_thread_qos());
                     ov_b.wait();
                     Ok(())
                 },
             );
-            assert_eq!(res, Some(Ok(())));
+            *inner_ov_fg_res.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
             fg_worker_ran.store(true, Ordering::Release);
         }
     });
     assert!(fg_worker_ran.load(Ordering::Acquire));
+    assert_eq!(
+        outer_fg_obs.into_inner().unwrap_or_else(|e| e.into_inner()),
+        vec![ThreadQosClass::Foreground; 2]
+    );
+    assert_eq!(
+        inner_cluster_fg_obs
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner()),
+        vec![ThreadQosClass::Foreground; 2]
+    );
+    assert_eq!(
+        inner_ov_fg_obs
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner()),
+        vec![ThreadQosClass::Foreground; 2]
+    );
+    assert_eq!(
+        inner_ov_fg_res
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner()),
+        Some(Some(Ok(())))
+    );
 }
 
 #[cfg(target_vendor = "apple")]
@@ -714,9 +804,10 @@ fn apple_native_qos_switches_caller_and_cluster_workers_and_restores() {
     let (initial_qos, initial_rel) =
         query_apple_thread_qos().expect("pthread_get_qos_class_np failed");
     let pool = ClusterThreadPool::with_cores(ClusterRole::PrimeBurst, vec![0, 1, 2, 3]);
+    assert_eq!(pool.num_threads(), 4);
     let caller_tid = thread::current().id();
-    let worker_saw_utility = AtomicUsize::new(0);
-    let worker_saw_interactive = AtomicUsize::new(0);
+    let worker_utility_obs = Mutex::new(Vec::new());
+    let worker_interactive_obs = Mutex::new(Vec::new());
 
     // 1. Normal exit restores exact (qos_class, rel_prio) on caller and switches all 3 workers.
     {
@@ -727,11 +818,10 @@ fn apple_native_qos_switches_caller_and_cluster_workers_and_restores() {
         let b = Barrier::new(4);
         pool.parallel_for(4, 1, |_, _| {
             if thread::current().id() != caller_tid {
-                let (wq, wrel) =
-                    query_apple_thread_qos().expect("pthread_get_qos_class_np failed");
-                assert_eq!(wq as u32, libc::qos_class_t::QOS_CLASS_UTILITY as u32);
-                assert_eq!(wrel, 0);
-                worker_saw_utility.fetch_add(1, Ordering::Relaxed);
+                worker_utility_obs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(query_apple_thread_qos());
             }
             b.wait();
         });
@@ -740,7 +830,15 @@ fn apple_native_qos_switches_caller_and_cluster_workers_and_restores() {
         query_apple_thread_qos().expect("pthread_get_qos_class_np failed");
     assert_eq!(after_qos as u32, initial_qos as u32);
     assert_eq!(after_rel, initial_rel);
-    assert_eq!(worker_saw_utility.load(Ordering::Relaxed), 3);
+    let utility_samples = worker_utility_obs
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(utility_samples.len(), 3);
+    for sample in utility_samples {
+        let (wq, wrel) = sample.expect("pthread_get_qos_class_np failed");
+        assert_eq!(wq as u32, libc::qos_class_t::QOS_CLASS_UTILITY as u32);
+        assert_eq!(wrel, 0);
+    }
 
     // 2. Panic unwind restores exact (qos_class, rel_prio) on caller.
     let panicked = catch_unwind(|| {
@@ -760,15 +858,23 @@ fn apple_native_qos_switches_caller_and_cluster_workers_and_restores() {
     let b_fg = Barrier::new(4);
     pool.parallel_for(4, 1, |_, _| {
         if thread::current().id() != caller_tid {
-            let (wq, wrel) = query_apple_thread_qos().expect("pthread_get_qos_class_np failed");
-            assert_eq!(
-                wq as u32,
-                libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE as u32
-            );
-            assert_eq!(wrel, 0);
-            worker_saw_interactive.fetch_add(1, Ordering::Relaxed);
+            worker_interactive_obs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(query_apple_thread_qos());
         }
         b_fg.wait();
     });
-    assert_eq!(worker_saw_interactive.load(Ordering::Relaxed), 3);
+    let interactive_samples = worker_interactive_obs
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(interactive_samples.len(), 3);
+    for sample in interactive_samples {
+        let (wq, wrel) = sample.expect("pthread_get_qos_class_np failed");
+        assert_eq!(
+            wq as u32,
+            libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE as u32
+        );
+        assert_eq!(wrel, 0);
+    }
 }
