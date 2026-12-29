@@ -57,6 +57,51 @@ pub fn current_thread_qos() -> ThreadQosClass {
     CURRENT_THREAD_QOS.get()
 }
 
+#[cfg(test)]
+static QOS_FAULT_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+#[cfg(test)]
+static FAIL_QOS_BASELINE_QUERY: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static SCOPED_QOS_NATIVE_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) struct ScopedQosNormalGuard {
+    _lock: std::sync::RwLockReadGuard<'static, ()>,
+}
+
+#[cfg(test)]
+pub(crate) fn qos_test_normal_guard() -> ScopedQosNormalGuard {
+    ScopedQosNormalGuard {
+        _lock: QOS_FAULT_LOCK.read().unwrap_or_else(|e| e.into_inner()),
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct ScopedQosBaselineFailGuard {
+    _lock: std::sync::RwLockWriteGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl ScopedQosBaselineFailGuard {
+    pub(crate) fn inject_failure() -> Self {
+        let lock = QOS_FAULT_LOCK.write().unwrap_or_else(|e| e.into_inner());
+        SCOPED_QOS_NATIVE_WRITES.store(0, Ordering::SeqCst);
+        FAIL_QOS_BASELINE_QUERY.store(true, Ordering::SeqCst);
+        Self { _lock: lock }
+    }
+
+    pub(crate) fn native_writes(&self) -> usize {
+        SCOPED_QOS_NATIVE_WRITES.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedQosBaselineFailGuard {
+    fn drop(&mut self) {
+        FAIL_QOS_BASELINE_QUERY.store(false, Ordering::SeqCst);
+    }
+}
+
 #[cfg(target_vendor = "apple")]
 pub(crate) fn query_apple_thread_qos() -> Option<(libc::qos_class_t, libc::c_int)> {
     let mut cur_qos = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
@@ -107,6 +152,8 @@ pub struct ScopedThreadQosGuard {
     prev_qos: ThreadQosClass,
     #[cfg(target_vendor = "apple")]
     prev_native: Option<(libc::qos_class_t, libc::c_int)>,
+    #[cfg(all(test, not(target_vendor = "apple")))]
+    prev_native: Option<()>,
     // Bound to the creating thread because thread-local and pthread QoS state are per-thread.
     _not_send: std::marker::PhantomData<*const ()>,
 }
@@ -115,9 +162,15 @@ impl Drop for ScopedThreadQosGuard {
     fn drop(&mut self) {
         #[cfg(target_vendor = "apple")]
         exit_scoped_qos(self.prev_qos, self.prev_native, |(prev_qos, prev_rel)| {
+            #[cfg(test)]
+            SCOPED_QOS_NATIVE_WRITES.fetch_add(1, Ordering::SeqCst);
             let _ = restore_apple_thread_qos(prev_qos, prev_rel);
         });
-        #[cfg(not(target_vendor = "apple"))]
+        #[cfg(all(test, not(target_vendor = "apple")))]
+        exit_scoped_qos(self.prev_qos, self.prev_native, |()| {
+            SCOPED_QOS_NATIVE_WRITES.fetch_add(1, Ordering::SeqCst);
+        });
+        #[cfg(all(not(test), not(target_vendor = "apple")))]
         CURRENT_THREAD_QOS.set(self.prev_qos);
     }
 }
@@ -126,8 +179,18 @@ impl Drop for ScopedThreadQosGuard {
 /// until the returned [`ScopedThreadQosGuard`] is dropped.
 pub fn scoped_thread_qos(qos: ThreadQosClass) -> ScopedThreadQosGuard {
     #[cfg(target_vendor = "apple")]
-    let (prev_qos, prev_native) =
-        enter_scoped_qos(qos, query_apple_thread_qos, |target_qos| {
+    let (prev_qos, prev_native) = enter_scoped_qos(
+        qos,
+        || {
+            #[cfg(test)]
+            if FAIL_QOS_BASELINE_QUERY.load(Ordering::SeqCst) {
+                return None;
+            }
+            query_apple_thread_qos()
+        },
+        |target_qos| {
+            #[cfg(test)]
+            SCOPED_QOS_NATIVE_WRITES.fetch_add(1, Ordering::SeqCst);
             let target = match target_qos {
                 ThreadQosClass::Foreground => libc::qos_class_t::QOS_CLASS_USER_INITIATED,
                 ThreadQosClass::Utility => libc::qos_class_t::QOS_CLASS_UTILITY,
@@ -135,12 +198,22 @@ pub fn scoped_thread_qos(qos: ThreadQosClass) -> ScopedThreadQosGuard {
             };
             // SAFETY: `pthread_set_qos_class_self_np` applies a scheduling hint to self.
             unsafe { libc::pthread_set_qos_class_self_np(target, 0) == 0 }
-        });
-    #[cfg(not(target_vendor = "apple"))]
+        },
+    );
+    #[cfg(all(test, not(target_vendor = "apple")))]
+    let (prev_qos, prev_native) = enter_scoped_qos(
+        qos,
+        || (!FAIL_QOS_BASELINE_QUERY.load(Ordering::SeqCst)).then_some(()),
+        |_| {
+            SCOPED_QOS_NATIVE_WRITES.fetch_add(1, Ordering::SeqCst);
+            true
+        },
+    );
+    #[cfg(all(not(test), not(target_vendor = "apple")))]
     let prev_qos = CURRENT_THREAD_QOS.replace(qos);
     ScopedThreadQosGuard {
         prev_qos,
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(target_vendor = "apple", test))]
         prev_native,
         _not_send: std::marker::PhantomData,
     }

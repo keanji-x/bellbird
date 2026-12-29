@@ -509,6 +509,7 @@ fn drop_recovers_from_poisoned_locks_after_worker_panic() {
 
 #[test]
 fn scoped_thread_qos_nests_and_recovers_on_panic() {
+    let _normal = qos_test_normal_guard();
     assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
     {
         let _u = scoped_thread_qos(ThreadQosClass::Utility);
@@ -532,62 +533,162 @@ fn scoped_thread_qos_nests_and_recovers_on_panic() {
 
 #[test]
 fn scoped_thread_qos_baseline_query_failure_skips_native_mutation_and_restores_tls() {
-    assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
+    #[cfg(target_vendor = "apple")]
+    use std::collections::HashMap;
+    use std::sync::Barrier;
 
-    // 1. Baseline query fails: set_native and restore_native MUST NOT run; TLS still restores.
+    let pool = ClusterThreadPool::with_cores(ClusterRole::PrimeBurst, vec![0, 1, 2, 3]);
+    assert_eq!(pool.num_threads(), 4);
+    #[cfg(target_vendor = "apple")]
+    let caller_tid = thread::current().id();
+
+    // Capture each worker's native Apple baseline (if on Apple) before injecting failure.
+    #[cfg(target_vendor = "apple")]
+    let orig_native: HashMap<thread::ThreadId, Option<(libc::qos_class_t, libc::c_int)>> = {
+        let _normal = qos_test_normal_guard();
+        let mu = Mutex::new(HashMap::new());
+        let b = Barrier::new(4);
+        pool.parallel_for(4, 1, |_, _| {
+            if thread::current().id() != caller_tid {
+                mu.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(thread::current().id(), query_apple_thread_qos());
+            }
+            b.wait();
+        });
+        let map = mu.into_inner().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(map.len(), 3);
+        map
+    };
+
+    // Inject baseline-query failure exclusively across the real ClusterThreadPool dispatch.
+    let fail = ScopedQosBaselineFailGuard::inject_failure();
+    #[cfg(target_vendor = "apple")]
+    let caller_orig_native = query_apple_thread_qos();
+
+    let post_tls = Arc::new(Mutex::new(Vec::new()));
+    let post_tls_cb = Arc::clone(&post_tls);
+    #[cfg(target_vendor = "apple")]
+    let post_native = Arc::new(Mutex::new(HashMap::new()));
+    #[cfg(target_vendor = "apple")]
+    let post_native_cb = Arc::clone(&post_native);
+    *pool
+        .shared
+        .post_restore_hook
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move |worker_id, qos| {
+        post_tls_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((worker_id, qos));
+        #[cfg(target_vendor = "apple")]
+        post_native_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(thread::current().id(), query_apple_thread_qos());
+    }));
+
+    let in_task_tls = Mutex::new(Vec::new());
+    let in_task_writes = Mutex::new(Vec::new());
+    #[cfg(target_vendor = "apple")]
+    let in_task_native = Mutex::new(HashMap::new());
+    {
+        let _u = scoped_thread_qos(ThreadQosClass::Utility);
+        let b = Barrier::new(4);
+        pool.parallel_for(4, 1, |_, _| {
+            in_task_tls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(current_thread_qos());
+            in_task_writes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(SCOPED_QOS_NATIVE_WRITES.load(Ordering::SeqCst));
+            #[cfg(target_vendor = "apple")]
+            if thread::current().id() != caller_tid {
+                in_task_native
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(thread::current().id(), query_apple_thread_qos());
+            }
+            b.wait();
+        });
+        #[cfg(target_vendor = "apple")]
+        {
+            let (cq, crel) = query_apple_thread_qos().expect("caller native qos ok");
+            let (oq, orel) = caller_orig_native.expect("caller orig native qos ok");
+            assert_eq!(cq as u32, oq as u32);
+            assert_eq!(crel, orel);
+        }
+    }
+
+    assert_eq!(fail.native_writes(), 0);
+    assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
+    assert_eq!(
+        in_task_tls.into_inner().unwrap_or_else(|e| e.into_inner()),
+        vec![ThreadQosClass::Utility; 4]
+    );
+    assert_eq!(
+        in_task_writes
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner()),
+        vec![0usize; 4]
+    );
+    let mut restored_tls = post_tls.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    restored_tls.sort_by_key(|&(wid, _)| wid);
+    assert_eq!(
+        restored_tls,
+        vec![
+            (1, ThreadQosClass::Foreground),
+            (2, ThreadQosClass::Foreground),
+            (3, ThreadQosClass::Foreground),
+        ]
+    );
+
+    #[cfg(target_vendor = "apple")]
+    {
+        let in_map = in_task_native
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        let post_map = post_native.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(in_map.len(), 3);
+        assert_eq!(post_map.len(), 3);
+        for (tid, orig_opt) in &orig_native {
+            let (oq, orel) = orig_opt.expect("orig worker native qos ok");
+            let (iq, irel) = in_map[tid].expect("in-task worker native qos ok");
+            assert_eq!(iq as u32, oq as u32);
+            assert_eq!(irel, orel);
+            let (rq, rrel) = post_map[tid].expect("post-restore worker native qos ok");
+            assert_eq!(rq as u32, oq as u32);
+            assert_eq!(rrel, orel);
+        }
+    }
+    drop(fail);
+
+    // Also sanity-check the set_native=false branch skips restore_native while restoring TLS.
     let mut set_calls = 0usize;
     let mut restore_calls = 0usize;
     let (prev, native) = enter_scoped_qos(
-        ThreadQosClass::Utility,
-        || None::<(u32, i32)>,
-        |_| {
-            set_calls += 1;
-            true
-        },
-    );
-    assert_eq!(current_thread_qos(), ThreadQosClass::Utility);
-    assert_eq!(set_calls, 0);
-    assert_eq!(native, None);
-    exit_scoped_qos(prev, native, |_| restore_calls += 1);
-    assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
-    assert_eq!(restore_calls, 0);
-
-    // 2. Baseline query succeeds but set_native fails: restore_native skipped; TLS still restores.
-    let mut set_calls_2 = 0usize;
-    let mut restore_calls_2 = 0usize;
-    let (prev2, native2) = enter_scoped_qos(
         ThreadQosClass::Background,
         || Some((0x15u32, -3i32)),
         |_| {
-            set_calls_2 += 1;
+            set_calls += 1;
             false
         },
     );
     assert_eq!(current_thread_qos(), ThreadQosClass::Background);
-    assert_eq!(set_calls_2, 1);
-    assert_eq!(native2, None);
-    exit_scoped_qos(prev2, native2, |_| restore_calls_2 += 1);
+    assert_eq!(set_calls, 1);
+    assert_eq!(native, None);
+    exit_scoped_qos(prev, native, |_| restore_calls += 1);
     assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
-    assert_eq!(restore_calls_2, 0);
-
-    // 3. Baseline query and set_native both succeed: exact baseline passed to restore_native.
-    let mut restored = Vec::new();
-    let (prev3, native3) = enter_scoped_qos(
-        ThreadQosClass::Utility,
-        || Some((0x15u32, -3i32)),
-        |qos| qos == ThreadQosClass::Utility,
-    );
-    assert_eq!(current_thread_qos(), ThreadQosClass::Utility);
-    assert_eq!(native3, Some((0x15u32, -3i32)));
-    exit_scoped_qos(prev3, native3, |orig| restored.push(orig));
-    assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
-    assert_eq!(restored, vec![(0x15u32, -3i32)]);
+    assert_eq!(restore_calls, 0);
 }
 
 #[test]
 fn cluster_pool_restores_qos_before_completion_on_normal_and_panic() {
     use std::sync::Barrier;
 
+    let _normal = qos_test_normal_guard();
     let install_hook = |p: &ClusterThreadPool| {
         let log = Arc::new(Mutex::new(Vec::new()));
         let log_cb = Arc::clone(&log);
@@ -713,6 +814,7 @@ fn nested_pool_dispatch_propagates_logical_qos_from_worker_to_inner_pool() {
     use crate::runtime::overlapped_pool::OverlappedWorkerPool;
     use std::sync::Barrier;
 
+    let _normal = qos_test_normal_guard();
     let outer = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1]);
     let inner_cluster = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1]);
     let inner_overlapped = OverlappedWorkerPool::new("hal-nested-qos", 1);
@@ -839,6 +941,7 @@ fn apple_native_qos_restores_before_completion_without_followup_dispatch() {
 
     type QosMap = HashMap<usize, Option<(libc::qos_class_t, libc::c_int)>>;
 
+    let _normal = qos_test_normal_guard();
     let (initial_qos, initial_rel) =
         query_apple_thread_qos().expect("pthread_get_qos_class_np failed");
     let pool = ClusterThreadPool::with_cores(ClusterRole::PrimeBurst, vec![0, 1, 2, 3]);

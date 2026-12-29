@@ -761,8 +761,10 @@ mod tests {
 
     #[test]
     fn overlapped_pool_restores_qos_before_completion_across_normal_cancel_and_panic() {
+        use crate::runtime::thread_pool::qos_test_normal_guard;
         use std::sync::Barrier;
 
+        let _normal = qos_test_normal_guard();
         let pool = OverlappedWorkerPool::new("hal-qos-test", 2);
         assert_eq!(pool.num_extra_workers(), 2);
         assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
@@ -900,17 +902,201 @@ mod tests {
         );
     }
 
+    #[test]
+    fn overlapped_pool_baseline_query_failure_skips_native_mutation_and_restores_tls() {
+        use crate::runtime::thread_pool::ScopedQosBaselineFailGuard;
+        use std::sync::Barrier;
+
+        let pool = OverlappedWorkerPool::new("hal-qos-fail-test", 2);
+        assert_eq!(pool.num_extra_workers(), 2);
+
+        #[cfg(target_vendor = "apple")]
+        let orig_native = {
+            use crate::runtime::thread_pool::{qos_test_normal_guard, query_apple_thread_qos};
+            use std::collections::HashMap;
+            let _normal = qos_test_normal_guard();
+            let mu = Mutex::new(HashMap::new());
+            let b = Barrier::new(3);
+            let _ = pool.dispatch_overlapped(
+                2,
+                &|_| {
+                    mu.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(std::thread::current().id(), query_apple_thread_qos());
+                    b.wait();
+                },
+                &|| false,
+                || -> Result<(), ()> {
+                    b.wait();
+                    Ok(())
+                },
+            );
+            let map = mu.into_inner().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(map.len(), 2);
+            map
+        };
+
+        let fail = ScopedQosBaselineFailGuard::inject_failure();
+        let post_tls = Arc::new(Mutex::new(Vec::new()));
+        let post_tls_cb = Arc::clone(&post_tls);
+        #[cfg(target_vendor = "apple")]
+        let post_native = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        #[cfg(target_vendor = "apple")]
+        let post_native_cb = Arc::clone(&post_native);
+        *pool
+            .inner
+            .post_restore_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move |qos| {
+            post_tls_cb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(qos);
+            #[cfg(target_vendor = "apple")]
+            post_native_cb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    std::thread::current().id(),
+                    crate::runtime::thread_pool::query_apple_thread_qos(),
+                );
+        }));
+
+        let in_task_tls = Mutex::new(Vec::new());
+        let in_task_writes = Mutex::new(Vec::new());
+        #[cfg(target_vendor = "apple")]
+        let in_task_native = Mutex::new(std::collections::HashMap::new());
+        let b = Barrier::new(3);
+        {
+            let _bg = scoped_thread_qos(ThreadQosClass::Utility);
+            let res: Option<Result<(), ()>> = pool.dispatch_overlapped(
+                2,
+                &|_| {
+                    in_task_tls
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(current_thread_qos());
+                    in_task_writes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(fail.native_writes());
+                    #[cfg(target_vendor = "apple")]
+                    in_task_native
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(
+                            std::thread::current().id(),
+                            crate::runtime::thread_pool::query_apple_thread_qos(),
+                        );
+                    b.wait();
+                },
+                &|| false,
+                || {
+                    b.wait();
+                    Ok(())
+                },
+            );
+            assert_eq!(res, Some(Ok(())));
+        }
+
+        assert_eq!(fail.native_writes(), 0);
+        assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
+        assert_eq!(
+            in_task_tls.into_inner().unwrap_or_else(|e| e.into_inner()),
+            vec![ThreadQosClass::Utility; 2]
+        );
+        assert_eq!(
+            in_task_writes
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner()),
+            vec![0usize; 2]
+        );
+        assert_eq!(
+            post_tls.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            vec![ThreadQosClass::Foreground; 2]
+        );
+
+        #[cfg(target_vendor = "apple")]
+        {
+            let in_map = in_task_native
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner());
+            let post_map = post_native.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            assert_eq!(in_map.len(), 2);
+            assert_eq!(post_map.len(), 2);
+            for (tid, orig_opt) in &orig_native {
+                let (oq, orel) = orig_opt.expect("orig worker native qos ok");
+                let (iq, irel) = in_map[tid].expect("in-task worker native qos ok");
+                assert_eq!(iq as u32, oq as u32);
+                assert_eq!(irel, orel);
+                let (rq, rrel) = post_map[tid].expect("post-restore worker native qos ok");
+                assert_eq!(rq as u32, oq as u32);
+                assert_eq!(rrel, orel);
+            }
+        }
+    }
+
     #[cfg(target_vendor = "apple")]
     #[test]
     fn apple_overlapped_worker_restores_own_baseline_before_completion() {
-        use crate::runtime::thread_pool::query_apple_thread_qos;
+        use crate::runtime::thread_pool::{qos_test_normal_guard, query_apple_thread_qos};
         use std::collections::HashMap;
         use std::sync::Barrier;
 
         type QosMap = HashMap<std::thread::ThreadId, Option<(libc::qos_class_t, libc::c_int)>>;
 
+        let _normal = qos_test_normal_guard();
         let pool = OverlappedWorkerPool::new("hal-apple-qos-test", 2);
         assert_eq!(pool.num_extra_workers(), 2);
+
+        let install_native_hook = |p: &OverlappedWorkerPool| {
+            let map: Arc<Mutex<QosMap>> = Arc::new(Mutex::new(HashMap::new()));
+            let map_cb = Arc::clone(&map);
+            *p.inner
+                .post_restore_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move |_| {
+                map_cb
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(std::thread::current().id(), query_apple_thread_qos());
+            }));
+            map
+        };
+
+        let assert_switched_and_restored =
+            |label: &str, orig_map: &QosMap, util_map: &QosMap, restored_map: &QosMap| {
+                assert_eq!(util_map.len(), 2, "{label}: util_map len");
+                assert_eq!(restored_map.len(), 2, "{label}: restored_map len");
+                for (tid, orig_opt) in orig_map {
+                    let (orig_q, orig_rel) =
+                        orig_opt.expect("orig pthread_get_qos_class_np ok");
+                    let (util_q, util_rel) = util_map
+                        .get(tid)
+                        .copied()
+                        .flatten()
+                        .expect("util pthread_get_qos_class_np ok");
+                    assert_eq!(
+                        util_q as u32,
+                        libc::qos_class_t::QOS_CLASS_UTILITY as u32,
+                        "{label}: worker must switch to UTILITY"
+                    );
+                    assert_eq!(util_rel, 0, "{label}: UTILITY rel_prio");
+                    let (rest_q, rest_rel) = restored_map
+                        .get(tid)
+                        .copied()
+                        .flatten()
+                        .expect("restored pthread_get_qos_class_np ok");
+                    assert_eq!(
+                        rest_q as u32, orig_q as u32,
+                        "{label}: worker must restore own baseline class"
+                    );
+                    assert_eq!(
+                        rest_rel, orig_rel,
+                        "{label}: worker must restore own baseline rel_prio"
+                    );
+                }
+            };
 
         // Capture each worker's initial native baseline before any Utility dispatch.
         let orig_mu: Mutex<QosMap> = Mutex::new(HashMap::new());
@@ -933,29 +1119,16 @@ mod tests {
         let orig_map = orig_mu.into_inner().unwrap_or_else(|e| e.into_inner());
         assert_eq!(orig_map.len(), 2);
 
-        // Install post-restore hook (runs strictly after _qos_guard drop, before ActiveGuard drop).
-        let restored_mu: Arc<Mutex<QosMap>> = Arc::new(Mutex::new(HashMap::new()));
-        let restored_cb = Arc::clone(&restored_mu);
-        *pool
-            .inner
-            .post_restore_hook
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move |_| {
-            restored_cb
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(std::thread::current().id(), query_apple_thread_qos());
-        }));
-
-        // Run Utility dispatch with NO subsequent foreground dispatch.
-        let util_mu: Mutex<QosMap> = Mutex::new(HashMap::new());
+        // 1. Normal completion under Utility, NO subsequent foreground dispatch.
+        let restored_normal = install_native_hook(&pool);
+        let util_normal: Mutex<QosMap> = Mutex::new(HashMap::new());
         let b2 = Barrier::new(3);
         {
             let _u = scoped_thread_qos(ThreadQosClass::Utility);
             let _ = pool.dispatch_overlapped(
                 2,
                 &|_| {
-                    util_mu
+                    util_normal
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(std::thread::current().id(), query_apple_thread_qos());
@@ -968,28 +1141,85 @@ mod tests {
                 },
             );
         }
-        let util_map = util_mu.into_inner().unwrap_or_else(|e| e.into_inner());
-        let restored_map = restored_mu.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        assert_eq!(util_map.len(), 2);
-        assert_eq!(restored_map.len(), 2);
+        assert_switched_and_restored(
+            "normal",
+            &orig_map,
+            &util_normal.into_inner().unwrap_or_else(|e| e.into_inner()),
+            &restored_normal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        );
 
-        // Every distinct worker observed UTILITY(0) in-task and restored its OWN baseline pre-completion.
-        for (tid, orig_opt) in &orig_map {
-            let (orig_q, orig_rel) = orig_opt.expect("orig pthread_get_qos_class_np ok");
-            let (util_q, util_rel) = util_map
-                .get(tid)
-                .copied()
-                .flatten()
-                .expect("util pthread_get_qos_class_np ok");
-            assert_eq!(util_q as u32, libc::qos_class_t::QOS_CLASS_UTILITY as u32);
-            assert_eq!(util_rel, 0);
-            let (rest_q, rest_rel) = restored_map
-                .get(tid)
-                .copied()
-                .flatten()
-                .expect("restored pthread_get_qos_class_np ok");
-            assert_eq!(rest_q as u32, orig_q as u32);
-            assert_eq!(rest_rel, orig_rel);
+        // 2. Cancellation / early-exit path (caller returns Err -> aborted = true).
+        let restored_cancel = install_native_hook(&pool);
+        let util_cancel: Mutex<QosMap> = Mutex::new(HashMap::new());
+        let b_cancel = Barrier::new(3);
+        {
+            let _u = scoped_thread_qos(ThreadQosClass::Utility);
+            let res: Option<Result<(), &'static str>> = pool.dispatch_overlapped(
+                4,
+                &|idx| {
+                    if idx < 2 {
+                        util_cancel
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(std::thread::current().id(), query_apple_thread_qos());
+                        b_cancel.wait();
+                    }
+                },
+                &|| false,
+                || {
+                    b_cancel.wait();
+                    Err("cancelled")
+                },
+            );
+            assert_eq!(res, Some(Err("cancelled")));
         }
+        assert_switched_and_restored(
+            "cancel",
+            &orig_map,
+            &util_cancel.into_inner().unwrap_or_else(|e| e.into_inner()),
+            &restored_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        );
+
+        // 3. Panic inside worker task: panicking worker switches to UTILITY(0), then restores own baseline.
+        let restored_panic = install_native_hook(&pool);
+        let util_panic: Mutex<QosMap> = Mutex::new(HashMap::new());
+        let b_panic = Barrier::new(3);
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            let _u = scoped_thread_qos(ThreadQosClass::Utility);
+            let _: Option<Result<(), &'static str>> = pool.dispatch_overlapped(
+                2,
+                &|idx| {
+                    util_panic
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(std::thread::current().id(), query_apple_thread_qos());
+                    b_panic.wait();
+                    if idx == 0 {
+                        panic!("apple overlapped qos worker boom");
+                    }
+                },
+                &|| false,
+                || {
+                    b_panic.wait();
+                    Ok(())
+                },
+            );
+        }));
+        assert!(caught.is_err());
+        assert_switched_and_restored(
+            "panic",
+            &orig_map,
+            &util_panic.into_inner().unwrap_or_else(|e| e.into_inner()),
+            &restored_panic
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        );
     }
 }
