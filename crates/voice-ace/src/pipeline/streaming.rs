@@ -930,28 +930,71 @@ impl AceMusicPipeline {
                     let mut first_window = true;
                     let mut lm_done = lm_session.is_finished();
                     let mut lyric_alignment: Option<voice_align::lyric_align::LyricAlignmentTimeline> = None;
-                    let mut emit_align_if_done = |sess: &mut crate::dspark::DsparkSession|
-                     -> Result<(), TtsError> {
+                    let mut last_snapshot_frames: usize = 0;
+                    fn emit_align_snapshot(
+                        sess: &crate::dspark::DsparkSession,
+                        lyric_alignment: &Option<voice_align::lyric_align::LyricAlignmentTimeline>,
+                        last_snapshot_frames: &mut usize,
+                        prepared_la: Option<&crate::frontend::PreparedLyricsAlignment>,
+                        align_meta: Option<&crate::config::AlignAttnMeta>,
+                        cancel: &CancelToken,
+                        on_lyric_alignment: &mut dyn FnMut(&voice_align::lyric_align::LyricAlignmentTimeline),
+                    ) -> Result<(), TtsError> {
+                        if lyric_alignment.is_some() {
+                            return Ok(());
+                        }
+                        let (Some(col), Some(la), Some(meta)) = (
+                            sess.align_collector(),
+                            prepared_la,
+                            align_meta,
+                        ) else {
+                            return Ok(());
+                        };
+                        let frames = col.frame_count();
+                        if frames <= *last_snapshot_frames {
+                            return Ok(());
+                        }
+                        if cancel.is_cancelled() {
+                            return Err(TtsError::Cancelled);
+                        }
+                        let snap = col.snapshot(la, meta);
+                        if cancel.is_cancelled() {
+                            return Err(TtsError::Cancelled);
+                        }
+                        *last_snapshot_frames = frames;
+                        if let Some(ref tl) = snap {
+                            on_lyric_alignment(tl);
+                        }
+                        Ok(())
+                    }
+                    fn emit_align_if_done(
+                        sess: &mut crate::dspark::DsparkSession,
+                        lyric_alignment: &mut Option<voice_align::lyric_align::LyricAlignmentTimeline>,
+                        prepared_la: Option<&crate::frontend::PreparedLyricsAlignment>,
+                        align_meta: Option<&crate::config::AlignAttnMeta>,
+                        cancel: &CancelToken,
+                        on_lyric_alignment: &mut dyn FnMut(&voice_align::lyric_align::LyricAlignmentTimeline),
+                    ) -> Result<(), TtsError> {
                         if lyric_alignment.is_none() {
                             if let (Some(col), Some(la), Some(meta)) = (
                                 sess.take_align_collector(),
-                                prepared.lyric_align.as_ref(),
-                                cfg.align_attn.as_ref(),
+                                prepared_la,
+                                align_meta,
                             ) {
                                 if cancel.is_cancelled() {
                                     return Err(TtsError::Cancelled);
                                 }
-                                lyric_alignment = col.finish(la, meta);
+                                *lyric_alignment = col.finish(la, meta);
                                 if cancel.is_cancelled() {
                                     return Err(TtsError::Cancelled);
                                 }
-                                if let Some(ref tl) = lyric_alignment {
+                                if let Some(ref tl) = *lyric_alignment {
                                     on_lyric_alignment(tl);
                                 }
                             }
                         }
                         Ok(())
-                    };
+                    }
                     let mut loop_err: Option<TtsError> = None;
 
                     loop {
@@ -1019,15 +1062,40 @@ impl AceMusicPipeline {
                             let est_total = if lm_done { lm_len } else { prepared.target_frames };
                             target_samples_cell.set(est_total.saturating_mul(samples_per_latent_f32));
                             if lm_done {
-                                if let Err(err) = emit_align_if_done(&mut lm_session) {
+                                if let Err(err) = emit_align_if_done(
+                                    &mut lm_session,
+                                    &mut lyric_alignment,
+                                    prepared.lyric_align.as_ref(),
+                                    cfg.align_attn.as_ref(),
+                                    cancel,
+                                    &mut *on_lyric_alignment,
+                                ) {
                                     loop_err = Some(err);
                                     break;
                                 }
                                 ctx.total_nfe_steps = done_nfe_steps + count_remaining_windows(rendered, lm_len) * nfe_per_window;
+                            } else if let Err(err) = emit_align_snapshot(
+                                &lm_session,
+                                &lyric_alignment,
+                                &mut last_snapshot_frames,
+                                prepared.lyric_align.as_ref(),
+                                cfg.align_attn.as_ref(),
+                                cancel,
+                                &mut *on_lyric_alignment,
+                            ) {
+                                loop_err = Some(err);
+                                break;
                             }
                             on_progress(MusicProgress { stage: MusicStage::RenderingFlow, current: 0, total: ctx.total_nfe_steps });
                         } else if lm_done {
-                            if let Err(err) = emit_align_if_done(&mut lm_session) {
+                            if let Err(err) = emit_align_if_done(
+                                &mut lm_session,
+                                &mut lyric_alignment,
+                                prepared.lyric_align.as_ref(),
+                                cfg.align_attn.as_ref(),
+                                cancel,
+                                &mut *on_lyric_alignment,
+                            ) {
                                 loop_err = Some(err);
                                 break;
                             }
@@ -1061,6 +1129,19 @@ impl AceMusicPipeline {
                                 break;
                             }
                             ctx.total_nfe_steps = done_nfe_steps + count_remaining_windows(rendered, lm_len) * nfe_per_window;
+                        } else if lm_len >= 2 {
+                            if let Err(err) = emit_align_snapshot(
+                                &lm_session,
+                                &lyric_alignment,
+                                &mut last_snapshot_frames,
+                                prepared.lyric_align.as_ref(),
+                                cfg.align_attn.as_ref(),
+                                cancel,
+                                &mut *on_lyric_alignment,
+                            ) {
+                                loop_err = Some(err);
+                                break;
+                            }
                         }
                         let lm_tokens = lm_session.tokens();
 

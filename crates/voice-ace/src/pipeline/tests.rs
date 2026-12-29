@@ -1833,16 +1833,25 @@ fn intra_song_early_eos_align_attn_and_reconciled_cancel() {
         }
     }
 
-    // Cancel inside the reconciled final LM progress callback (260 == 260): ZERO on_lyric_alignment calls.
+    // Cancel inside the reconciled final LM progress callback (260 == 260):
+    // window 1 may emit an incremental snapshot BEFORE cancel, and ZERO callbacks fire after cancel.
     let cancel_pipe = AceMusicPipeline::with_backend_and_decoder(
-        assets, tmp.0.clone(), al_cfg,
+        assets.clone(), tmp.0.clone(), al_cfg.clone(),
         Arc::new(RollDsBe { health: Arc::new(AccelBackendHealth::new()), eos_after_tokens: Some(259), prefix_len: al_prefix_len, tail_calls: Arc::new(AtomicUsize::new(0)) }),
         Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
     ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let cancel_tok = CancelToken::new();
+    let cancel_tok_obs = cancel_tok.clone();
     let mut saw_reconciled = false;
-    let mut fired_on_cancel = false;
-    let mut on_cancel_al = |_: &voice_align::lyric_align::LyricAlignmentTimeline| fired_on_cancel = true;
+    let mut pre_cancel_al_calls = 0usize;
+    let mut fired_after_cancel = false;
+    let mut on_cancel_al = |_: &voice_align::lyric_align::LyricAlignmentTimeline| {
+        if cancel_tok_obs.is_cancelled() {
+            fired_after_cancel = true;
+        } else {
+            pre_cancel_al_calls += 1;
+        }
+    };
     let mut on_cancel_prog = |p: MusicProgress| {
         if p.stage == MusicStage::ComposingLm && p.current == 260 && p.total == 260 {
             saw_reconciled = true;
@@ -1856,7 +1865,215 @@ fn intra_song_early_eos_align_attn_and_reconciled_cancel() {
     );
     assert!(saw_reconciled, "expected reconciled ComposingLm progress 260 == 260");
     assert!(matches!(cancel_res, Err(TtsError::Cancelled)));
-    assert!(!fired_on_cancel, "on_lyric_alignment must NOT fire after cancel at 260 == 260");
+    assert!(pre_cancel_al_calls >= 1, "expected incremental snapshot on window 1 before cancel");
+    assert!(!fired_after_cancel, "on_lyric_alignment must NOT fire after cancel at 260 == 260");
+}
+
+#[test]
+fn intra_song_incremental_lyric_alignment_skips_intro_updates_per_window_and_finalizes() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct IncAlignSg {
+        id: String,
+        health: Arc<AccelBackendHealth>,
+        info: AccelInfo,
+        eos_after_tokens: usize,
+        prefix_len: usize,
+        line0_cols: Vec<usize>,
+        line1_cols: Vec<usize>,
+        win2_end: usize,
+        cancel_at_frame: Option<(usize, CancelToken)>,
+    }
+    impl CompiledSubgraph for IncAlignSg {
+        fn subgraph_id(&self) -> &str { &self.id }
+        fn backend_name(&self) -> &str { "mock" }
+        fn info(&self) -> &AccelInfo { &self.info }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], params: &AccelRunParams) -> Result<(), String> {
+            let pos = (params.seq_pos & 0x00FF_FFFF) as usize;
+            for o in outs {
+                o.data.fill(0.0);
+                match o.name.to_str().unwrap_or("") {
+                    "hidden_out" if self.id == "music5" => {
+                        let rows = o.data.len() / LM_WIDTH;
+                        for r in 0..rows {
+                            let tok_idx = (pos + r).saturating_sub(self.prefix_len);
+                            if pos + r >= self.prefix_len && tok_idx >= self.eos_after_tokens {
+                                o.data[r * LM_WIDTH] = 50.0;
+                            }
+                        }
+                    }
+                    "y" if self.id == "head_raw" => {
+                        for r in 0..(o.data.len() / LM_VOCAB) { o.data[r * LM_VOCAB + 2] = 10.0; }
+                    }
+                    "y" if self.id == "tail" => o.data.fill(0.05),
+                    "align_attn" => {
+                        let cols = o.dims[1] as usize;
+                        let rows = o.dims[0] as usize;
+                        for r in 0..rows {
+                            let abs_p = pos + r;
+                            let tok_idx = abs_p.saturating_sub(self.prefix_len);
+                            if let Some((cf, ref tok)) = self.cancel_at_frame {
+                                if tok_idx >= cf {
+                                    tok.cancel();
+                                }
+                            }
+                            // Window 1 (0..256): pure intro -> all zeros.
+                            // Window 2 (256..win2_end): line 0 active only.
+                            // Window 3 (win2_end..): line 1 active.
+                            if (256..self.win2_end).contains(&tok_idx) && !self.line0_cols.is_empty() {
+                                let span = self.win2_end.saturating_sub(256).max(1);
+                                let k = ((tok_idx - 256) * self.line0_cols.len()) / span;
+                                let c = self.line0_cols[k.min(self.line0_cols.len() - 1)];
+                                o.data[r * cols + c] = 0.95;
+                            } else if tok_idx >= self.win2_end && !self.line1_cols.is_empty() {
+                                let span = self.eos_after_tokens.saturating_sub(self.win2_end).max(1);
+                                let k = ((tok_idx - self.win2_end) * self.line1_cols.len()) / span;
+                                let c = self.line1_cols[k.min(self.line1_cols.len() - 1)];
+                                o.data[r * cols + c] = 0.95;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+    }
+    struct IncAlignBe {
+        health: Arc<AccelBackendHealth>,
+        eos_after_tokens: usize,
+        prefix_len: usize,
+        line0_cols: Vec<usize>,
+        line1_cols: Vec<usize>,
+        win2_end: usize,
+        cancel_at_frame: Option<(usize, CancelToken)>,
+    }
+    impl AccelBackend for IncAlignBe {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn probe_subgraph_variants(&self, id: &str, dir: &Path) -> Option<voice_runtime::SubgraphVariantCapabilities> {
+            Some(voice_runtime::accel::probe_qnn_ctx_onnx_variants(id, dir))
+        }
+        fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+            Ok(Arc::new(IncAlignSg {
+                id: id.to_string(),
+                health: self.health.clone(),
+                info,
+                eos_after_tokens: self.eos_after_tokens,
+                prefix_len: self.prefix_len,
+                line0_cols: self.line0_cols.clone(),
+                line1_cols: self.line1_cols.clone(),
+                win2_end: self.win2_end,
+                cancel_at_frame: self.cancel_at_frame.clone(),
+            }))
+        }
+    }
+
+    let tmp = crate::TempTestDir::new("pipe_v3_inc_align");
+    let (cap, frames, pmax, lmax, budget, fp) = (1152, 256, 128, 128, 250, [0x99; 16]);
+    let assets = Arc::new(crate::assets::tests::open_synth_assets_with_markov(
+        &tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp, Some(&make_markov_blob()),
+    ));
+    let base_cfg = AceConfig {
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 1, dit_cache: 0,
+        tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+        flat_layout: true, model_fp: Some(fp),
+        dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None }),
+        short_dit: None, npu_decoder: None,
+        align_attn: Some(crate::config::AlignAttnMeta { shard: "music4".into(), prefix_cap: 256, lookahead_ms: 0, blank_prob: 0.20 }),
+        render_profiles: crate::RenderProfiles::default(), solver_override: None,
+    };
+    write_audits(&tmp.0, &base_cfg);
+    write_dspark_test_audits(&tmp.0, &base_cfg);
+    let cw = base_cfg.ctrl_width().unwrap();
+    let (gr, tr) = (crate::dspark::DSPARK_GDN_ROWS_PER_SHARD, crate::dspark::DSPARK_TRACE_ROWS_PER_SHARD);
+    std::fs::write(tmp.0.join("music4.audit.json"), format!(
+        r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[1,{LM_WIDTH}],"ctrl_in":[1,{cw}],"gdn_in":[{gr},128],"k_in":[2,{cap},256],"v_in":[2,{cap},256]}},"outputs":{{"hidden_out":[1,{LM_WIDTH}],"gdn_out":[{gr},128],"k_new":[2,1,256],"v_new":[2,1,256],"align_attn":[1,256]}},"v8_inputs":{{"hidden_in":[8,{LM_WIDTH}],"ctrl_in":[8,{cw}],"gdn_in":[{gr},128],"k_in":[2,{cap},256],"v_in":[2,{cap},256]}},"v8_outputs":{{"hidden_out":[8,{LM_WIDTH}],"gdn_out":[{gr},128],"k_new":[2,8,256],"v_new":[2,8,256],"tap_out":[8,{LM_WIDTH}],"gdn_trace":[{tr},128],"align_attn":[8,256]}}}}"#
+    )).unwrap();
+
+    // 700 target frames with EOS at 580 -> 3 windows (0..256, 256..win2_end, win2_end..580).
+    let win2_end = 256 - super::flow::window_overlap(256) + 256;
+    let req = MusicRequest {
+        prompt: SongPrompt { caption: "inc align".into(), lyrics: "[Chorus]\nHello world\nShine bright".into(), max_duration_secs: None, duration_secs: 28.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        seed: 7, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false,
+    };
+    let prep = prepare_song(&req.prompt, assets.tokenizer(), assets.special_tokens(), &base_cfg, cap).unwrap();
+    let la = prep.lyric_align.expect("prepared lyric alignment");
+    let line0_cols: Vec<usize> = la.prefix_token_indices[la.lines[0].token_start..la.lines[0].token_end].to_vec();
+    let line1_cols: Vec<usize> = la.prefix_token_indices[la.lines[1].token_start..la.lines[1].token_end].to_vec();
+    let prefix_len = prep.lm_prefix_ids.len();
+
+    let pipe = AceMusicPipeline::with_backend_and_decoder(
+        assets.clone(), tmp.0.clone(), base_cfg.clone(),
+        Arc::new(IncAlignBe {
+            health: Arc::new(AccelBackendHealth::new()),
+            eos_after_tokens: 579,
+            prefix_len,
+            line0_cols: line0_cols.clone(),
+            line1_cols: line1_cols.clone(),
+            win2_end,
+            cancel_at_frame: None,
+        }),
+        Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
+
+    let mut emitted: Vec<voice_align::lyric_align::LyricAlignmentTimeline> = Vec::new();
+    let mut on_al = |tl: &voice_align::lyric_align::LyricAlignmentTimeline| emitted.push(tl.clone());
+    let mut noop_prog = |_| {};
+    let mut noop_pcm = |_: &[f32]| {};
+    let info = pipe.generate_streaming(
+        &req, &CancelToken::new(),
+        &mut AceStreamHooks::new(&mut noop_prog, &mut noop_pcm).with_lyric_alignment(&mut on_al),
+    ).unwrap();
+    assert_eq!(info.frames, 580);
+    let final_tl = info.lyric_alignment.expect("final lyric_alignment present");
+    assert_eq!(emitted.len(), 2, "expected 1 incremental snapshot (win 2) + 1 final timeline (win 3), got {}", emitted.len());
+    // Window 1 (<= 256 frames = 10240 ms) is pure intro and must NEVER be emitted.
+    assert!(
+        emitted.iter().all(|tl| tl.duration_ms > 256 * 40),
+        "pure-intro window 1 must not emit alignment: {:?}",
+        emitted.iter().map(|t| t.duration_ms).collect::<Vec<_>>()
+    );
+    // First emitted snapshot is partial: line 0 sung, line 1 unsung, shorter than final song.
+    let first = &emitted[0];
+    assert!(first.duration_ms < final_tl.duration_ms);
+    assert!(first.lines[0].sung);
+    assert!(!first.lines[1].sung);
+    // Final emitted callback matches authoritative returned timeline with both lines sung.
+    assert_eq!(emitted.last().unwrap(), &final_tl);
+    assert_eq!(final_tl.duration_ms, 580 * 40);
+    assert!(final_tl.lines[0].sung && final_tl.lines[1].sung);
+
+    // Cancel during window 2 vocal generation -> returns Cancelled without emitting any alignment.
+    let cancel_tok = CancelToken::new();
+    let cancel_pipe = AceMusicPipeline::with_backend_and_decoder(
+        assets, tmp.0.clone(), base_cfg,
+        Arc::new(IncAlignBe {
+            health: Arc::new(AccelBackendHealth::new()),
+            eos_after_tokens: 579,
+            prefix_len,
+            line0_cols,
+            line1_cols,
+            win2_end,
+            cancel_at_frame: Some((300, cancel_tok.clone())),
+        }),
+        Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
+    let mut cancel_emits = 0usize;
+    let mut on_cancel_al = |_: &voice_align::lyric_align::LyricAlignmentTimeline| cancel_emits += 1;
+    let mut noop_prog2 = |_| {};
+    let mut noop_pcm2 = |_: &[f32]| {};
+    let cancel_res = cancel_pipe.generate_streaming(
+        &req, &cancel_tok,
+        &mut AceStreamHooks::new(&mut noop_prog2, &mut noop_pcm2).with_lyric_alignment(&mut on_cancel_al),
+    );
+    assert!(matches!(cancel_res, Err(TtsError::Cancelled)));
+    assert_eq!(cancel_emits, 0, "cancelled run must not emit lyric alignment");
 }
 
 #[test]

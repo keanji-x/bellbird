@@ -760,6 +760,10 @@ impl DsparkSession {
         Ok(())
     }
 
+    pub(crate) fn align_collector(&self) -> Option<&crate::pipeline::align::AlignAttnCollector> {
+        self.align_collector.as_ref()
+    }
+
     pub(crate) fn take_align_collector(&mut self) -> Option<crate::pipeline::align::AlignAttnCollector> {
         self.align_collector.take()
     }

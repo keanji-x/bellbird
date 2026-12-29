@@ -1437,3 +1437,153 @@ fn ace_runner_adapter_forwards_lyric_alignment_callback() {
         .unwrap();
     assert_eq!(seen_lines, 1);
 }
+
+#[test]
+fn lyric_alignment_multiple_callbacks_overwrite_json_keeping_ready_flag() {
+    use voice_align::lyric_align::{AlignedLyricLine, LyricAlignmentTimeline};
+
+    struct MultiAlignRunner {
+        partial: LyricAlignmentTimeline,
+        final_tl: LyricAlignmentTimeline,
+        proceed_to_final: Arc<WaitGate>,
+    }
+    impl MusicRunner for MultiAlignRunner {
+        fn run_streaming(
+            &self,
+            _params: &MusicRequestParams,
+            _cancel: &CancelToken,
+            hooks: &mut MusicStreamHooks<'_>,
+        ) -> Result<(), TtsError> {
+            if let Some(cb) = hooks.on_lyric_alignment.as_deref_mut() {
+                cb(&self.partial);
+            }
+            assert!(self.proceed_to_final.wait_timeout(Duration::from_secs(2)));
+            if let Some(cb) = hooks.on_lyric_alignment.as_deref_mut() {
+                cb(&self.final_tl);
+            }
+            (hooks.on_pcm_f32)(&[0.1, -0.1, 0.2, -0.2]);
+            Ok(())
+        }
+    }
+
+    let partial = LyricAlignmentTimeline {
+        duration_ms: 8_000,
+        confidence: 0.80,
+        lines: vec![
+            AlignedLyricLine { line_index: 0, text: "First".into(), sung: true, start_ms: 1_000, end_ms: 3_000, words: vec![] },
+            AlignedLyricLine { line_index: 1, text: "Second".into(), sung: false, start_ms: 0, end_ms: 0, words: vec![] },
+        ],
+    };
+    let final_tl = LyricAlignmentTimeline {
+        duration_ms: 16_000,
+        confidence: 0.92,
+        lines: vec![
+            AlignedLyricLine { line_index: 0, text: "First".into(), sung: true, start_ms: 1_000, end_ms: 3_000, words: vec![] },
+            AlignedLyricLine { line_index: 1, text: "Second".into(), sung: true, start_ms: 9_000, end_ms: 12_000, words: vec![] },
+        ],
+    };
+    let gate = Arc::new(WaitGate::new());
+    let params = parse_music_request_json(r#"{"caption":"pop","lyrics":"First\nSecond","duration_secs":16.0}"#).unwrap();
+    let handle = MusicStreamHandle::spawn(
+        Arc::new(MultiAlignRunner { partial, final_tl, proceed_to_final: Arc::clone(&gate) }),
+        params,
+        CancelToken::new(),
+        None,
+    )
+    .unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while (handle.progress().flags & MUSIC_FLAG_LYRIC_ALIGNMENT_READY) == 0 {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for partial READY flag");
+        std::thread::yield_now();
+    }
+    let v1: serde_json::Value = serde_json::from_str(&handle.lyric_alignment_json().unwrap()).unwrap();
+    assert_eq!(v1["durationMs"], 8_000);
+    assert_eq!(v1["lines"][0]["sung"], true);
+    assert_eq!(v1["lines"][1]["sung"], false);
+
+    gate.open();
+    let mut buf = [0u8; 64];
+    while handle.read_pcm_into(&mut buf).unwrap().is_some() {}
+    assert_ne!(handle.progress().flags & MUSIC_FLAG_LYRIC_ALIGNMENT_READY, 0);
+    let v2: serde_json::Value = serde_json::from_str(&handle.lyric_alignment_json().unwrap()).unwrap();
+    assert_eq!(v2["durationMs"], 16_000);
+    assert_eq!(v2["lines"][0]["sung"], true);
+    assert_eq!(v2["lines"][1]["sung"], true);
+}
+
+#[test]
+fn lyric_alignment_error_and_panic_after_snapshot_clear_json_and_flag() {
+    use voice_align::lyric_align::{AlignedLyricLine, LyricAlignmentTimeline};
+
+    struct FailAfterAlignRunner {
+        timeline: LyricAlignmentTimeline,
+        proceed: Arc<WaitGate>,
+        do_panic: bool,
+    }
+    impl MusicRunner for FailAfterAlignRunner {
+        fn run_streaming(
+            &self,
+            _params: &MusicRequestParams,
+            _cancel: &CancelToken,
+            hooks: &mut MusicStreamHooks<'_>,
+        ) -> Result<(), TtsError> {
+            if let Some(cb) = hooks.on_lyric_alignment.as_deref_mut() {
+                cb(&self.timeline);
+            }
+            assert!(self.proceed.wait_timeout(Duration::from_secs(2)));
+            if self.do_panic {
+                panic!("simulated crash after snapshot");
+            }
+            Err(TtsError::Internal("mid-stream failure".into()))
+        }
+    }
+
+    let tl = LyricAlignmentTimeline {
+        duration_ms: 8_000,
+        confidence: 0.85,
+        lines: vec![AlignedLyricLine {
+            line_index: 0,
+            text: "Hello".into(),
+            sung: true,
+            start_ms: 1_000,
+            end_ms: 3_000,
+            words: vec![],
+        }],
+    };
+    let params = parse_music_request_json(r#"{"caption":"pop","lyrics":"Hello","duration_secs":8.0}"#).unwrap();
+
+    for do_panic in [false, true] {
+        let gate = Arc::new(WaitGate::new());
+        let handle = MusicStreamHandle::spawn(
+            Arc::new(FailAfterAlignRunner {
+                timeline: tl.clone(),
+                proceed: Arc::clone(&gate),
+                do_panic,
+            }),
+            params.clone(),
+            CancelToken::new(),
+            None,
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while (handle.progress().flags & MUSIC_FLAG_LYRIC_ALIGNMENT_READY) == 0 {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for READY flag");
+            std::thread::yield_now();
+        }
+        assert!(handle.lyric_alignment_json().is_some());
+
+        gate.open();
+        let mut buf = [0u8; 64];
+        let err = handle.read_pcm_into(&mut buf).unwrap_err();
+        assert!(matches!(err, TtsError::Internal(_)), "expected Internal error, got {err:?}");
+
+        let raw = handle.progress_state.lock().unwrap();
+        assert_eq!(raw.progress.flags & MUSIC_FLAG_LYRIC_ALIGNMENT_READY, 0);
+        assert!(raw.lyric_alignment_json.is_none());
+        drop(raw);
+        assert_eq!(handle.progress().flags & MUSIC_FLAG_LYRIC_ALIGNMENT_READY, 0);
+        assert!(handle.lyric_alignment_json().is_none());
+    }
+}
