@@ -172,7 +172,7 @@ pub fn validate_mlmodelc_dir(path: &Path) -> Result<MlModelcStats, TtsError> {
 
 /// Lazily opened CoreML function handle so uncalled multi-function variants never compile into
 /// Apple's per-app E5RT bundle cache.
-#[cfg_attr(not(any(feature = "ace", feature = "ming")), allow(dead_code))]
+#[cfg_attr(not(feature = "ming"), allow(dead_code))]
 pub struct LazyCoreMlFn {
     mlc_path: PathBuf,
     function_name: Option<String>,
@@ -181,7 +181,7 @@ pub struct LazyCoreMlFn {
     open_mu: Mutex<()>,
 }
 
-#[cfg_attr(not(any(feature = "ace", feature = "ming")), allow(dead_code))]
+#[cfg_attr(not(feature = "ming"), allow(dead_code))]
 impl LazyCoreMlFn {
     pub(crate) fn new_tagged(
         mlc_path: PathBuf,

@@ -3,8 +3,10 @@
 //! Enforced hardware rules (empirically verified on Apple M3 Pro / M4 Pro):
 //! - Always locks `CoreMlComputeUnits::CpuAndNeuralEngine` (never `.all`, never `CpuAndGpu`
 //!   under the `coreml:ane` target).
-//! - Lazily opens named CoreML functions via [`LazyCoreMlFn`] so unused variants never consume
-//!   Apple's per-app `com.apple.e5rt.e5bundlecache` LRU budget.
+//! - Lazily acquires CoreML functions via [`StagedCoreMlFn`] backed by a shared
+//!   [`CoreMlStageResidency`] so unused variants never consume Apple's per-app
+//!   `com.apple.e5rt.e5bundlecache` LRU budget and `Text`/`Lm`/`Dit`/vocoder stages never
+//!   co-reside in RAM.
 //! - Chains transparent physical sub-shards (`<id>_a.mlmodelc`, `<id>_b.mlmodelc`, ...) strictly
 //!   in 4D FP16 with zero host transpose/roundtrip.
 //! - Reuses pre-allocated per-slot FP16 state & scratch banks with stack-allocated I/O arrays
@@ -32,11 +34,11 @@ use crate::bundle::{
     read_lm_align_attn_cap, resolve_subgraph_model_paths, supports_physical_subshard_chain,
     DEFAULT_MAX_CHAIN_SHARDS,
 };
-use crate::common::{LazyCoreMlFn, ANE_UNITS};
+use crate::common::ANE_UNITS;
 use crate::cpu_stages::{
     is_cpu_hosted_subgraph, is_regular_cpu_stages_file, CpuStagesStore, CPU_STAGES_FILENAME,
 };
-use crate::ffi::{CoreMlComputeUnits, CoreMlInput, CoreMlModel, CoreMlOutput};
+use crate::ffi::{CoreMlComputeUnits, CoreMlInput, CoreMlOutput};
 use crate::layout::{
     check_dspark_kv_valid_rows_finite, check_f16_slice_finite, checked_f16_to_f32,
     checked_f32_to_f16, pack_2d_f32_to_4d_f16, pack_ane_f16_to_gdn_out, scatter_dspark_kv_f16,
@@ -45,6 +47,7 @@ use crate::layout::{
     LM_CONV_ELEMS, LM_CONV_TAPS, LM_CONV_WIDTH, LM_GDN_LAYERS, LM_GDN_SHARD_ELEMS,
     LM_GDN_STATE_ELEMS,
 };
+use crate::residency::{CoreMlModelKey, CoreMlStage, CoreMlStageResidency, StagedCoreMlFn};
 
 /// Typed configuration for [`CoreMlAccelBackend`].
 ///
@@ -91,6 +94,7 @@ pub struct CoreMlAccelBackend {
     cfg: CoreMlBackendConfig,
     cpu_stages: CpuStagesBinding,
     cpu_stages_open_mu: Mutex<()>,
+    residency: Arc<CoreMlStageResidency>,
 }
 
 impl CoreMlAccelBackend {
@@ -101,6 +105,7 @@ impl CoreMlAccelBackend {
             cfg,
             cpu_stages: CpuStagesBinding::Auto(OnceLock::new()),
             cpu_stages_open_mu: Mutex::new(()),
+            residency: Arc::new(CoreMlStageResidency::new()),
         }
     }
 
@@ -114,6 +119,20 @@ impl CoreMlAccelBackend {
         cfg: &AceConfig,
         cpu_stages: Option<Arc<CpuStagesStore>>,
     ) -> Self {
+        Self::from_ace_config_with_cpu_stages_and_residency(
+            cfg,
+            cpu_stages,
+            Arc::new(CoreMlStageResidency::new()),
+        )
+    }
+
+    /// Construct a backend pinned to the validated `cpu_stages` decision and sharing a
+    /// [`CoreMlStageResidency`] coordinator with [`crate::vocoder::CoreMlLatentDecoder`].
+    pub(crate) fn from_ace_config_with_cpu_stages_and_residency(
+        cfg: &AceConfig,
+        cpu_stages: Option<Arc<CpuStagesStore>>,
+        residency: Arc<CoreMlStageResidency>,
+    ) -> Self {
         let binding = match cpu_stages {
             Some(store) => CpuStagesBinding::Bound(store),
             None => CpuStagesBinding::Disabled,
@@ -124,7 +143,13 @@ impl CoreMlAccelBackend {
             cfg: CoreMlBackendConfig::from_ace_config(cfg),
             cpu_stages: binding,
             cpu_stages_open_mu: Mutex::new(()),
+            residency,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn residency(&self) -> &Arc<CoreMlStageResidency> {
+        &self.residency
     }
 
     pub fn config(&self) -> &CoreMlBackendConfig {
@@ -276,18 +301,19 @@ fn open_single_model_path(graph_dir: &Path, subgraph_id: &str) -> Result<PathBuf
     Ok(paths.pop().expect("len == 1"))
 }
 
-fn open_chained_models(
+fn staged_chained_models(
+    residency: &Arc<CoreMlStageResidency>,
+    stage: CoreMlStage,
     graph_dir: &Path,
     subgraph_id: &str,
     cfg: &CoreMlBackendConfig,
-) -> Result<Vec<CoreMlModel>, TtsError> {
+) -> Result<Vec<StagedCoreMlFn>, TtsError> {
     debug_assert!(supports_physical_subshard_chain(subgraph_id));
     let paths = resolve_subgraph_model_paths(graph_dir, subgraph_id, cfg.max_chain_shards)?;
-    let mut models = Vec::with_capacity(paths.len());
-    for p in paths {
-        models.push(CoreMlModel::open_tagged(&p, None, ANE_UNITS, subgraph_id, "pri")?);
-    }
-    Ok(models)
+    Ok(paths
+        .into_iter()
+        .map(|p| StagedCoreMlFn::new_tagged(Arc::clone(residency), stage, p, None, subgraph_id, "pri"))
+        .collect())
 }
 
 impl AccelBackend for CoreMlAccelBackend {
@@ -404,28 +430,59 @@ impl CoreMlAccelBackend {
         subgraph_id: &str,
         graph_dir: &Path,
     ) -> Result<CoreMlCompiledSubgraph, TtsError> {
+        let mut owned_keys = Vec::new();
         let kind = match subgraph_id {
             "prompt0" | "prompt1" | "lyrics0" | "lyrics1" => {
-                let models = open_chained_models(graph_dir, subgraph_id, &self.cfg)?;
+                let models = staged_chained_models(
+                    &self.residency,
+                    CoreMlStage::Text,
+                    graph_dir,
+                    subgraph_id,
+                    &self.cfg,
+                )?;
+                owned_keys.extend(models.iter().map(|m| m.key().clone()));
                 SubgraphKind::Single4D { models }
             }
             // Keep `head` strictly lazy so normal DSpark execution incurs zero load / E5RT cache
             // cost while capacity-fallback paths can still execute `head` safely.
             "head" => {
                 let mlc = open_single_model_path(graph_dir, "head")?;
-                SubgraphKind::LazySingle4D {
-                    model: LazyCoreMlFn::new_tagged(mlc, None, "head", "pri"),
+                let model = StagedCoreMlFn::new_tagged(
+                    Arc::clone(&self.residency),
+                    CoreMlStage::Lm,
+                    mlc,
+                    None,
+                    "head",
+                    "pri",
+                );
+                owned_keys.push(model.key().clone());
+                SubgraphKind::Single4D {
+                    models: vec![model],
                 }
             }
             "dit0" | "dit1" | "dit2" => {
-                let models = open_chained_models(graph_dir, subgraph_id, &self.cfg)?;
+                let models = staged_chained_models(
+                    &self.residency,
+                    CoreMlStage::Dit,
+                    graph_dir,
+                    subgraph_id,
+                    &self.cfg,
+                )?;
+                owned_keys.extend(models.iter().map(|m| m.key().clone()));
                 SubgraphKind::Masked4D {
                     models,
                     out_name: c"y",
                 }
             }
             "tail" => {
-                let models = open_chained_models(graph_dir, subgraph_id, &self.cfg)?;
+                let models = staged_chained_models(
+                    &self.residency,
+                    CoreMlStage::Dit,
+                    graph_dir,
+                    subgraph_id,
+                    &self.cfg,
+                )?;
+                owned_keys.extend(models.iter().map(|m| m.key().clone()));
                 SubgraphKind::Masked4D {
                     models,
                     out_name: c"vel",
@@ -433,29 +490,69 @@ impl CoreMlAccelBackend {
             }
             "front_cond" => {
                 let mlc = open_single_model_path(graph_dir, "front_cond")?;
+                let model = StagedCoreMlFn::new_tagged(
+                    Arc::clone(&self.residency),
+                    CoreMlStage::Dit,
+                    mlc,
+                    None,
+                    "front_cond",
+                    "pri",
+                );
+                owned_keys.push(model.key().clone());
                 SubgraphKind::FrontCond {
-                    model: CoreMlModel::open_tagged(&mlc, None, ANE_UNITS, "front_cond", "pri")?,
+                    model,
                     frames: self.cfg.frames,
                 }
             }
             "front_step" => {
                 let mlc = open_single_model_path(graph_dir, "front_step")?;
+                let model = StagedCoreMlFn::new_tagged(
+                    Arc::clone(&self.residency),
+                    CoreMlStage::Dit,
+                    mlc,
+                    None,
+                    "front_step",
+                    "pri",
+                );
+                owned_keys.push(model.key().clone());
                 SubgraphKind::FrontStep {
-                    model: CoreMlModel::open_tagged(&mlc, None, ANE_UNITS, "front_step", "pri")?,
+                    model,
                     frames: self.cfg.frames,
                 }
             }
             "write" | "head_raw" => {
                 let mlc = open_single_model_path(graph_dir, subgraph_id)?;
-                SubgraphKind::FixedBatch4D {
-                    model: LazyCoreMlFn::new_tagged(mlc, Some("n8"), subgraph_id, "pri"),
-                    batch_n: 8,
-                }
+                let model = StagedCoreMlFn::new_tagged(
+                    Arc::clone(&self.residency),
+                    CoreMlStage::Lm,
+                    mlc,
+                    Some("n8"),
+                    subgraph_id,
+                    "pri",
+                );
+                owned_keys.push(model.key().clone());
+                SubgraphKind::FixedBatch4D { model, batch_n: 8 }
             }
             "music0" | "music1" | "music2" | "music3" | "music4" | "music5" => {
                 let mlc = open_single_model_path(graph_dir, subgraph_id)?;
-                let decode_1 = LazyCoreMlFn::new_tagged(mlc.clone(), Some("decode_1"), subgraph_id, "pri");
-                let verify_8 = LazyCoreMlFn::new_tagged(mlc, Some("verify_8"), subgraph_id, "pri");
+                let decode_1 = StagedCoreMlFn::new_tagged(
+                    Arc::clone(&self.residency),
+                    CoreMlStage::Lm,
+                    mlc.clone(),
+                    Some("decode_1"),
+                    subgraph_id,
+                    "pri",
+                );
+                let verify_8 = StagedCoreMlFn::new_tagged(
+                    Arc::clone(&self.residency),
+                    CoreMlStage::Lm,
+                    mlc,
+                    Some("verify_8"),
+                    subgraph_id,
+                    "pri",
+                );
+                owned_keys.push(decode_1.key().clone());
+                owned_keys.push(verify_8.key().clone());
                 let has_tap = matches!(subgraph_id, "music0" | "music1" | "music4" | "music5");
                 let align_attn_cap = read_lm_align_attn_cap(graph_dir, subgraph_id, self.cfg.capacity)?;
                 let cap = self.cfg.capacity;
@@ -472,8 +569,24 @@ impl CoreMlAccelBackend {
             "dspark_draft" => {
                 let mlc = open_single_model_path(graph_dir, "dspark_draft")?;
                 let app_mlc = open_single_model_path(graph_dir, "dspark_append")?;
-                let draft = CoreMlModel::open_tagged(&mlc, None, ANE_UNITS, "dspark_draft", "pri")?;
-                let append_n4 = LazyCoreMlFn::new_tagged(app_mlc, Some("n4"), "dspark_append", "pri");
+                let draft = StagedCoreMlFn::new_tagged(
+                    Arc::clone(&self.residency),
+                    CoreMlStage::Lm,
+                    mlc,
+                    None,
+                    "dspark_draft",
+                    "pri",
+                );
+                let append_n4 = StagedCoreMlFn::new_tagged(
+                    Arc::clone(&self.residency),
+                    CoreMlStage::Lm,
+                    app_mlc,
+                    Some("n4"),
+                    "dspark_append",
+                    "pri",
+                );
+                owned_keys.push(draft.key().clone());
+                owned_keys.push(append_n4.key().clone());
                 let cap = self.cfg.capacity;
                 let slots = Box::new(Mutex::new([const { None }; RECURRENT_MAX_SLOTS as usize]));
                 SubgraphKind::DsparkKvPair {
@@ -503,6 +616,8 @@ impl CoreMlAccelBackend {
             subgraph_id: subgraph_id.to_string(),
             info,
             health: Arc::clone(&self.health),
+            residency: Arc::clone(&self.residency),
+            owned_keys,
             kind,
         })
     }
@@ -606,38 +721,35 @@ impl DsparkSlotState {
 
 enum SubgraphKind {
     Single4D {
-        models: Vec<CoreMlModel>,
-    },
-    LazySingle4D {
-        model: LazyCoreMlFn,
+        models: Vec<StagedCoreMlFn>,
     },
     Masked4D {
-        models: Vec<CoreMlModel>,
+        models: Vec<StagedCoreMlFn>,
         out_name: &'static CStr,
     },
     FrontCond {
-        model: CoreMlModel,
+        model: StagedCoreMlFn,
         frames: usize,
     },
     FrontStep {
-        model: CoreMlModel,
+        model: StagedCoreMlFn,
         frames: usize,
     },
     FixedBatch4D {
-        model: LazyCoreMlFn,
+        model: StagedCoreMlFn,
         batch_n: usize,
     },
     RecurrentLm {
-        decode_1: LazyCoreMlFn,
-        verify_8: LazyCoreMlFn,
+        decode_1: StagedCoreMlFn,
+        verify_8: StagedCoreMlFn,
         capacity: usize,
         has_tap: bool,
         align_attn_cap: Option<usize>,
         slots: Box<Mutex<[Option<Box<LmSlotState>>; RECURRENT_MAX_SLOTS as usize]>>,
     },
     DsparkKvPair {
-        draft: CoreMlModel,
-        append_n4: LazyCoreMlFn,
+        draft: StagedCoreMlFn,
+        append_n4: StagedCoreMlFn,
         capacity: usize,
         slots: Box<Mutex<[Option<Box<DsparkSlotState>>; RECURRENT_MAX_SLOTS as usize]>>,
     },
@@ -647,11 +759,31 @@ struct CoreMlCompiledSubgraph {
     subgraph_id: String,
     info: AccelInfo,
     health: Arc<AccelBackendHealth>,
+    residency: Arc<CoreMlStageResidency>,
+    owned_keys: Vec<CoreMlModelKey>,
     kind: SubgraphKind,
 }
 
+impl Drop for CoreMlCompiledSubgraph {
+    fn drop(&mut self) {
+        self.residency.evict_keys(&self.owned_keys);
+    }
+}
+
+fn run_with_staged_model<R>(
+    staged: &StagedCoreMlFn,
+    f: impl FnOnce(&crate::ffi::CoreMlModel) -> Result<R, String>,
+) -> Result<R, String> {
+    staged
+        .with_model(|model| f(model).map_err(TtsError::Internal))
+        .map_err(|e| match e {
+            TtsError::Internal(msg) => msg,
+            other => other.to_string(),
+        })
+}
+
 fn run_chained_4d(
-    models: &[CoreMlModel],
+    models: &[StagedCoreMlFn],
     mut cur_f16: Vec<u16>,
     vm_f16: Option<&[u16]>,
     in_nc: (usize, usize),
@@ -667,49 +799,52 @@ fn run_chained_4d(
     } else {
         Vec::new()
     };
-    for (idx, model) in models.iter().enumerate() {
-        let is_last = idx == last;
-        let x_t = CoreMlInput::f16(c"x", &[1, c_in as u32, 1, n as u32], &cur_f16)?;
-        if let Some(vm) = vm_f16 {
-            let c_ins = [
-                x_t,
-                CoreMlInput::f16(c"valid_mask", &[1, 1, 1, n as u32], vm)?,
-            ];
-            if is_last {
-                let mut c_outs = [CoreMlOutput::f16(
-                    out_name,
-                    &[1, c_out as u32, 1, n_out as u32],
-                    &mut y_f16,
-                )?];
-                model.predict(&c_ins, &mut c_outs)?;
+    for (idx, staged) in models.iter().enumerate() {
+        run_with_staged_model(staged, |model| {
+            let is_last = idx == last;
+            let x_t = CoreMlInput::f16(c"x", &[1, c_in as u32, 1, n as u32], &cur_f16)?;
+            if let Some(vm) = vm_f16 {
+                let c_ins = [
+                    x_t,
+                    CoreMlInput::f16(c"valid_mask", &[1, 1, 1, n as u32], vm)?,
+                ];
+                if is_last {
+                    let mut c_outs = [CoreMlOutput::f16(
+                        out_name,
+                        &[1, c_out as u32, 1, n_out as u32],
+                        &mut y_f16,
+                    )?];
+                    model.predict(&c_ins, &mut c_outs)?;
+                } else {
+                    let mut c_outs = [CoreMlOutput::f16(
+                        c"y",
+                        &[1, c_in as u32, 1, n as u32],
+                        &mut mid_f16,
+                    )?];
+                    model.predict(&c_ins, &mut c_outs)?;
+                    std::mem::swap(&mut cur_f16, &mut mid_f16);
+                }
             } else {
-                let mut c_outs = [CoreMlOutput::f16(
-                    c"y",
-                    &[1, c_in as u32, 1, n as u32],
-                    &mut mid_f16,
-                )?];
-                model.predict(&c_ins, &mut c_outs)?;
-                std::mem::swap(&mut cur_f16, &mut mid_f16);
+                let c_ins = [x_t];
+                if is_last {
+                    let mut c_outs = [CoreMlOutput::f16(
+                        out_name,
+                        &[1, c_out as u32, 1, n_out as u32],
+                        &mut y_f16,
+                    )?];
+                    model.predict(&c_ins, &mut c_outs)?;
+                } else {
+                    let mut c_outs = [CoreMlOutput::f16(
+                        c"y",
+                        &[1, c_in as u32, 1, n as u32],
+                        &mut mid_f16,
+                    )?];
+                    model.predict(&c_ins, &mut c_outs)?;
+                    std::mem::swap(&mut cur_f16, &mut mid_f16);
+                }
             }
-        } else {
-            let c_ins = [x_t];
-            if is_last {
-                let mut c_outs = [CoreMlOutput::f16(
-                    out_name,
-                    &[1, c_out as u32, 1, n_out as u32],
-                    &mut y_f16,
-                )?];
-                model.predict(&c_ins, &mut c_outs)?;
-            } else {
-                let mut c_outs = [CoreMlOutput::f16(
-                    c"y",
-                    &[1, c_in as u32, 1, n as u32],
-                    &mut mid_f16,
-                )?];
-                model.predict(&c_ins, &mut c_outs)?;
-                std::mem::swap(&mut cur_f16, &mut mid_f16);
-            }
-        }
+            Ok(())
+        })?;
     }
     Ok(y_f16)
 }
@@ -750,29 +885,6 @@ impl CompiledSubgraph for CoreMlCompiledSubgraph {
                 let mut x_f16 = vec![0u16; n * c_in];
                 pack_2d_f32_to_4d_f16(inp.data, n, c_in, &mut x_f16)?;
                 let y_f16 = run_chained_4d(models, x_f16, None, (n, c_in), (n_out, c_out), c"y")?;
-                unpack_4d_f16_to_2d_f32(&y_f16, n_out, c_out, out.data)?;
-                Ok(())
-            }
-
-            SubgraphKind::LazySingle4D { model } => {
-                if inputs.len() != 1 || outputs.len() != 1 {
-                    return Err(format!("{}: expected 1 input and 1 output", self.subgraph_id));
-                }
-                let inp = &inputs[0];
-                let out = &mut outputs[0];
-                let (n, c_in) = validate_2d(&self.subgraph_id, inp.rank, inp.dims, inp.data.len())?;
-                let (n_out, c_out) =
-                    validate_2d(&self.subgraph_id, out.rank, out.dims, out.data.len())?;
-                let mut x_f16 = vec![0u16; n * c_in];
-                let mut y_f16 = vec![0u16; n_out * c_out];
-                pack_2d_f32_to_4d_f16(inp.data, n, c_in, &mut x_f16)?;
-                let c_ins = [CoreMlInput::f16(c"x", &[1, c_in as u32, 1, n as u32], &x_f16)?];
-                let mut c_outs = [CoreMlOutput::f16(
-                    c"y",
-                    &[1, c_out as u32, 1, n_out as u32],
-                    &mut y_f16,
-                )?];
-                model.get()?.predict(&c_ins, &mut c_outs)?;
                 unpack_4d_f16_to_2d_f32(&y_f16, n_out, c_out, out.data)?;
                 Ok(())
             }
@@ -869,7 +981,10 @@ impl CompiledSubgraph for CoreMlCompiledSubgraph {
                     &[1, DIT_HIDDEN_DIM as u32, 1, f as u32],
                     &mut out_f16,
                 )?];
-                model.predict(&c_ins, &mut c_outs)?;
+                run_with_staged_model(model, |m| {
+                    m.predict(&c_ins, &mut c_outs)?;
+                    Ok(())
+                })?;
                 unpack_4d_f16_to_2d_f32(&out_f16, f, DIT_HIDDEN_DIM, outputs[0].data)?;
                 Ok(())
             }
@@ -910,7 +1025,10 @@ impl CompiledSubgraph for CoreMlCompiledSubgraph {
                         &mut dx_f16,
                     )?,
                 ];
-                model.predict(&c_ins, &mut c_outs)?;
+                run_with_staged_model(model, |m| {
+                    m.predict(&c_ins, &mut c_outs)?;
+                    Ok(())
+                })?;
                 let out_slice = &mut outputs[0].data;
                 checked_f16_to_f32(&trow_f16, &mut out_slice[..DIT_HIDDEN_DIM])?;
                 unpack_4d_f16_to_2d_f32(
@@ -939,60 +1057,62 @@ impl CompiledSubgraph for CoreMlCompiledSubgraph {
                         fn_n * 2
                     ));
                 }
-                let model = model.get()?;
-                let mut x_pad = if n < fn_n {
-                    vec![0.0f32; fn_n * c_in]
-                } else {
-                    Vec::new()
-                };
-                let mut y_pad = if n < fn_n {
-                    vec![0.0f32; fn_n * c_out]
-                } else {
-                    Vec::new()
-                };
-                let mut x_f16 = vec![0u16; fn_n * c_in];
-                let mut y_f16 = vec![0u16; fn_n * c_out];
-                let mut off = 0usize;
-                while off < n {
-                    let take = (n - off).min(fn_n);
-                    if take == fn_n {
-                        pack_2d_f32_to_4d_f16(
-                            &inp.data[off * c_in..(off + fn_n) * c_in],
-                            fn_n,
-                            c_in,
-                            &mut x_f16,
-                        )?;
+                run_with_staged_model(model, |model| {
+                    let mut x_pad = if n < fn_n {
+                        vec![0.0f32; fn_n * c_in]
                     } else {
-                        x_pad.fill(0.0);
-                        x_pad[..take * c_in]
-                            .copy_from_slice(&inp.data[off * c_in..(off + take) * c_in]);
-                        pack_2d_f32_to_4d_f16(&x_pad, fn_n, c_in, &mut x_f16)?;
-                    }
-                    let c_ins = [CoreMlInput::f16(
-                        c"x",
-                        &[1, c_in as u32, 1, fn_n as u32],
-                        &x_f16,
-                    )?];
-                    let mut c_outs = [CoreMlOutput::f16(
-                        c"y",
-                        &[1, c_out as u32, 1, fn_n as u32],
-                        &mut y_f16,
-                    )?];
-                    model.predict(&c_ins, &mut c_outs)?;
-                    if take == fn_n {
-                        unpack_4d_f16_to_2d_f32(
-                            &y_f16,
-                            fn_n,
-                            c_out,
-                            &mut out.data[off * c_out..(off + fn_n) * c_out],
-                        )?;
+                        Vec::new()
+                    };
+                    let mut y_pad = if n < fn_n {
+                        vec![0.0f32; fn_n * c_out]
                     } else {
-                        unpack_4d_f16_to_2d_f32(&y_f16, fn_n, c_out, &mut y_pad)?;
-                        out.data[off * c_out..(off + take) * c_out]
-                            .copy_from_slice(&y_pad[..take * c_out]);
+                        Vec::new()
+                    };
+                    let mut x_f16 = vec![0u16; fn_n * c_in];
+                    let mut y_f16 = vec![0u16; fn_n * c_out];
+                    let mut off = 0usize;
+                    while off < n {
+                        let take = (n - off).min(fn_n);
+                        if take == fn_n {
+                            pack_2d_f32_to_4d_f16(
+                                &inp.data[off * c_in..(off + fn_n) * c_in],
+                                fn_n,
+                                c_in,
+                                &mut x_f16,
+                            )?;
+                        } else {
+                            x_pad.fill(0.0);
+                            x_pad[..take * c_in]
+                                .copy_from_slice(&inp.data[off * c_in..(off + take) * c_in]);
+                            pack_2d_f32_to_4d_f16(&x_pad, fn_n, c_in, &mut x_f16)?;
+                        }
+                        let c_ins = [CoreMlInput::f16(
+                            c"x",
+                            &[1, c_in as u32, 1, fn_n as u32],
+                            &x_f16,
+                        )?];
+                        let mut c_outs = [CoreMlOutput::f16(
+                            c"y",
+                            &[1, c_out as u32, 1, fn_n as u32],
+                            &mut y_f16,
+                        )?];
+                        model.predict(&c_ins, &mut c_outs)?;
+                        if take == fn_n {
+                            unpack_4d_f16_to_2d_f32(
+                                &y_f16,
+                                fn_n,
+                                c_out,
+                                &mut out.data[off * c_out..(off + fn_n) * c_out],
+                            )?;
+                        } else {
+                            unpack_4d_f16_to_2d_f32(&y_f16, fn_n, c_out, &mut y_pad)?;
+                            out.data[off * c_out..(off + take) * c_out]
+                                .copy_from_slice(&y_pad[..take * c_out]);
+                        }
+                        off += take;
                     }
-                    off += take;
-                }
+                    Ok(())
+                })?;
                 Ok(())
             }
 
@@ -1312,8 +1432,8 @@ impl CoreMlCompiledSubgraph {
     #[allow(clippy::too_many_arguments)]
     fn run_recurrent_lm(
         &self,
-        decode_1: &LazyCoreMlFn,
-        verify_8: &LazyCoreMlFn,
+        decode_1: &StagedCoreMlFn,
+        verify_8: &StagedCoreMlFn,
         capacity: usize,
         has_tap: bool,
         align_attn_cap: Option<usize>,
@@ -1383,13 +1503,12 @@ impl CoreMlCompiledSubgraph {
                 }
             }
         }
-        let model = lazy_model.get()?;
-
-        let mut guard = slots
-            .lock()
-            .map_err(|_| "LM slot lock poisoned".to_string())?;
-        let cap_u = capacity as u32;
-        let res = Self::run_recurrent_lm_tx(
+        run_with_staged_model(lazy_model, |model| {
+            let mut guard = slots
+                .lock()
+                .map_err(|_| "LM slot lock poisoned".to_string())?;
+            let cap_u = capacity as u32;
+            let res = Self::run_recurrent_lm_tx(
             &mut guard[slot_idx],
             capacity,
             pos,
@@ -1575,16 +1694,17 @@ impl CoreMlCompiledSubgraph {
                 Ok(())
             },
         );
-        drop(guard);
-        model.flush_perf_if_due();
-        res
+            drop(guard);
+            model.flush_perf_if_due();
+            res
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
     fn run_dspark_kv_pair(
         &self,
-        draft: &CoreMlModel,
-        append_n4: &LazyCoreMlFn,
+        draft: &StagedCoreMlFn,
+        append_n4: &StagedCoreMlFn,
         capacity: usize,
         slots: &Mutex<[Option<Box<DsparkSlotState>>; RECURRENT_MAX_SLOTS as usize]>,
         inputs: &[TensorIn],
@@ -1619,39 +1739,48 @@ impl CoreMlCompiledSubgraph {
             {
                 return Err(format!("dspark_append: invalid shape n={total_n} pos={pos}"));
             }
-            let model = append_n4.get()?;
-            let mut guard = slots
-                .lock()
-                .map_err(|_| "DSpark slot lock poisoned".to_string())?;
-            let res = Self::run_dspark_append_tx(
-                &mut guard[slot_idx],
-                capacity,
-                pos,
-                taps_in.data,
-                rope_in.data,
-                total_n,
-                |taps_f16, rcos, rsin, k_new, v_new| {
-                    let c_u = DSPARK_APPEND_CHUNK as u32;
-                    let c_ins = [
-                        CoreMlInput::f16(
-                            c"taps_in",
-                            &[1, DSPARK_TAP_TOTAL_DIM as u32, 1, c_u],
-                            taps_f16,
-                        )?,
-                        CoreMlInput::f16(c"rope_cos", &[1, c_u, 128], rcos)?,
-                        CoreMlInput::f16(c"rope_sin", &[1, c_u, 128], rsin)?,
-                    ];
-                    let mut c_outs = [
-                        CoreMlOutput::f16(c"k_new", &[5, 2, c_u, DSPARK_HEAD_DIM as u32], k_new)?,
-                        CoreMlOutput::f16(c"v_new", &[5, 2, c_u, DSPARK_HEAD_DIM as u32], v_new)?,
-                    ];
-                    model.predict_no_flush(&c_ins, &mut c_outs)?;
-                    Ok(())
-                },
-            );
-            drop(guard);
-            model.flush_perf_if_due();
-            return res;
+            return run_with_staged_model(append_n4, |model| {
+                let mut guard = slots
+                    .lock()
+                    .map_err(|_| "DSpark slot lock poisoned".to_string())?;
+                let res = Self::run_dspark_append_tx(
+                    &mut guard[slot_idx],
+                    capacity,
+                    pos,
+                    taps_in.data,
+                    rope_in.data,
+                    total_n,
+                    |taps_f16, rcos, rsin, k_new, v_new| {
+                        let c_u = DSPARK_APPEND_CHUNK as u32;
+                        let c_ins = [
+                            CoreMlInput::f16(
+                                c"taps_in",
+                                &[1, DSPARK_TAP_TOTAL_DIM as u32, 1, c_u],
+                                taps_f16,
+                            )?,
+                            CoreMlInput::f16(c"rope_cos", &[1, c_u, 128], rcos)?,
+                            CoreMlInput::f16(c"rope_sin", &[1, c_u, 128], rsin)?,
+                        ];
+                        let mut c_outs = [
+                            CoreMlOutput::f16(
+                                c"k_new",
+                                &[5, 2, c_u, DSPARK_HEAD_DIM as u32],
+                                k_new,
+                            )?,
+                            CoreMlOutput::f16(
+                                c"v_new",
+                                &[5, 2, c_u, DSPARK_HEAD_DIM as u32],
+                                v_new,
+                            )?,
+                        ];
+                        model.predict_no_flush(&c_ins, &mut c_outs)?;
+                        Ok(())
+                    },
+                );
+                drop(guard);
+                model.flush_perf_if_due();
+                res
+            });
         }
 
         let h_in = find_in(inputs, "hidden_in")?;
@@ -1670,50 +1799,52 @@ impl CoreMlCompiledSubgraph {
         if n != 8 || h_dim != LM_WIDTH || cn != n || on != n || oh != LM_WIDTH {
             return Err(format!("dspark_draft: invalid shape n={n} h={h_dim} out=({on},{oh})"));
         }
-        let mut guard = slots
-            .lock()
-            .map_err(|_| "DSpark slot lock poisoned".to_string())?;
-        let is_new = guard[slot_idx].is_none();
-        let st = guard[slot_idx].get_or_insert_with(|| Box::new(DsparkSlotState::new(capacity)));
-        if pos == 0 && !is_new {
-            st.zero();
-        }
-        pack_2d_f32_to_4d_f16(h_in.data, n, LM_WIDTH, &mut st.draft_x_f16)?;
-        unpack_dspark_ctrl_to_f16(
-            c_in.data,
-            n,
-            ctrl_w,
-            capacity,
-            &mut st.draft_rcos,
-            &mut st.draft_rsin,
-            &mut st.draft_mask,
-        )?;
-        let n_u = n as u32;
-        let cap_u = capacity as u32;
-        let c_ins = [
-            CoreMlInput::f16(c"hidden_in", &[1, LM_WIDTH as u32, 1, n_u], &st.draft_x_f16)?,
-            CoreMlInput::f16(c"rope_cos", &[1, n_u, 128], &st.draft_rcos)?,
-            CoreMlInput::f16(c"rope_sin", &[1, n_u, 128], &st.draft_rsin)?,
-            CoreMlInput::f16(
-                c"attn_mask",
-                &[1, n_u, (capacity + n) as u32],
-                &st.draft_mask,
-            )?,
-            CoreMlInput::f16(c"k_in", &[5, 2, cap_u, DSPARK_HEAD_DIM as u32], &st.k)?,
-            CoreMlInput::f16(c"v_in", &[5, 2, cap_u, DSPARK_HEAD_DIM as u32], &st.v)?,
-        ];
-        let mut c_outs = [CoreMlOutput::f16(
-            c"hidden_out",
-            &[1, LM_WIDTH as u32, 1, n_u],
-            &mut st.draft_ho_f16,
-        )?];
-        draft.predict_no_flush(&c_ins, &mut c_outs)?;
-        check_f16_slice_finite("dspark_draft.hidden_out", &st.draft_ho_f16)
-            .map_err(|e| e.to_string())?;
-        unpack_4d_f16_to_2d_f32(&st.draft_ho_f16, n, LM_WIDTH, outputs[0].data)?;
-        drop(guard);
-        draft.flush_perf_if_due();
-        Ok(())
+        run_with_staged_model(draft, |draft| {
+            let mut guard = slots
+                .lock()
+                .map_err(|_| "DSpark slot lock poisoned".to_string())?;
+            let is_new = guard[slot_idx].is_none();
+            let st = guard[slot_idx].get_or_insert_with(|| Box::new(DsparkSlotState::new(capacity)));
+            if pos == 0 && !is_new {
+                st.zero();
+            }
+            pack_2d_f32_to_4d_f16(h_in.data, n, LM_WIDTH, &mut st.draft_x_f16)?;
+            unpack_dspark_ctrl_to_f16(
+                c_in.data,
+                n,
+                ctrl_w,
+                capacity,
+                &mut st.draft_rcos,
+                &mut st.draft_rsin,
+                &mut st.draft_mask,
+            )?;
+            let n_u = n as u32;
+            let cap_u = capacity as u32;
+            let c_ins = [
+                CoreMlInput::f16(c"hidden_in", &[1, LM_WIDTH as u32, 1, n_u], &st.draft_x_f16)?,
+                CoreMlInput::f16(c"rope_cos", &[1, n_u, 128], &st.draft_rcos)?,
+                CoreMlInput::f16(c"rope_sin", &[1, n_u, 128], &st.draft_rsin)?,
+                CoreMlInput::f16(
+                    c"attn_mask",
+                    &[1, n_u, (capacity + n) as u32],
+                    &st.draft_mask,
+                )?,
+                CoreMlInput::f16(c"k_in", &[5, 2, cap_u, DSPARK_HEAD_DIM as u32], &st.k)?,
+                CoreMlInput::f16(c"v_in", &[5, 2, cap_u, DSPARK_HEAD_DIM as u32], &st.v)?,
+            ];
+            let mut c_outs = [CoreMlOutput::f16(
+                c"hidden_out",
+                &[1, LM_WIDTH as u32, 1, n_u],
+                &mut st.draft_ho_f16,
+            )?];
+            draft.predict_no_flush(&c_ins, &mut c_outs)?;
+            check_f16_slice_finite("dspark_draft.hidden_out", &st.draft_ho_f16)
+                .map_err(|e| e.to_string())?;
+            unpack_4d_f16_to_2d_f32(&st.draft_ho_f16, n, LM_WIDTH, outputs[0].data)?;
+            drop(guard);
+            draft.flush_perf_if_due();
+            Ok(())
+        })
     }
 }
 
@@ -2243,6 +2374,50 @@ mod tests {
             "peak unique ANE (model, fn) count (with rare tail decode_1) must equal 22"
         );
         assert!(peak_fns.len() <= crate::bundle::HYBRID_PEAK_ANE_FUNCTIONS);
+
+        // Stage assignment check across all CoreML-hosted subgraphs: opening subgraphs creates
+        // ZERO live CoreML handles and pins every subgraph to its mutually-exclusive stage.
+        assert_eq!(bound_backend.residency().current_stage(), CoreMlStage::Idle);
+        assert_eq!(bound_backend.residency().resident_count(), 0);
+        let stage_expectations: &[(&str, CoreMlStage)] = &[
+            ("music0", CoreMlStage::Lm),
+            ("head", CoreMlStage::Lm),
+            ("head_raw", CoreMlStage::Lm),
+            ("dspark_draft", CoreMlStage::Lm),
+            ("dit0", CoreMlStage::Dit),
+            ("dit1", CoreMlStage::Dit),
+            ("dit2", CoreMlStage::Dit),
+        ];
+        for (id, expected_stage) in stage_expectations {
+            let sg = bound_backend
+                .open_subgraph_inner(id, &dir)
+                .unwrap_or_else(|e| panic!("open_subgraph_inner({id}) failed: {e}"));
+            match &sg.kind {
+                SubgraphKind::Single4D { models } | SubgraphKind::Masked4D { models, .. } => {
+                    assert!(models.iter().all(|m| m.stage() == *expected_stage));
+                }
+                SubgraphKind::FrontCond { model, .. }
+                | SubgraphKind::FrontStep { model, .. }
+                | SubgraphKind::FixedBatch4D { model, .. } => {
+                    assert_eq!(model.stage(), *expected_stage);
+                }
+                SubgraphKind::RecurrentLm {
+                    decode_1, verify_8, ..
+                } => {
+                    assert_eq!(decode_1.stage(), *expected_stage);
+                    assert_eq!(verify_8.stage(), *expected_stage);
+                }
+                SubgraphKind::DsparkKvPair {
+                    draft, append_n4, ..
+                } => {
+                    assert_eq!(draft.stage(), *expected_stage);
+                    assert_eq!(append_n4.stage(), *expected_stage);
+                }
+            }
+            drop(sg);
+        }
+        assert_eq!(bound_backend.residency().current_stage(), CoreMlStage::Idle);
+        assert_eq!(bound_backend.residency().resident_count(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

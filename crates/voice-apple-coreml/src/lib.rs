@@ -21,6 +21,8 @@ pub mod cpu_stages;
 #[cfg(feature = "ace")]
 pub mod factory;
 #[cfg(feature = "ace")]
+pub(crate) mod residency;
+#[cfg(feature = "ace")]
 pub mod vocoder;
 
 #[cfg(feature = "ming")]
