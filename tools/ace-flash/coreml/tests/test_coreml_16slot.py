@@ -1414,6 +1414,27 @@ def test_bug9_depth_to_space_and_5d_tile_mil_lint():
     _, errs_dict_out = qr.validate_mil_program("vocoder_256_b", dict_prog_out, num_layers=0)
     assert any("rank-5" in e and "repeat_interleave" in e for e in errs_dict_out)
 
+    # Nested control-flow blocks (cond / while_loop) must be traversed recursively & counted.
+    nested_prog = {
+        "functions": {
+            "main": {
+                "operations": [
+                    {
+                        "op_type": "cond",
+                        "name": "branch",
+                        "blocks": [
+                            {"operations": [{"op_type": "add", "name": "ok_add"}]},
+                            {"operations": [{"op_type": "depth_to_space", "name": "hidden_d2s"}]},
+                        ],
+                    }
+                ]
+            }
+        }
+    }
+    nested_ops, errs_nested = qr.validate_mil_program("vocoder_256_b", nested_prog, num_layers=0)
+    assert nested_ops == 3
+    assert any("depth_to_space" in e and "hidden_d2s" in e for e in errs_nested)
+
     # Custom max_weight_bytes allows 329.4 MiB vocoder_256_a under 350 MiB ceiling.
     assert qr.validate_safe_envelope(
         "vocoder_256_a", 0, 500, int(329.4 * 1024 * 1024), max_weight_bytes=qr.VOCODER_FRONT_MAX_WEIGHT_BYTES
@@ -1555,6 +1576,17 @@ def test_vocoder_extract_c99_hex_floats_names_confinement_and_staging(tmp_path: 
         with pytest.raises(ValueError):
             ev.extract_weights_from_mlmodelc(mlc)
 
+    # Reject out-of-bounds BLOBFILE offset via bounded seek/read without loading whole file.
+    oob_mlc = tmp_path / "oob_voc.mlmodelc"
+    (oob_mlc / "weights").mkdir(parents=True)
+    (oob_mlc / "weights" / "weight.bin").write_bytes(b"\x00" * 32)
+    (oob_mlc / "model.mil").write_text(
+        'tensor<fp16, [2]> output.bias = const()[val = tensor<fp16, [2]>(BLOBFILE(path = string("@model_path/weights/weight.bin"), offset = uint64(4096)))];',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="out of bounds"):
+        ev.extract_weights_from_mlmodelc(oob_mlc)
+
     # Reject duplicate normalized key.
     (mlc / "model.mil").write_text(
         "\n".join(mil_lines) + "\ntensor<fp16, [2]> output.bias = const()[val = tensor<fp16, [2]>([0.0, 0.0])];",
@@ -1681,19 +1713,41 @@ def test_compat_gate_and_reuse_upgrade_for_two_shard_vocoder(tmp_path: Path):
     _make_two_shard(no_strip_src, mil_steps=None, write_voc_meta=False)
     assert any("requires strip_steps" in e for e in compat_gate.validate_16slot_bundle_static(no_strip_src))
 
-    # Strict warmup checks in Python: bogus name, duplicate, inactive head.mlmodelc.
+    # Strict warmup checks in Python: bogus name, duplicate, inactive head, bad function, >64 len, explicit null.
     for bad_warm in (
         [{"model": "bogus.mlmodelc"}],
         [{"model": "head.mlmodelc"}],
+        [{"model": "music0.mlmodelc", "function": "does_not_exist"}],
+        [{"model": "vocoder_256_a.mlmodelc", "function": "verify_8"}],
+        [{"model": "music0.mlmodelc", "function": "a" * 65}],
         [{"model": "music0.mlmodelc", "function": "verify_8"}, {"model": "music0.mlmodelc", "function": "verify_8"}],
+        None,
     ):
-        bw = tmp_path / f"bw_{len(bad_warm)}_{bad_warm[0]['model']}"
+        bw = tmp_path / f"bw_{abs(hash(str(bad_warm))) % 100000}"
         _make_two_shard(bw)
         mp = bw / "accel_bundle_manifest.json"
         doc = json.loads(mp.read_text(encoding="utf-8"))
         doc["coreml_warmup_models"] = bad_warm
         mp.write_text(json.dumps(doc), encoding="utf-8")
-        assert compat_gate.validate_16slot_bundle_static(bw)
+        assert compat_gate.validate_16slot_bundle_static(bw), f"expected failure for {bad_warm!r}"
+
+    # Explicit null top-level coreml_vocoder_256 must fail closed.
+    null_voc = tmp_path / "null_voc"
+    _make_two_shard(null_voc)
+    mp = null_voc / "accel_bundle_manifest.json"
+    doc = json.loads(mp.read_text(encoding="utf-8"))
+    doc["coreml_vocoder_256"] = None
+    mp.write_text(json.dumps(doc), encoding="utf-8")
+    assert any("coreml_vocoder_256" in e for e in compat_gate.validate_16slot_bundle_static(null_voc))
+
+    # Renamed tail input parameter (not `feat`) must fail closed.
+    bad_param = tmp_path / "bad_param_2s"
+    _make_two_shard(bad_param)
+    (bad_param / "vocoder_256_b.mlmodelc" / "model.mil").write_text(
+        "func main<ios18>(tensor<fp16, [1, 512, 160, 32]> x) { } -> (x);\n",
+        encoding="utf-8",
+    )
+    assert any("feat" in e for e in compat_gate.validate_16slot_bundle_static(bad_param))
 
     # Regular file at reserved vocoder path rejected.
     bad_file = tmp_path / "bad_file_voc"
@@ -1721,6 +1775,52 @@ def test_compat_gate_and_reuse_upgrade_for_two_shard_vocoder(tmp_path: Path):
     _make_two_shard(custom_2s, strip_steps=224, strip_halo=20, mil_steps=224)
     src_voc = exp16._read_reuse_vocoder_spec(custom_2s)
     assert src_voc is not None and src_voc["strip_steps"] == 224 and src_voc["strip_halo"] == 20
+
+    # End-to-end reuse of MIL-only T=224 two-shard bundle writes strip_steps=224 and passes gate.
+    mil_only_2s = tmp_path / "mil_only_2s"
+    _make_two_shard(mil_only_2s, strip_steps=224, strip_halo=16, mil_steps=224, write_voc_meta=False)
+    fake_gguf = tmp_path / "fake.gguf"
+    fake_gguf.write_bytes(b"GGUF")
+    out_mil_reuse = tmp_path / "out_mil_reuse"
+    orig_pack = exp16.pack_cpu_stages_from_gguf
+
+    def _fake_pack(_gguf, dst_qtts, model_fp_hex, **_kw):
+        pcs.pack_cpu_stages_from_weights(
+            _make_synthetic_cpu_weights(),
+            dst_qtts,
+            model_fp_hex=model_fp_hex,
+            text_quant="f16",
+            text_dims=COMPACT_TEXT_DIMS,
+        )
+
+    exp16.pack_cpu_stages_from_gguf = _fake_pack
+    try:
+        exp16.assemble_16slot_bundle(
+            gguf_path=fake_gguf,
+            out_dir=out_mil_reuse,
+            model_fp=fp,
+            reuse_coreml_dir=mil_only_2s,
+        )
+    finally:
+        exp16.pack_cpu_stages_from_gguf = orig_pack
+    reused_man = json.loads((out_mil_reuse / "accel_bundle_manifest.json").read_text(encoding="utf-8"))
+    assert reused_man["coreml_vocoder_256"]["strip_steps"] == 224
+    assert compat_gate.validate_16slot_bundle_static(out_mil_reuse) == []
+
+    # Reusing a two-shard bundle with NEITHER manifest spec NOR model.mil (and no CLI override) fails closed.
+    no_strip_reuse = tmp_path / "no_strip_reuse"
+    _make_two_shard(no_strip_reuse, mil_steps=None, write_voc_meta=False)
+    exp16.pack_cpu_stages_from_gguf = _fake_pack
+    try:
+        with pytest.raises(ValueError, match="requires --vocoder-strip-steps"):
+            exp16.assemble_16slot_bundle(
+                gguf_path=fake_gguf,
+                out_dir=tmp_path / "out_no_strip_fail",
+                model_fp=fp,
+                reuse_coreml_dir=no_strip_reuse,
+            )
+    finally:
+        exp16.pack_cpu_stages_from_gguf = orig_pack
 
     # export_16slot_bundle reuse upgrade replaces monolithic vocoder_256 with _a + _b.
     va = tmp_path / "src_a" / "vocoder_256_a.mlmodelc"

@@ -302,38 +302,63 @@ def extract_weights_from_mlmodelc(mlc_dir: Path) -> dict[str, np.ndarray]:
 
     mil_text = mil_path.read_text(encoding="utf-8")
     raw_extracted: dict[str, np.ndarray] = {}
-    blob_cache: dict[Path, bytes] = {}
+    blob_handles: dict[Path, tuple[Any, int]] = {}
 
     def _store(key: str, var_name: str, arr_f32: np.ndarray) -> None:
         if key in raw_extracted:
             raise ValueError(f"Duplicate vocoder weight for {key!r} (from MIL var {var_name!r})")
         raw_extracted[key] = _coerce_extracted_shape(key, arr_f32)
 
-    for match in _MIL_CONST_BLOB_RE.finditer(mil_text):
-        dtype_s, shape_s, var_name, raw_blob_path, off_s = match.groups()
-        key = _normalize_mil_var_name(var_name)
-        if key is None:
-            continue
-        shape = _parse_shape(shape_s)
-        offset = int(off_s)
-        if offset < 0:
-            raise ValueError(f"Negative BLOBFILE offset for {var_name!r}: {offset}")
-        bp = _resolve_confined_blob_path(mlc_dir, mlc_resolved, raw_blob_path)
-        if bp not in blob_cache:
-            blob_cache[bp] = bp.read_bytes()
-        blob = blob_cache[bp]
-        np_dt = np.float16 if dtype_s == "fp16" else np.float32
-        count = int(np.prod(shape)) if shape else 1
-        if count <= 0:
-            raise ValueError(f"Invalid empty shape {shape} for {var_name!r}")
-        data_start = offset + COREML_BLOB_HEADER_BYTES
-        data_end = data_start + count * np.dtype(np_dt).itemsize
-        if data_start > len(blob) or data_end > len(blob):
-            raise ValueError(
-                f"Blob slice out of bounds for {var_name!r}: [{data_start}:{data_end}] > {len(blob)}"
-            )
-        arr = np.frombuffer(blob[data_start:data_end], dtype=np_dt).copy().reshape(shape)
-        _store(key, var_name, arr.astype(np.float32))
+    try:
+        for match in _MIL_CONST_BLOB_RE.finditer(mil_text):
+            dtype_s, shape_s, var_name, raw_blob_path, off_s = match.groups()
+            key = _normalize_mil_var_name(var_name)
+            if key is None:
+                continue
+            shape = _parse_shape(shape_s)
+            exp = EXPECTED_SHAPES[key]
+            # Validate shape against canonical spec BEFORE reading any bytes from disk.
+            if shape != exp:
+                if not (
+                    len(exp) == 1
+                    and len(shape) <= 4
+                    and int(np.prod(shape)) == exp[0]
+                    and len([d for d in shape if d != 1]) == 1
+                ):
+                    raise ValueError(
+                        f"Vocoder weight {key!r}: BLOBFILE shape {shape} does not match expected {exp}"
+                    )
+            offset = int(off_s)
+            if offset < 0:
+                raise ValueError(f"Negative BLOBFILE offset for {var_name!r}: {offset}")
+            bp = _resolve_confined_blob_path(mlc_dir, mlc_resolved, raw_blob_path)
+            if bp not in blob_handles:
+                fh = bp.open("rb")
+                file_size = os.fstat(fh.fileno()).st_size
+                blob_handles[bp] = (fh, file_size)
+            fh, file_size = blob_handles[bp]
+            np_dt = np.float16 if dtype_s == "fp16" else np.float32
+            count = int(np.prod(shape)) if shape else 1
+            if count <= 0:
+                raise ValueError(f"Invalid empty shape {shape} for {var_name!r}")
+            nbytes = count * np.dtype(np_dt).itemsize
+            data_start = offset + COREML_BLOB_HEADER_BYTES
+            data_end = data_start + nbytes
+            if data_start > file_size or data_end > file_size:
+                raise ValueError(
+                    f"Blob slice out of bounds for {var_name!r}: [{data_start}:{data_end}] > {file_size}"
+                )
+            fh.seek(data_start)
+            chunk = fh.read(nbytes)
+            if len(chunk) != nbytes:
+                raise ValueError(
+                    f"Short blob read for {var_name!r}: got {len(chunk)} bytes, expected {nbytes}"
+                )
+            arr = np.frombuffer(chunk, dtype=np_dt).copy().reshape(shape)
+            _store(key, var_name, arr.astype(np.float32))
+    finally:
+        for fh, _ in blob_handles.values():
+            fh.close()
 
     for match in _MIL_CONST_INLINE_RE.finditer(mil_text):
         dtype_s, shape_s, var_name = match.groups()

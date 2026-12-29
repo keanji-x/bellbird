@@ -107,7 +107,6 @@ _CHAINABLE_LOGICAL_IDS = frozenset(
 )
 _SAFE_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.mlmodelc$")
 _SAFE_FN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_MIL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _MIL_FUNC_MAIN_RE = re.compile(r"^[ \t]*func[ \t]+main(?=[ \t<(])(?:[ \t]*<[^>\n]*>)?[ \t]*\(", re.MULTILINE)
 _MIL_TENSOR_SHAPE_RE = re.compile(r"tensor<\s*(?:fp16|fp32|int8|uint8|int32|bool)\s*,\s*\[([^\]]*)\]\s*>")
 
@@ -282,9 +281,9 @@ def parse_vocoder_tail_strip_steps_from_mil(tail_mlc: Path) -> int | None:
         raise ValueError("vocoder_256_b model.mil unclosed `tensor<`")
     spec = compact[len("tensor<") : end_idx]
     param_name = compact[end_idx + 1 :]
-    if not _MIL_IDENT_RE.match(param_name):
+    if param_name != "feat":
         raise ValueError(
-            f"vocoder_256_b model.mil `func main` must declare a single input tensor parameter, found trailing `{param_name}`"
+            f"vocoder_256_b model.mil `func main` input parameter must be named `feat`, found `{param_name}`"
         )
     if "," not in spec:
         raise ValueError(f"vocoder_256_b model.mil malformed tensor spec `{spec}`")
@@ -325,16 +324,27 @@ def _lint_vocoder_mil_text(mlc_path: Path) -> list[str]:
     return errs
 
 
+def _allowed_warmup_functions(model_name: str) -> frozenset[str] | None:
+    """Return allowed non-null function names for a multi-fn model, or `None` for single-fn models."""
+    if model_name in {f"music{i}.mlmodelc" for i in range(6)}:
+        return frozenset({"verify_8", "decode_1", "prefill_16"})
+    if model_name == "head_raw.mlmodelc":
+        return frozenset({"n1", "n8"})
+    if model_name == "dspark_append.mlmodelc":
+        return frozenset({"n1", "n4", "n16"})
+    return None
+
+
 def _validate_manifest_vocoder_and_warmup(
     manifest: dict[str, Any],
     bundle_dir: Path,
     disk_layout: str | None,
 ) -> list[str]:
     errors: list[str] = []
-    voc_meta = manifest.get("coreml_vocoder_256")
     man_steps: int | None = None
     man_halo: int | None = None
-    if voc_meta is not None:
+    if "coreml_vocoder_256" in manifest:
+        voc_meta = manifest["coreml_vocoder_256"]
         if not isinstance(voc_meta, dict):
             errors.append("manifest coreml_vocoder_256 must be an object")
         else:
@@ -416,8 +426,8 @@ def _validate_manifest_vocoder_and_warmup(
                 except ValueError as exc:
                     errors.append(f"invalid two-shard vocoder strip geometry: {exc}")
 
-    warmup = manifest.get("coreml_warmup_models")
-    if warmup is not None:
+    if "coreml_warmup_models" in manifest:
+        warmup = manifest["coreml_warmup_models"]
         if not isinstance(warmup, list) or not warmup or len(warmup) > MAX_WARMUP_MODELS:
             errors.append(
                 f"manifest coreml_warmup_models must be a list with 1..={MAX_WARMUP_MODELS} entries"
@@ -447,6 +457,7 @@ def _validate_manifest_vocoder_and_warmup(
                 fn = entry.get("function")
                 if fn is not None and (
                     not isinstance(fn, str)
+                    or len(fn) > 64
                     or fn.startswith(".")
                     or ".." in fn
                     or not _SAFE_FN_ID_RE.match(fn)
@@ -465,6 +476,17 @@ def _validate_manifest_vocoder_and_warmup(
                 if model not in active_set:
                     errors.append(
                         f"manifest coreml_warmup_models[{idx}].model {model!r} is not an active .mlmodelc in this bundle"
+                    )
+                    continue
+                allowed_fns = _allowed_warmup_functions(model)
+                if allowed_fns is None:
+                    if fn not in (None, "main"):
+                        errors.append(
+                            f"manifest coreml_warmup_models[{idx}].function {fn!r} invalid for single-function model {model!r}"
+                        )
+                elif fn is not None and fn not in allowed_fns:
+                    errors.append(
+                        f"manifest coreml_warmup_models[{idx}].function {fn!r} not in allowed set {sorted(allowed_fns)} for {model!r}"
                     )
 
     return errors

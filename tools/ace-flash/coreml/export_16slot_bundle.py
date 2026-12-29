@@ -38,6 +38,7 @@ for _p in (str(REPO_ROOT / "tools" / "ace-flash"), str(REPO_ROOT / "tools" / "ac
 from coreml.compat_gate import (  # noqa: E402
     CORE_NON_VOCODER_SUBGRAPHS,
     detect_vocoder_256_layout,
+    parse_vocoder_tail_strip_steps_from_mil,
     validate_16slot_bundle_static,
     validate_mlmodelc_tree,
 )
@@ -813,6 +814,14 @@ def assemble_16slot_bundle(
                     eff_strip_steps = src_voc["strip_steps"]
                 if eff_strip_halo is None and type(src_voc.get("strip_halo")) is int:
                     eff_strip_halo = src_voc["strip_halo"]
+        if vocoder_mode == "two_shard" and eff_strip_steps is None:
+            mil_steps = parse_vocoder_tail_strip_steps_from_mil(stage_dir / VOCODER_256_TAIL_DIR)
+            if mil_steps is not None:
+                eff_strip_steps = mil_steps
+            else:
+                raise ValueError(
+                    "two-shard vocoder_256 requires --vocoder-strip-steps, source manifest coreml_vocoder_256.strip_steps, or vocoder_256_b.mlmodelc/model.mil"
+                )
         if eff_strip_steps is None:
             eff_strip_steps = DEFAULT_VOCODER_STRIP_STEPS
         if eff_strip_halo is None:

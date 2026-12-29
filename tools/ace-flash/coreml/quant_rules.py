@@ -374,20 +374,16 @@ def extract_mil_ops(
         raise ValueError("mil_program must expose a non-empty `functions` mapping")
 
     extracted: list[dict[str, Any]] = []
-    for fn_name, fn in functions.items():
-        if isinstance(fn, Mapping):
-            ops_iter = fn.get("operations")
-        else:
-            ops_iter = getattr(fn, "operations", None)
-        if ops_iter is None:
-            raise ValueError(f"MIL function {fn_name!r} missing `operations`")
+
+    def _walk_ops(ops_iter: Any, prefix: str) -> None:
         for op in ops_iter:
             if isinstance(op, Mapping):
                 op_type = str(op.get("op_type") or op.get("op") or op.get("type") or "").strip().lower()
                 name = str(op.get("name", op_type))
+                full_name = f"{prefix}.{name}"
                 entry: dict[str, Any] = {
                     "op_type": op_type,
-                    "name": f"{fn_name}.{name}",
+                    "name": full_name,
                 }
                 if "rank" in op:
                     entry["rank"] = op["rank"]
@@ -403,10 +399,17 @@ def extract_mil_ops(
                     entry["beta"] = op.get("beta", op.get("max"))
                 if op.get("strict_activation", strict_activation):
                     entry["strict_activation"] = True
+                extracted.append(entry)
+                blocks = op.get("blocks") or ()
+                for b_idx, blk in enumerate(blocks):
+                    sub_ops = blk.get("operations") if isinstance(blk, Mapping) else getattr(blk, "operations", None)
+                    if sub_ops is not None:
+                        _walk_ops(sub_ops, f"{full_name}.b{b_idx}")
             else:
                 op_type = str(getattr(op, "op_type", "")).strip().lower()
                 name = str(getattr(op, "name", op_type))
-                entry = {"op_type": op_type, "name": f"{fn_name}.{name}"}
+                full_name = f"{prefix}.{name}"
+                entry = {"op_type": op_type, "name": full_name}
                 inputs = getattr(op, "inputs", None) or {}
                 rank = _extract_max_rank_from_op(op)
                 if rank is not None:
@@ -416,7 +419,21 @@ def extract_mil_ops(
                     entry["beta"] = _extract_var_val(inputs.get("beta", inputs.get("max")))
                 if strict_activation and op_type in ("silu", "sigmoid"):
                     entry["strict_activation"] = True
-            extracted.append(entry)
+                extracted.append(entry)
+                blocks = getattr(op, "blocks", None) or ()
+                for b_idx, blk in enumerate(blocks):
+                    sub_ops = blk.get("operations") if isinstance(blk, Mapping) else getattr(blk, "operations", None)
+                    if sub_ops is not None:
+                        _walk_ops(sub_ops, f"{full_name}.b{b_idx}")
+
+    for fn_name, fn in functions.items():
+        if isinstance(fn, Mapping):
+            ops_iter = fn.get("operations")
+        else:
+            ops_iter = getattr(fn, "operations", None)
+        if ops_iter is None:
+            raise ValueError(f"MIL function {fn_name!r} missing `operations`")
+        _walk_ops(ops_iter, fn_name)
     return extracted
 
 

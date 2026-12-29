@@ -587,6 +587,16 @@ fn parse_manifest_warmup_models(manifest: &serde_json::Value) -> Result<Vec<Core
     Ok(entries)
 }
 
+fn allowed_warmup_functions(model_name: &str) -> Option<&'static [&'static str]> {
+    match model_name {
+        "music0.mlmodelc" | "music1.mlmodelc" | "music2.mlmodelc" | "music3.mlmodelc"
+        | "music4.mlmodelc" | "music5.mlmodelc" => Some(&["verify_8", "decode_1", "prefill_16"]),
+        "head_raw.mlmodelc" => Some(&["n1", "n8"]),
+        "dspark_append.mlmodelc" => Some(&["n1", "n4", "n16"]),
+        _ => None,
+    }
+}
+
 fn validate_warmup_models_against_active(
     warmup_models: &[CoreMlWarmupEntry],
     active_models: &HashSet<String>,
@@ -598,17 +608,34 @@ fn validate_warmup_models_against_active(
                 entry.model
             )));
         }
+        if let Some(ref fn_name) = entry.function {
+            if fn_name.len() > 64 {
+                return Err(invalid(format!(
+                    "manifest coreml_warmup_models[{idx}].function length {} exceeds 64",
+                    fn_name.len()
+                )));
+            }
+            match allowed_warmup_functions(&entry.model) {
+                Some(allowed) => {
+                    if !allowed.contains(&fn_name.as_str()) {
+                        return Err(invalid(format!(
+                            "manifest coreml_warmup_models[{idx}].function `{fn_name}` is not allowed for `{}` (allowed: {allowed:?})",
+                            entry.model
+                        )));
+                    }
+                }
+                None => {
+                    if fn_name != "main" {
+                        return Err(invalid(format!(
+                            "manifest coreml_warmup_models[{idx}].function `{fn_name}` invalid for single-function model `{}`",
+                            entry.model
+                        )));
+                    }
+                }
+            }
+        }
     }
     Ok(())
-}
-
-fn is_valid_mil_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
-        _ => return false,
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn check_reserved_vocoder_dir(path: &Path) -> Result<bool, TtsError> {
@@ -740,9 +767,9 @@ pub fn parse_vocoder_tail_strip_steps_from_mil(tail_mlc: &Path) -> Result<Option
         .ok_or_else(|| invalid("vocoder_256_b model.mil `func main` has unclosed `tensor<`"))?;
     let spec = &spec_rest[..gt_pos];
     let param_name = &spec_rest[gt_pos + 1..];
-    if !is_valid_mil_ident(param_name) {
+    if param_name != "feat" {
         return Err(invalid(format!(
-            "vocoder_256_b model.mil `func main` must declare a single input tensor parameter, found trailing `{param_name}`"
+            "vocoder_256_b model.mil `func main` input parameter must be named `feat`, found `{param_name}`"
         )));
     }
     let (dtype, shape_raw) = spec
@@ -1651,13 +1678,21 @@ mod tests {
         write_two_shard_vocoder_mil(&tail, "fp16", 512, 160, 32);
         assert_eq!(parse_vocoder_tail_strip_steps_from_mil(&tail).unwrap(), Some(160));
 
-        // Flexible whitespace
+        // Flexible whitespace with exact required `feat` parameter name
         std::fs::write(
             tail.join("model.mil"),
-            "func main <ios18> (\n  tensor< fp16 , [ 1 , 512 , 224 , 32 ] > x\n) { } -> (x);",
+            "func main <ios18> (\n  tensor< fp16 , [ 1 , 512 , 224 , 32 ] > feat\n) { } -> (feat);",
         )
         .unwrap();
         assert_eq!(parse_vocoder_tail_strip_steps_from_mil(&tail).unwrap(), Some(224));
+
+        // Renamed input parameter (not `feat`) must fail closed.
+        std::fs::write(
+            tail.join("model.mil"),
+            "func main<ios18>(tensor<fp16, [1, 512, 160, 32]> x) { } -> (x);",
+        )
+        .unwrap();
+        assert!(parse_vocoder_tail_strip_steps_from_mil(&tail).is_err());
 
         // Non-FP16, wrong channels, multi-arg, commented func main, or trailing junk must fail closed.
         write_two_shard_vocoder_mil(&tail, "fp32", 512, 160, 32);
@@ -1745,6 +1780,9 @@ mod tests {
             serde_json::json!([{"model": "nonexistent.mlmodelc"}]),
             serde_json::json!([{"model": "vocoder_256.mlmodelc"}]),
             serde_json::json!([{"model": "head.mlmodelc"}]),
+            serde_json::json!([{"model": "music0.mlmodelc", "function": "does_not_exist"}]),
+            serde_json::json!([{"model": "vocoder_256_a.mlmodelc", "function": "verify_8"}]),
+            serde_json::json!([{"model": "music0.mlmodelc", "function": "a".repeat(65)}]),
             serde_json::json!([
                 {"model": "music0.mlmodelc", "function": "verify_8"},
                 {"model": "music0.mlmodelc", "function": "verify_8"}
