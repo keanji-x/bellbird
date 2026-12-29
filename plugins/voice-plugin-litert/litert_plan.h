@@ -101,22 +101,13 @@ inline constexpr uint32_t auto_register_accelerators_mask(
     return 0u;
 }
 
-// Disable MediaTek `NeuronCompilation_getSupportedOperations` by default to avoid
-// a NULL-dereference SIGSEGV observed on Dimensity 9400 / Android 16 (LiteRT 2.5.0).
-// Set `VOICE_LITERT_MTK_USE_GET_SUPPORTED_OPS=1` for A/B debugging.
-inline bool should_disable_mtk_get_supported_ops(const char* env_use_get_supported_ops) noexcept {
-    return !(env_use_get_supported_ops != nullptr &&
-             std::strcmp(env_use_get_supported_ops, "1") == 0);
-}
-
+// Disable MediaTek `NeuronCompilation_getSupportedOperations` to avoid a
+// NULL-dereference SIGSEGV observed on Dimensity 9400 / Android 16 (LiteRT 2.5.0).
 inline const char* mediatek_compile_options_toml(
-    TargetKind  kind,
-    bool        mtk_npu_ready,
-    const char* env_use_get_supported_ops
+    TargetKind kind,
+    bool       mtk_npu_ready
 ) noexcept {
-    if (kind == TargetKind::Npu &&
-        mtk_npu_ready &&
-        should_disable_mtk_get_supported_ops(env_use_get_supported_ops)) {
+    if (kind == TargetKind::Npu && mtk_npu_ready) {
         return kMediatekDisableGetSupportedOpsToml;
     }
     return nullptr;

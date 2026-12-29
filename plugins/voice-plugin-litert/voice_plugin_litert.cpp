@@ -707,8 +707,8 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
 
         const bool mtk_npu_ready =
             (kind == voice_litert::TargetKind::Npu) && check_mtk_npu_ready(rdir, nullptr);
-        const char* mtk_toml = voice_litert::mediatek_compile_options_toml(
-            kind, mtk_npu_ready, std::getenv("VOICE_LITERT_MTK_USE_GET_SUPPORTED_OPS"));
+        const char* mtk_toml =
+            voice_litert::mediatek_compile_options_toml(kind, mtk_npu_ready);
         if (mtk_toml != nullptr) {
             const size_t len = std::strlen(mtk_toml) + 1u;
             void* payload = std::malloc(len);
