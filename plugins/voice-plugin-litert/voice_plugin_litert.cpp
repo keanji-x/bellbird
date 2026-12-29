@@ -61,6 +61,8 @@ thread_local char g_last_error[kLastErrorCap] = "";
 thread_local char g_handle_error_copy[kLastErrorCap] = "";
 // LiteRT 2.5.0 requires callers to serialize NPU compiled-model creation across handles.
 std::mutex g_compile_mutex;
+// Serialize updates to the per-vendor isolated Dispatch/CompilerPlugin symlink dir.
+std::mutex g_vendor_dispatch_mutex;
 
 using bellbird_perf::PerfClock;
 using bellbird_perf::perf_boot_ms;
@@ -116,7 +118,7 @@ bool try_dlopen_symbol(const char* so_name) {
 
 bool check_mtk_npu_ready(const std::string& runtime_dir, std::string* matched_adapter) {
     const std::string dispatch_path =
-        voice_qnn::join_path_simple(runtime_dir, "libLiteRtDispatch_MediaTek.so");
+        voice_qnn::join_path_simple(runtime_dir, voice_litert::kMtkDispatchLib);
     if (!voice_qnn::file_readable_regular(dispatch_path)) {
         return false;
     }
@@ -131,7 +133,7 @@ bool check_mtk_npu_ready(const std::string& runtime_dir, std::string* matched_ad
 
 bool check_google_tensor_npu_ready(const std::string& runtime_dir, std::string* matched_lib) {
     const std::string dispatch_path =
-        voice_qnn::join_path_simple(runtime_dir, "libLiteRtDispatch_GoogleTensor.so");
+        voice_qnn::join_path_simple(runtime_dir, voice_litert::kGoogleTensorDispatchLib);
     if (!voice_qnn::file_readable_regular(dispatch_path)) {
         return false;
     }
@@ -176,21 +178,6 @@ const char* litert_status_string(LiteRtStatus st) {
 std::string litert_err(const char* step, LiteRtStatus st) {
     return std::string(step) + " failed: " + litert_status_string(st) +
            " (code=" + std::to_string(static_cast<int>(st)) + ")";
-}
-
-bool ensure_single_non_symlink_dir(const std::string& path) {
-    if (path.empty()) return false;
-    struct stat st {};
-    if (::lstat(path.c_str(), &st) == 0) {
-        return S_ISDIR(st.st_mode);
-    }
-    if (::mkdir(path.c_str(), 0700) != 0 && errno != EEXIST) {
-        return false;
-    }
-    if (::lstat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
-        return false;
-    }
-    return true;
 }
 
 #ifdef VOICE_LITERT_SDK_VERSION
@@ -253,11 +240,11 @@ bool ensure_writable_compile_cache_dir(
     const size_t slash = resolved.rfind('/');
     if (slash != std::string::npos && slash > 0) {
         const std::string parent = resolved.substr(0, slash);
-        if (!ensure_single_non_symlink_dir(parent)) {
+        if (!voice_litert::ensure_single_non_symlink_dir(parent)) {
             return false;
         }
     }
-    if (!ensure_single_non_symlink_dir(resolved)) {
+    if (!voice_litert::ensure_single_non_symlink_dir(resolved)) {
         return false;
     }
     if (::access(resolved.c_str(), W_OK | X_OK) != 0) {
@@ -605,10 +592,56 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
 
         // 2. Create LiteRT environment. Compiler cache dir MUST live outside any Android
         //    closed generation dir (`.../accel/<backend>/gen_<16hex>`) or bundle dir.
+        //    When multiple vendor dispatch/compiler plugins coexist in `runtime_dir`, isolate
+        //    the active vendor into `<app_cache_dir>/litert_vendor_dispatch/<ver>_<vendor>` via
+        //    exact symlinks so LiteRT 2.5.0 cannot lock onto the wrong vendor singleton.
+        voice_litert::NpuVendor active_vendor = voice_litert::NpuVendor::None;
+        std::string dispatch_dir = rdir;
+        std::string compiler_dir = rdir;
+        if (kind == voice_litert::TargetKind::Npu) {
+            if (check_mtk_npu_ready(rdir, nullptr)) {
+                active_vendor = voice_litert::NpuVendor::MediaTek;
+            } else if (check_google_tensor_npu_ready(rdir, nullptr)) {
+                active_vendor = voice_litert::NpuVendor::GoogleTensor;
+            }
+
+            bool has_vendor_conflict = false;
+            std::string conflict_err;
+            if (!voice_litert::inspect_runtime_dir_vendor_conflict(
+                    rdir, active_vendor, &has_vendor_conflict, &conflict_err)) {
+                return h->fail(VOICE_ACCEL_ERR_IO, "open_v3: " + conflict_err);
+            }
+            if (has_vendor_conflict) {
+                if (active_vendor == voice_litert::NpuVendor::None) {
+                    return h->fail(
+                        VOICE_ACCEL_ERR_UNSUP,
+                        "open_v3: multiple LiteRT vendor dispatch libraries present in runtime_dir "
+                        "without a recognized NPU vendor");
+                }
+                const std::string staging_dir = voice_litert::resolve_litert_vendor_dispatch_dir(
+                    cdir, cache_key_tag, active_vendor);
+                if (staging_dir.empty()) {
+                    return h->fail(
+                        VOICE_ACCEL_ERR_IO,
+                        "open_v3: cannot isolate conflicting LiteRT vendor dispatch libraries "
+                        "(cache_dir is not an Android accel/<backend>/gen_<16hex> dir or invalid cache key)");
+                }
+                {
+                    std::lock_guard<std::mutex> dispatch_lock(g_vendor_dispatch_mutex);
+                    if (!voice_litert::reconcile_vendor_library_dir(
+                            rdir, staging_dir, active_vendor, &err)) {
+                        return h->fail(VOICE_ACCEL_ERR_IO, "open_v3: " + err);
+                    }
+                }
+                dispatch_dir = staging_dir;
+                compiler_dir = staging_dir;
+            }
+        }
+
         std::string compiler_cache_dir;
         std::vector<LiteRtEnvOption> env_opts;
-        env_opts.push_back(make_str_option(kLiteRtEnvOptionTagDispatchLibraryDir, rdir.c_str()));
-        env_opts.push_back(make_str_option(kLiteRtEnvOptionTagCompilerPluginLibraryDir, rdir.c_str()));
+        env_opts.push_back(make_str_option(kLiteRtEnvOptionTagDispatchLibraryDir, dispatch_dir.c_str()));
+        env_opts.push_back(make_str_option(kLiteRtEnvOptionTagCompilerPluginLibraryDir, compiler_dir.c_str()));
         env_opts.push_back(make_str_option(kLiteRtEnvOptionTagRuntimeLibraryDir, rdir.c_str()));
         const uint32_t auto_reg_mask = voice_litert::auto_register_accelerators_mask(
             kind,
@@ -705,10 +738,8 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
                            litert_err("LiteRtSetOptionsHardwareAccelerators", st));
         }
 
-        const bool mtk_npu_ready =
-            (kind == voice_litert::TargetKind::Npu) && check_mtk_npu_ready(rdir, nullptr);
-        const char* mtk_toml =
-            voice_litert::mediatek_compile_options_toml(kind, mtk_npu_ready);
+        const char* mtk_toml = voice_litert::mediatek_compile_options_toml(
+            kind, active_vendor == voice_litert::NpuVendor::MediaTek);
         if (mtk_toml != nullptr) {
             const size_t len = std::strlen(mtk_toml) + 1u;
             void* payload = std::malloc(len);

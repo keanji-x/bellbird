@@ -522,6 +522,218 @@ int main() {
                "ev=litert_stat t_ms=2450 sg=custom delegate=gpu calls=1 run_ms=0.60 bnd_ms=0.15");
     }
 
+    // 8. Per-vendor Dispatch & CompilerPlugin isolation helpers
+    {
+        assert(std::string(voice_litert::kMtkDispatchLib) == "libLiteRtDispatch_MediaTek.so");
+        assert(std::string(voice_litert::kMtkCompilerPluginLib) == "libLiteRtCompilerPlugin_MediaTek.so");
+        assert(std::string(voice_litert::kGoogleTensorDispatchLib) == "libLiteRtDispatch_GoogleTensor.so");
+        assert(std::string(voice_litert::kGoogleTensorCompilerPluginLib) ==
+               "libLiteRtCompilerPlugin_google_tensor.so");
+
+        assert(std::string(voice_litert::vendor_slug(voice_litert::NpuVendor::MediaTek)) == "mtk");
+        assert(std::string(voice_litert::vendor_slug(voice_litert::NpuVendor::GoogleTensor)) ==
+               "google_tensor");
+        assert(std::string(voice_litert::vendor_slug(voice_litert::NpuVendor::None)).empty());
+        assert(voice_litert::vendor_dispatch_lib_name(voice_litert::NpuVendor::None) == nullptr);
+        assert(voice_litert::vendor_compiler_plugin_lib_name(voice_litert::NpuVendor::None) == nullptr);
+
+        assert(voice_litert::is_litert_vendor_plugin_filename("libLiteRtDispatch_MediaTek.so"));
+        assert(voice_litert::is_litert_vendor_plugin_filename("libLiteRtDispatch_GoogleTensor.so"));
+        assert(voice_litert::is_litert_vendor_plugin_filename("libLiteRtCompilerPlugin_MediaTek.so"));
+        assert(voice_litert::is_litert_vendor_plugin_filename("libLiteRtCompilerPlugin_google_tensor.so"));
+        assert(voice_litert::is_litert_vendor_plugin_filename("libLiteRtDispatch_Qualcomm.so"));
+        assert(!voice_litert::is_litert_vendor_plugin_filename("libLiteRt.so"));
+        assert(!voice_litert::is_litert_vendor_plugin_filename("libLiteRtClGlAccelerator.so"));
+        assert(!voice_litert::is_litert_vendor_plugin_filename("libLiteRtDispatch_MediaTek.txt"));
+        assert(!voice_litert::is_litert_vendor_plugin_filename("libLiteRtDispatch_"));
+        assert(!voice_litert::is_litert_vendor_plugin_filename(""));
+
+        // 8a. resolve_litert_vendor_dispatch_dir (sibling to litert_compile_cache)
+        const std::string gen_dir =
+            "/data/user/0/io.bellbird.tts/cache/accel/litert/gen_0123456789abcdef";
+        const std::string mtk_stage = voice_litert::resolve_litert_vendor_dispatch_dir(
+            gen_dir, "2.5.0_abcdef012345", voice_litert::NpuVendor::MediaTek);
+        assert(mtk_stage ==
+               "/data/user/0/io.bellbird.tts/cache/litert_vendor_dispatch/2.5.0_abcdef012345_mtk");
+        assert(mtk_stage.find("/accel/") == std::string::npos);
+        assert(mtk_stage.find("/litert_compile_cache/") == std::string::npos);
+        assert(voice_litert::resolve_litert_vendor_dispatch_dir(
+                   gen_dir + "/", "2.5.0_abcdef012345", voice_litert::NpuVendor::GoogleTensor) ==
+               "/data/user/0/io.bellbird.tts/cache/litert_vendor_dispatch/2.5.0_abcdef012345_google_tensor");
+        assert(voice_litert::resolve_litert_vendor_dispatch_dir(
+                   gen_dir, "2.5.0_abcdef012345", voice_litert::NpuVendor::None).empty());
+        assert(voice_litert::resolve_litert_vendor_dispatch_dir(
+                   gen_dir, "", voice_litert::NpuVendor::MediaTek).empty());
+        assert(voice_litert::resolve_litert_vendor_dispatch_dir(
+                   gen_dir, "../evil", voice_litert::NpuVendor::MediaTek).empty());
+        assert(voice_litert::resolve_litert_vendor_dispatch_dir(
+                   "/some/bundle/dir", "2.5.0_abcdef012345", voice_litert::NpuVendor::MediaTek).empty());
+        assert(voice_litert::resolve_litert_vendor_dispatch_dir(
+                   "/data/user/0/io.bellbird.tts/cache/not_accel/litert/gen_0123456789abcdef",
+                   "2.5.0_abcdef012345", voice_litert::NpuVendor::MediaTek).empty());
+        assert(voice_litert::resolve_litert_vendor_dispatch_dir(
+                   "/data/user/0/io.bellbird.tts/cache/accel/litert/gen_nothex",
+                   "2.5.0_abcdef012345", voice_litert::NpuVendor::MediaTek).empty());
+
+        const std::string iso_base =
+            (env_tmp != nullptr && env_tmp[0] != '\0')
+                ? std::string(env_tmp)
+                : std::string("/mnt/data2/kenji/tmp/trk_5c2610a6ad7c4927812a41d2801d6590");
+        const std::string iso_root =
+            voice_qnn::join_path_simple(iso_base, "voice_litert_iso_test_" + std::to_string(::getpid()));
+        std::filesystem::remove_all(iso_root);
+        assert(::mkdir(iso_root.c_str(), 0700) == 0);
+
+        // 8b. inspect_runtime_dir_vendor_conflict
+        const std::string rdir_mtk_only = voice_qnn::join_path_simple(iso_root, "rt_mtk_only");
+        assert(::mkdir(rdir_mtk_only.c_str(), 0700) == 0);
+        write_file(voice_qnn::join_path_simple(rdir_mtk_only, "libLiteRt.so"), "core");
+        write_file(voice_qnn::join_path_simple(rdir_mtk_only, "libLiteRtClGlAccelerator.so"), "gpu");
+        write_file(voice_qnn::join_path_simple(rdir_mtk_only, voice_litert::kMtkDispatchLib), "mtk-d");
+        write_file(voice_qnn::join_path_simple(rdir_mtk_only, voice_litert::kMtkCompilerPluginLib), "mtk-c");
+
+        bool has_conflict = true;
+        std::string iso_err;
+        assert(!voice_litert::inspect_runtime_dir_vendor_conflict(
+            voice_qnn::join_path_simple(iso_root, "missing_rt"),
+            voice_litert::NpuVendor::MediaTek, &has_conflict, &iso_err));
+        assert(voice_litert::inspect_runtime_dir_vendor_conflict(
+            rdir_mtk_only, voice_litert::NpuVendor::MediaTek, &has_conflict, &iso_err));
+        assert(!has_conflict);
+        assert(voice_litert::inspect_runtime_dir_vendor_conflict(
+            rdir_mtk_only, voice_litert::NpuVendor::None, &has_conflict, &iso_err));
+        assert(!has_conflict);
+        assert(voice_litert::inspect_runtime_dir_vendor_conflict(
+            rdir_mtk_only, voice_litert::NpuVendor::GoogleTensor, &has_conflict, &iso_err));
+        assert(has_conflict);
+
+        // Dual MTK + GoogleTensor runtime dir
+        const std::string rdir_dual = voice_qnn::join_path_simple(iso_root, "rt_dual");
+        assert(::mkdir(rdir_dual.c_str(), 0700) == 0);
+        write_file(voice_qnn::join_path_simple(rdir_dual, "libLiteRt.so"), "core");
+        write_file(voice_qnn::join_path_simple(rdir_dual, voice_litert::kMtkDispatchLib), "mtk-d");
+        write_file(voice_qnn::join_path_simple(rdir_dual, voice_litert::kMtkCompilerPluginLib), "mtk-c");
+        write_file(voice_qnn::join_path_simple(rdir_dual, voice_litert::kGoogleTensorDispatchLib), "gt-d");
+        write_file(voice_qnn::join_path_simple(rdir_dual, voice_litert::kGoogleTensorCompilerPluginLib), "gt-c");
+
+        assert(voice_litert::inspect_runtime_dir_vendor_conflict(
+            rdir_dual, voice_litert::NpuVendor::MediaTek, &has_conflict, &iso_err));
+        assert(has_conflict);
+        assert(voice_litert::inspect_runtime_dir_vendor_conflict(
+            rdir_dual, voice_litert::NpuVendor::GoogleTensor, &has_conflict, &iso_err));
+        assert(has_conflict);
+        assert(voice_litert::inspect_runtime_dir_vendor_conflict(
+            rdir_dual, voice_litert::NpuVendor::None, &has_conflict, &iso_err));
+        assert(has_conflict);
+
+        // Unknown third dispatch lib triggers conflict
+        const std::string rdir_third = voice_qnn::join_path_simple(iso_root, "rt_third");
+        assert(::mkdir(rdir_third.c_str(), 0700) == 0);
+        write_file(voice_qnn::join_path_simple(rdir_third, voice_litert::kMtkDispatchLib), "mtk-d");
+        write_file(voice_qnn::join_path_simple(rdir_third, "libLiteRtDispatch_Other.so"), "other-d");
+        assert(voice_litert::inspect_runtime_dir_vendor_conflict(
+            rdir_third, voice_litert::NpuVendor::MediaTek, &has_conflict, &iso_err));
+        assert(has_conflict);
+
+        // 8c. reconcile_vendor_library_dir
+        const std::string rdir_dual_link = voice_qnn::join_path_simple(iso_root, "rt_dual_link");
+        assert(::symlink(rdir_dual.c_str(), rdir_dual_link.c_str()) == 0);
+        const std::string real_rdir_dual = std::filesystem::canonical(rdir_dual).string();
+        const std::string staging_parent = voice_qnn::join_path_simple(iso_root, "litert_vendor_dispatch");
+        const std::string staging_mtk = voice_qnn::join_path_simple(staging_parent, "2.5.0_mtk");
+
+        assert(voice_litert::reconcile_vendor_library_dir(
+            rdir_dual_link, staging_mtk, voice_litert::NpuVendor::MediaTek, &iso_err));
+        struct stat st_parent {};
+        struct stat st_stage {};
+        assert(::lstat(staging_parent.c_str(), &st_parent) == 0 && S_ISDIR(st_parent.st_mode));
+        assert(::lstat(staging_mtk.c_str(), &st_stage) == 0 && S_ISDIR(st_stage.st_mode));
+
+        auto read_link_eq = [](const std::string& p, const std::string& expected_target) {
+            struct stat st {};
+            assert(::lstat(p.c_str(), &st) == 0 && S_ISLNK(st.st_mode));
+            std::string actual;
+            assert(voice_litert::read_symlink_target(p, st.st_size, &actual));
+            assert(actual == expected_target);
+        };
+        const std::string staged_mtk_d =
+            voice_qnn::join_path_simple(staging_mtk, voice_litert::kMtkDispatchLib);
+        const std::string staged_mtk_c =
+            voice_qnn::join_path_simple(staging_mtk, voice_litert::kMtkCompilerPluginLib);
+        read_link_eq(staged_mtk_d, voice_qnn::join_path_simple(real_rdir_dual, voice_litert::kMtkDispatchLib));
+        read_link_eq(staged_mtk_c, voice_qnn::join_path_simple(real_rdir_dual, voice_litert::kMtkCompilerPluginLib));
+        assert(::lstat(voice_qnn::join_path_simple(staging_mtk, voice_litert::kGoogleTensorDispatchLib).c_str(), &st_stage) != 0);
+
+        // Idempotent re-run preserves existing exact symlinks
+        struct stat st_before {};
+        assert(::lstat(staged_mtk_d.c_str(), &st_before) == 0);
+        assert(voice_litert::reconcile_vendor_library_dir(
+            rdir_dual, staging_mtk, voice_litert::NpuVendor::MediaTek, &iso_err));
+        struct stat st_after {};
+        assert(::lstat(staged_mtk_d.c_str(), &st_after) == 0);
+        assert(st_before.st_ino == st_after.st_ino);
+
+        // Purges stale opposite-vendor symlink, unexpected regular file, and fixes mismatched symlink
+        const std::string stale_gt =
+            voice_qnn::join_path_simple(staging_mtk, voice_litert::kGoogleTensorDispatchLib);
+        assert(::symlink("/nonexistent/wrong.so", stale_gt.c_str()) == 0);
+        const std::string stale_reg = voice_qnn::join_path_simple(staging_mtk, "unexpected.so");
+        write_file(stale_reg, "stale");
+        assert(::unlink(staged_mtk_d.c_str()) == 0);
+        assert(::symlink("/nonexistent/other.so", staged_mtk_d.c_str()) == 0);
+
+        assert(voice_litert::reconcile_vendor_library_dir(
+            rdir_dual, staging_mtk, voice_litert::NpuVendor::MediaTek, &iso_err));
+        assert(::lstat(stale_gt.c_str(), &st_stage) != 0);
+        assert(::lstat(stale_reg.c_str(), &st_stage) != 0);
+        read_link_eq(staged_mtk_d, voice_qnn::join_path_simple(real_rdir_dual, voice_litert::kMtkDispatchLib));
+        read_link_eq(staged_mtk_c, voice_qnn::join_path_simple(real_rdir_dual, voice_litert::kMtkCompilerPluginLib));
+
+        // Optional compiler plugin removed from runtime_dir -> stale compiler symlink purged
+        const std::string rdir_mtk_no_compiler = voice_qnn::join_path_simple(iso_root, "rt_mtk_nc");
+        assert(::mkdir(rdir_mtk_no_compiler.c_str(), 0700) == 0);
+        write_file(voice_qnn::join_path_simple(rdir_mtk_no_compiler, voice_litert::kMtkDispatchLib), "mtk-d");
+        const std::string real_rdir_nc = std::filesystem::canonical(rdir_mtk_no_compiler).string();
+        assert(voice_litert::reconcile_vendor_library_dir(
+            rdir_mtk_no_compiler, staging_mtk, voice_litert::NpuVendor::MediaTek, &iso_err));
+        read_link_eq(staged_mtk_d, voice_qnn::join_path_simple(real_rdir_nc, voice_litert::kMtkDispatchLib));
+        assert(::lstat(staged_mtk_c.c_str(), &st_stage) != 0);
+
+        // Fails closed on unexpected subdirectory inside staging_dir
+        const std::string bad_subdir = voice_qnn::join_path_simple(staging_mtk, "nested");
+        assert(::mkdir(bad_subdir.c_str(), 0700) == 0);
+        assert(!voice_litert::reconcile_vendor_library_dir(
+            rdir_dual, staging_mtk, voice_litert::NpuVendor::MediaTek, &iso_err));
+        assert(::rmdir(bad_subdir.c_str()) == 0);
+
+        // Fails closed on symlinked staging dir
+        const std::string sym_target = voice_qnn::join_path_simple(iso_root, "sym_target_dir");
+        assert(::mkdir(sym_target.c_str(), 0700) == 0);
+        const std::string sym_stage = voice_qnn::join_path_simple(staging_parent, "sym_stage");
+        assert(::symlink(sym_target.c_str(), sym_stage.c_str()) == 0);
+        assert(!voice_litert::reconcile_vendor_library_dir(
+            rdir_dual, sym_stage, voice_litert::NpuVendor::MediaTek, &iso_err));
+
+        // Fails closed on symlinked parent dir
+        const std::string sym_parent = voice_qnn::join_path_simple(iso_root, "sym_parent");
+        assert(::symlink(sym_target.c_str(), sym_parent.c_str()) == 0);
+        assert(!voice_litert::reconcile_vendor_library_dir(
+            rdir_dual,
+            voice_qnn::join_path_simple(sym_parent, "2.5.0_mtk"),
+            voice_litert::NpuVendor::MediaTek,
+            &iso_err));
+
+        // Fails closed when required dispatch lib is missing or active_vendor is None
+        const std::string rdir_empty = voice_qnn::join_path_simple(iso_root, "rt_empty");
+        assert(::mkdir(rdir_empty.c_str(), 0700) == 0);
+        assert(!voice_litert::reconcile_vendor_library_dir(
+            rdir_empty, staging_mtk, voice_litert::NpuVendor::MediaTek, &iso_err));
+        assert(!voice_litert::reconcile_vendor_library_dir(
+            rdir_dual, staging_mtk, voice_litert::NpuVendor::None, &iso_err));
+
+        std::filesystem::remove_all(iso_root);
+    }
+
     ::unlink(ext_file.c_str());
     std::filesystem::remove_all(tmp);
 
