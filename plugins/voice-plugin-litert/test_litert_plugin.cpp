@@ -86,6 +86,38 @@ int main() {
                    voice_litert::TargetKind::Unsupported, kNpu, kGpu, kCpu) == 0u);
     }
 
+    // 1c. MediaTek opaque option disables NeuronCompilation_getSupportedOperations by default
+    {
+        assert(std::string(voice_litert::kMediatekOpaqueOptionsId) == "mediatek");
+        assert(std::string(voice_litert::kMediatekDisableGetSupportedOpsToml) ==
+               "use_get_supported_operations = false\n");
+
+        assert(voice_litert::should_disable_mtk_get_supported_ops(nullptr));
+        assert(voice_litert::should_disable_mtk_get_supported_ops(""));
+        assert(voice_litert::should_disable_mtk_get_supported_ops("0"));
+        assert(voice_litert::should_disable_mtk_get_supported_ops("true"));
+        assert(voice_litert::should_disable_mtk_get_supported_ops("false"));
+        assert(!voice_litert::should_disable_mtk_get_supported_ops("1"));
+
+        const char* expected_toml = "use_get_supported_operations = false\n";
+        assert(std::string(voice_litert::mediatek_compile_options_toml(
+                   voice_litert::TargetKind::Npu, true, nullptr)) == expected_toml);
+        assert(std::string(voice_litert::mediatek_compile_options_toml(
+                   voice_litert::TargetKind::Npu, true, "0")) == expected_toml);
+        assert(voice_litert::mediatek_compile_options_toml(
+                   voice_litert::TargetKind::Npu, true, "1") == nullptr);
+        assert(voice_litert::mediatek_compile_options_toml(
+                   voice_litert::TargetKind::Npu, false, nullptr) == nullptr);
+        assert(voice_litert::mediatek_compile_options_toml(
+                   voice_litert::TargetKind::Gpu, true, nullptr) == nullptr);
+        assert(voice_litert::mediatek_compile_options_toml(
+                   voice_litert::TargetKind::Cpu, true, nullptr) == nullptr);
+        assert(voice_litert::mediatek_compile_options_toml(
+                   voice_litert::TargetKind::AutoSelfProbe, true, nullptr) == nullptr);
+        assert(voice_litert::mediatek_compile_options_toml(
+                   voice_litert::TargetKind::Unsupported, true, nullptr) == nullptr);
+    }
+
     // 2. Finiteness checks
     {
         const float ok[3] = {0.0f, -1.5f, 42.25f};
