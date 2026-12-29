@@ -28,6 +28,9 @@ inline constexpr char kBackendId[] = "litert";
 inline constexpr char kTargetNpu[] = "litert:npu";
 inline constexpr char kTargetGpu[] = "litert:gpu";
 inline constexpr char kTargetCpu[] = "litert:cpu";
+inline constexpr char kMediatekOpaqueOptionsId[] = "mediatek";
+inline constexpr char kMediatekDisableGetSupportedOpsToml[] =
+    "use_get_supported_operations = false\n";
 
 inline constexpr const char* kMtkNeuronAdapterCandidates[] = {
     "libneuronusdk_adapter.mtk.so",
@@ -96,6 +99,18 @@ inline constexpr uint32_t auto_register_accelerators_mask(
             return 0u;
     }
     return 0u;
+}
+
+// Disable MediaTek `NeuronCompilation_getSupportedOperations` to avoid a
+// NULL-dereference SIGSEGV observed on Dimensity 9400 / Android 16 (LiteRT 2.5.0).
+inline const char* mediatek_compile_options_toml(
+    TargetKind kind,
+    bool       mtk_npu_ready
+) noexcept {
+    if (kind == TargetKind::Npu && mtk_npu_ready) {
+        return kMediatekDisableGetSupportedOpsToml;
+    }
+    return nullptr;
 }
 
 inline bool is_safe_subgraph_id(const std::string& id) {

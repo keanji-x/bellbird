@@ -19,6 +19,7 @@
 #include "litert/c/litert_environment_options.h"
 #include "litert/c/litert_model.h"
 #include "litert/c/litert_model_types.h"
+#include "litert/c/litert_opaque_options.h"
 #include "litert/c/litert_options.h"
 #include "litert/c/litert_tensor_buffer.h"
 #include "litert/c/litert_tensor_buffer_requirements.h"
@@ -401,6 +402,10 @@ bool create_io_buffer(
     return true;
 }
 
+void free_opaque_payload(void* p) {
+    std::free(p);
+}
+
 LiteRtEnvOption make_str_option(LiteRtEnvOptionTag tag, const char* value) {
     LiteRtEnvOption opt{};
     opt.tag = tag;
@@ -698,6 +703,34 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         if (st != kLiteRtStatusOk) {
             return h->fail(VOICE_ACCEL_ERR_RUNTIME,
                            litert_err("LiteRtSetOptionsHardwareAccelerators", st));
+        }
+
+        const bool mtk_npu_ready =
+            (kind == voice_litert::TargetKind::Npu) && check_mtk_npu_ready(rdir, nullptr);
+        const char* mtk_toml =
+            voice_litert::mediatek_compile_options_toml(kind, mtk_npu_ready);
+        if (mtk_toml != nullptr) {
+            const size_t len = std::strlen(mtk_toml) + 1u;
+            void* payload = std::malloc(len);
+            if (payload == nullptr) {
+                return h->fail(VOICE_ACCEL_ERR_RUNTIME,
+                               "open_v3: failed to allocate MediaTek opaque options payload");
+            }
+            std::memcpy(payload, mtk_toml, len);
+            LiteRtOpaqueOptions opaque = nullptr;
+            st = LiteRtCreateOpaqueOptions(
+                voice_litert::kMediatekOpaqueOptionsId, payload, &free_opaque_payload, &opaque);
+            if (st != kLiteRtStatusOk || opaque == nullptr) {
+                std::free(payload);
+                return h->fail(VOICE_ACCEL_ERR_RUNTIME,
+                               litert_err("LiteRtCreateOpaqueOptions", st));
+            }
+            st = LiteRtAddOpaqueOptions(opts.get(), opaque);
+            if (st != kLiteRtStatusOk) {
+                LiteRtDestroyOpaqueOptions(opaque);
+                return h->fail(VOICE_ACCEL_ERR_RUNTIME,
+                               litert_err("LiteRtAddOpaqueOptions", st));
+            }
         }
 
         {

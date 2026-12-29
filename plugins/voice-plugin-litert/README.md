@@ -41,6 +41,10 @@ LITERT_ROOT=/path/to/litert-sdk \
 | `litert:gpu` | `kLiteRtHwAcceleratorGpu` | Fails closed unless `LiteRtCompiledModelIsNonCpuFullyAccelerated()` returns `true`. |
 | `litert:cpu` | `kLiteRtHwAcceleratorCpu` | **Host-only** when `VOICE_LITERT_ALLOW_CPU=1`; unconditionally rejected on Android (`#ifdef __ANDROID__`). |
 
+On MediaTek NPU targets, `use_get_supported_operations = false` is passed via the `"mediatek"`
+opaque option to avoid a `NeuronCompilation_getSupportedOperations` NULL-dereference
+SIGSEGV on Dimensity 9400 / Android 16.
+
 ## Unit Tests
 
 ```bash
