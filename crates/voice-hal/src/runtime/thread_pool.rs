@@ -57,12 +57,6 @@ pub fn current_thread_qos() -> ThreadQosClass {
     CURRENT_THREAD_QOS.get()
 }
 
-/// Update the calling thread's logical [`ThreadQosClass`] (used by pool workers).
-#[inline]
-pub(crate) fn set_logical_thread_qos(qos: ThreadQosClass) {
-    CURRENT_THREAD_QOS.set(qos);
-}
-
 #[cfg(target_vendor = "apple")]
 pub(crate) fn query_apple_thread_qos() -> Option<(libc::qos_class_t, libc::c_int)> {
     let mut cur_qos = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
@@ -75,9 +69,37 @@ pub(crate) fn query_apple_thread_qos() -> Option<(libc::qos_class_t, libc::c_int
 }
 
 #[cfg(target_vendor = "apple")]
-pub(crate) fn restore_apple_thread_qos(qos: libc::qos_class_t, rel_prio: libc::c_int) -> bool {
+fn restore_apple_thread_qos(qos: libc::qos_class_t, rel_prio: libc::c_int) -> bool {
     // SAFETY: restores a previously queried XNU QoS class and relative priority on self.
     unsafe { libc::pthread_set_qos_class_self_np(qos, rel_prio) == 0 }
+}
+
+/// Core save/mutate helper shared by `scoped_thread_qos` and unit tests.
+/// Never calls `set_native` when `query_native` fails to capture a baseline snapshot.
+#[inline]
+#[cfg(any(target_vendor = "apple", test))]
+fn enter_scoped_qos<Q: Copy>(
+    qos: ThreadQosClass,
+    query_native: impl FnOnce() -> Option<Q>,
+    set_native: impl FnOnce(ThreadQosClass) -> bool,
+) -> (ThreadQosClass, Option<Q>) {
+    let prev_qos = CURRENT_THREAD_QOS.replace(qos);
+    let prev_native = query_native().and_then(|orig| set_native(qos).then_some(orig));
+    (prev_qos, prev_native)
+}
+
+/// Core restore helper matching [`enter_scoped_qos`].
+#[inline]
+#[cfg(any(target_vendor = "apple", test))]
+fn exit_scoped_qos<Q: Copy>(
+    prev_qos: ThreadQosClass,
+    prev_native: Option<Q>,
+    restore_native: impl FnOnce(Q),
+) {
+    CURRENT_THREAD_QOS.set(prev_qos);
+    if let Some(orig) = prev_native {
+        restore_native(orig);
+    }
 }
 
 /// RAII guard restoring the calling thread's logical (and on Apple, native XNU) QoS class on drop.
@@ -91,29 +113,31 @@ pub struct ScopedThreadQosGuard {
 
 impl Drop for ScopedThreadQosGuard {
     fn drop(&mut self) {
-        CURRENT_THREAD_QOS.set(self.prev_qos);
         #[cfg(target_vendor = "apple")]
-        if let Some((prev_qos, prev_rel)) = self.prev_native {
+        exit_scoped_qos(self.prev_qos, self.prev_native, |(prev_qos, prev_rel)| {
             let _ = restore_apple_thread_qos(prev_qos, prev_rel);
-        }
+        });
+        #[cfg(not(target_vendor = "apple"))]
+        CURRENT_THREAD_QOS.set(self.prev_qos);
     }
 }
 
 /// Temporarily set the calling thread's logical QoS class (and native XNU QoS on Apple)
 /// until the returned [`ScopedThreadQosGuard`] is dropped.
 pub fn scoped_thread_qos(qos: ThreadQosClass) -> ScopedThreadQosGuard {
-    let prev_qos = CURRENT_THREAD_QOS.replace(qos);
     #[cfg(target_vendor = "apple")]
-    let prev_native = query_apple_thread_qos().and_then(|(cur_qos, cur_rel)| {
-        let target = match qos {
-            ThreadQosClass::Foreground => libc::qos_class_t::QOS_CLASS_USER_INITIATED,
-            ThreadQosClass::Utility => libc::qos_class_t::QOS_CLASS_UTILITY,
-            ThreadQosClass::Background => libc::qos_class_t::QOS_CLASS_BACKGROUND,
-        };
-        // SAFETY: `pthread_set_qos_class_self_np` applies a scheduling hint to the calling thread.
-        let ok = unsafe { libc::pthread_set_qos_class_self_np(target, 0) == 0 };
-        ok.then_some((cur_qos, cur_rel))
-    });
+    let (prev_qos, prev_native) =
+        enter_scoped_qos(qos, query_apple_thread_qos, |target_qos| {
+            let target = match target_qos {
+                ThreadQosClass::Foreground => libc::qos_class_t::QOS_CLASS_USER_INITIATED,
+                ThreadQosClass::Utility => libc::qos_class_t::QOS_CLASS_UTILITY,
+                ThreadQosClass::Background => libc::qos_class_t::QOS_CLASS_BACKGROUND,
+            };
+            // SAFETY: `pthread_set_qos_class_self_np` applies a scheduling hint to self.
+            unsafe { libc::pthread_set_qos_class_self_np(target, 0) == 0 }
+        });
+    #[cfg(not(target_vendor = "apple"))]
+    let prev_qos = CURRENT_THREAD_QOS.replace(qos);
     ScopedThreadQosGuard {
         prev_qos,
         #[cfg(target_vendor = "apple")]
@@ -248,6 +272,8 @@ pub fn current_thread_affinity() -> Vec<usize> {
 }
 
 type JobFn = unsafe fn(*const (), usize, usize);
+#[cfg(test)]
+type PostRestoreHook = dyn Fn(usize, ThreadQosClass) + Send + Sync;
 
 #[repr(align(64))]
 struct CachePadded<T>(T);
@@ -290,9 +316,7 @@ struct SharedPool {
     /// Active caller QoS class (`ThreadQosClass as u8`) propagated to background workers per epoch.
     active_qos: AtomicU8,
     #[cfg(test)]
-    last_worker_qos: AtomicU8,
-    #[cfg(test)]
-    worker_qos_transitions: AtomicUsize,
+    post_restore_hook: Mutex<Option<Arc<PostRestoreHook>>>,
     /// Dynamic cap on active workers per `parallel_for` (0 or >= total = uncapped).
     max_active_workers: AtomicUsize,
     /// Number of physical CPUs in the current cooperative `affinity_mask`.
@@ -362,6 +386,27 @@ impl Drop for WorkerDoneGuard<'_> {
     #[inline]
     fn drop(&mut self) {
         self.0.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+struct PostRestoreProbe<'a> {
+    shared: &'a SharedPool,
+    worker_id: usize,
+}
+
+#[cfg(test)]
+impl Drop for PostRestoreProbe<'_> {
+    fn drop(&mut self) {
+        let hook = self
+            .shared
+            .post_restore_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(f) = hook {
+            f(self.worker_id, current_thread_qos());
+        }
     }
 }
 
@@ -531,9 +576,7 @@ impl ClusterThreadPool {
             spin_iters: AtomicUsize::new(spin_iters),
             active_qos: AtomicU8::new(ThreadQosClass::Foreground as u8),
             #[cfg(test)]
-            last_worker_qos: AtomicU8::new(ThreadQosClass::Foreground as u8),
-            #[cfg(test)]
-            worker_qos_transitions: AtomicUsize::new(0),
+            post_restore_hook: Mutex::new(None),
             max_active_workers: AtomicUsize::new(core_ids.len()),
             mask_core_count: AtomicUsize::new(mask_len),
             affinity_mask: Mutex::new(affinity_mask),
@@ -944,30 +987,23 @@ fn compute_slice(
 }
 
 #[cfg(target_vendor = "apple")]
-pub(crate) fn apply_apple_worker_qos(role: ClusterRole, qos: ThreadQosClass) -> bool {
-    let target = match qos {
-        ThreadQosClass::Foreground => match role {
-            ClusterRole::PrimeBurst | ClusterRole::AllNonLittle => {
-                libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE
-            }
-            ClusterRole::PerfSteady | ClusterRole::VocoderAsync => {
-                libc::qos_class_t::QOS_CLASS_USER_INITIATED
-            }
-        },
-        ThreadQosClass::Utility => libc::qos_class_t::QOS_CLASS_UTILITY,
-        ThreadQosClass::Background => libc::qos_class_t::QOS_CLASS_BACKGROUND,
+fn apply_apple_worker_qos(role: ClusterRole) {
+    let target = match role {
+        ClusterRole::PrimeBurst | ClusterRole::AllNonLittle => {
+            libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE
+        }
+        ClusterRole::PerfSteady | ClusterRole::VocoderAsync => {
+            libc::qos_class_t::QOS_CLASS_USER_INITIATED
+        }
     };
     // SAFETY: `pthread_set_qos_class_self_np` applies a scheduling hint to the calling thread.
-    // Never log or panic here because callers may run on persistent worker loops.
-    unsafe { libc::pthread_set_qos_class_self_np(target, 0) == 0 }
+    // Never log or panic here because callers run on persistent worker loops.
+    let _ = unsafe { libc::pthread_set_qos_class_self_np(target, 0) };
 }
 
 fn worker_loop(worker_id: usize, _core_id: usize, shared: Arc<SharedPool>) {
     #[cfg(target_vendor = "apple")]
-    let mut applied_qos =
-        apply_apple_worker_qos(shared.role, ThreadQosClass::Foreground).then_some(ThreadQosClass::Foreground);
-    #[cfg(not(target_vendor = "apple"))]
-    let mut applied_qos = Some(ThreadQosClass::Foreground);
+    apply_apple_worker_qos(shared.role);
     let mut applied_mask_epoch = shared.mask_epoch.load(Ordering::Acquire);
     {
         let mask = shared
@@ -1066,25 +1102,16 @@ fn worker_loop(worker_id: usize, _core_id: usize, shared: Arc<SharedPool>) {
 
         seen_epoch = obs_epoch;
         let _done_guard = WorkerDoneGuard(&shared.done_count.0);
-
+        // Drop order (reverse): `_qos_guard` restores TLS + Apple native QoS first,
+        // `_post_restore_probe` observes the restored state, and `_done_guard` publishes completion.
+        #[cfg(test)]
+        let _post_restore_probe = PostRestoreProbe {
+            shared: &shared,
+            worker_id,
+        };
         let desired_qos = ThreadQosClass::from_u8(shared.active_qos.load(Ordering::Acquire));
-        set_logical_thread_qos(desired_qos);
-        if applied_qos != Some(desired_qos) {
-            #[cfg(target_vendor = "apple")]
-            let ok = apply_apple_worker_qos(shared.role, desired_qos);
-            #[cfg(not(target_vendor = "apple"))]
-            let ok = true;
-            if ok {
-                applied_qos = Some(desired_qos);
-                #[cfg(test)]
-                {
-                    shared
-                        .last_worker_qos
-                        .store(desired_qos as u8, Ordering::Release);
-                    shared.worker_qos_transitions.fetch_add(1, Ordering::Release);
-                }
-            }
-        }
+        let _qos_guard =
+            (desired_qos != ThreadQosClass::Foreground).then(|| scoped_thread_qos(desired_qos));
 
         // Safety: `dispatch_state` Acquire/SeqCst load synchronizes-with caller's SeqCst store after writing `job`.
         // Caller stays blocked in `EpochWaitGuard` until all `obs_active - 1` active workers drop `_done_guard`.

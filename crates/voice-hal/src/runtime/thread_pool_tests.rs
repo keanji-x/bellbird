@@ -531,8 +531,77 @@ fn scoped_thread_qos_nests_and_recovers_on_panic() {
 }
 
 #[test]
-fn cluster_pool_propagates_qos_and_parks_without_spinning_in_background() {
+fn scoped_thread_qos_baseline_query_failure_skips_native_mutation_and_restores_tls() {
+    assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
+
+    // 1. Baseline query fails: set_native and restore_native MUST NOT run; TLS still restores.
+    let mut set_calls = 0usize;
+    let mut restore_calls = 0usize;
+    let (prev, native) = enter_scoped_qos(
+        ThreadQosClass::Utility,
+        || None::<(u32, i32)>,
+        |_| {
+            set_calls += 1;
+            true
+        },
+    );
+    assert_eq!(current_thread_qos(), ThreadQosClass::Utility);
+    assert_eq!(set_calls, 0);
+    assert_eq!(native, None);
+    exit_scoped_qos(prev, native, |_| restore_calls += 1);
+    assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
+    assert_eq!(restore_calls, 0);
+
+    // 2. Baseline query succeeds but set_native fails: restore_native skipped; TLS still restores.
+    let mut set_calls_2 = 0usize;
+    let mut restore_calls_2 = 0usize;
+    let (prev2, native2) = enter_scoped_qos(
+        ThreadQosClass::Background,
+        || Some((0x15u32, -3i32)),
+        |_| {
+            set_calls_2 += 1;
+            false
+        },
+    );
+    assert_eq!(current_thread_qos(), ThreadQosClass::Background);
+    assert_eq!(set_calls_2, 1);
+    assert_eq!(native2, None);
+    exit_scoped_qos(prev2, native2, |_| restore_calls_2 += 1);
+    assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
+    assert_eq!(restore_calls_2, 0);
+
+    // 3. Baseline query and set_native both succeed: exact baseline passed to restore_native.
+    let mut restored = Vec::new();
+    let (prev3, native3) = enter_scoped_qos(
+        ThreadQosClass::Utility,
+        || Some((0x15u32, -3i32)),
+        |qos| qos == ThreadQosClass::Utility,
+    );
+    assert_eq!(current_thread_qos(), ThreadQosClass::Utility);
+    assert_eq!(native3, Some((0x15u32, -3i32)));
+    exit_scoped_qos(prev3, native3, |orig| restored.push(orig));
+    assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
+    assert_eq!(restored, vec![(0x15u32, -3i32)]);
+}
+
+#[test]
+fn cluster_pool_restores_qos_before_completion_on_normal_and_panic() {
     use std::sync::Barrier;
+
+    let install_hook = |p: &ClusterThreadPool| {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let log_cb = Arc::clone(&log);
+        *p.shared
+            .post_restore_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move |worker_id, qos| {
+            log_cb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((worker_id, qos));
+        }));
+        log
+    };
 
     // Use a huge spin budget so Apple background zero-spin parking is genuinely exercised.
     let pool = ClusterThreadPool::with_cores_and_spin(
@@ -541,14 +610,10 @@ fn cluster_pool_propagates_qos_and_parks_without_spinning_in_background() {
         50_000_000,
     );
     assert_eq!(pool.num_threads(), 4);
-    assert_eq!(
-        ThreadQosClass::from_u8(pool.shared.active_qos.load(Ordering::Acquire)),
-        ThreadQosClass::Foreground
-    );
-    assert_eq!(pool.shared.worker_qos_transitions.load(Ordering::Acquire), 0);
 
-    // 1. Utility dispatch: Barrier(4) guarantees caller + all 3 workers participate.
-    //    No assert!/expect() before barrier.wait() so a failure can never deadlock.
+    // 1. Utility dispatch: NO follow-up foreground dispatch; hook observes restored Foreground
+    //    strictly after _qos_guard drops and before WorkerDoneGuard publishes completion.
+    let post_util = install_hook(&pool);
     {
         let _u = scoped_thread_qos(ThreadQosClass::Utility);
         let barrier = Barrier::new(4);
@@ -564,15 +629,16 @@ fn cluster_pool_propagates_qos_and_parks_without_spinning_in_background() {
             vec![(1, ThreadQosClass::Utility); 4]
         );
     }
+    let mut util_restored = post_util.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    util_restored.sort_by_key(|&(wid, _)| wid);
     assert_eq!(
-        ThreadQosClass::from_u8(pool.shared.active_qos.load(Ordering::Acquire)),
-        ThreadQosClass::Utility
+        util_restored,
+        vec![
+            (1, ThreadQosClass::Foreground),
+            (2, ThreadQosClass::Foreground),
+            (3, ThreadQosClass::Foreground),
+        ]
     );
-    assert_eq!(
-        ThreadQosClass::from_u8(pool.shared.last_worker_qos.load(Ordering::Acquire)),
-        ThreadQosClass::Utility
-    );
-    assert_eq!(pool.shared.worker_qos_transitions.load(Ordering::Acquire), 3);
 
     // On Apple, non-Foreground workers skip the 50M spin loop and park promptly at 0% CPU.
     // On Linux/Android, spin behavior is intentionally unchanged from `main`.
@@ -591,7 +657,8 @@ fn cluster_pool_propagates_qos_and_parks_without_spinning_in_background() {
         );
     }
 
-    // 2. Background dispatch: all 4 threads observe Background.
+    // 2. Background dispatch: NO follow-up foreground dispatch.
+    let post_bg = install_hook(&pool);
     {
         let _b = scoped_thread_qos(ThreadQosClass::Background);
         let barrier = Barrier::new(4);
@@ -607,35 +674,38 @@ fn cluster_pool_propagates_qos_and_parks_without_spinning_in_background() {
             vec![(1, ThreadQosClass::Background); 4]
         );
     }
+    let mut bg_restored = post_bg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    bg_restored.sort_by_key(|&(wid, _)| wid);
     assert_eq!(
-        ThreadQosClass::from_u8(pool.shared.last_worker_qos.load(Ordering::Acquire)),
-        ThreadQosClass::Background
+        bg_restored,
+        vec![
+            (1, ThreadQosClass::Foreground),
+            (2, ThreadQosClass::Foreground),
+            (3, ThreadQosClass::Foreground),
+        ]
     );
-    assert_eq!(pool.shared.worker_qos_transitions.load(Ordering::Acquire), 6);
 
-    // 3. Subsequent foreground dispatch restores all workers to Foreground (logical + tracker).
-    let fg_barrier = Barrier::new(4);
-    let fg_obs = Mutex::new(Vec::new());
-    pool.parallel_for(4, 1, |start, end| {
-        fg_obs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((end - start, current_thread_qos()));
-        fg_barrier.wait();
-    });
+    // 3. Panic inside worker task: worker restores Foreground strictly before WorkerDoneGuard drops.
+    let panic_pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1]);
+    assert_eq!(panic_pool.num_threads(), 2);
+    let post_panic = install_hook(&panic_pool);
+    let caught = catch_unwind(AssertUnwindSafe(|| {
+        let _u = scoped_thread_qos(ThreadQosClass::Utility);
+        panic_pool.parallel_for(2, 1, |start, _| {
+            if start != 0 {
+                panic!("qos panic sentinel");
+            }
+        });
+    }));
     assert_eq!(
-        fg_obs.into_inner().unwrap_or_else(|e| e.into_inner()),
-        vec![(1, ThreadQosClass::Foreground); 4]
+        caught.unwrap_err().downcast_ref::<&str>(),
+        Some(&"qos panic sentinel")
     );
+    assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
     assert_eq!(
-        ThreadQosClass::from_u8(pool.shared.active_qos.load(Ordering::Acquire)),
-        ThreadQosClass::Foreground
+        post_panic.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        vec![(1, ThreadQosClass::Foreground)]
     );
-    assert_eq!(
-        ThreadQosClass::from_u8(pool.shared.last_worker_qos.load(Ordering::Acquire)),
-        ThreadQosClass::Foreground
-    );
-    assert_eq!(pool.shared.worker_qos_transitions.load(Ordering::Acquire), 9);
 }
 
 #[test]
@@ -651,6 +721,32 @@ fn nested_pool_dispatch_propagates_logical_qos_from_worker_to_inner_pool() {
     assert_eq!(inner_overlapped.num_extra_workers(), 1);
     let caller_tid = thread::current().id();
     let worker_ran_nested = AtomicBool::new(false);
+
+    // Record post-restore hook observations across outer & inner cluster pools.
+    let outer_post = Arc::new(Mutex::new(Vec::new()));
+    let outer_post_cb = Arc::clone(&outer_post);
+    *outer
+        .shared
+        .post_restore_hook
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move |wid, qos| {
+        outer_post_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((wid, qos));
+    }));
+    let inner_post = Arc::new(Mutex::new(Vec::new()));
+    let inner_post_cb = Arc::clone(&inner_post);
+    *inner_cluster
+        .shared
+        .post_restore_hook
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move |wid, qos| {
+        inner_post_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((wid, qos));
+    }));
 
     // Dispatch from a Utility caller -> outer worker -> inner_cluster & inner_overlapped.
     // All assertions run AFTER barrier joins so a failure can never deadlock.
@@ -724,92 +820,46 @@ fn nested_pool_dispatch_propagates_logical_qos_from_worker_to_inner_pool() {
             .unwrap_or_else(|e| e.into_inner()),
         Some(Some(Ok(())))
     );
-
-    // Subsequent foreground outer dispatch must restore logical Foreground on inner pools too.
-    let fg_worker_ran = AtomicBool::new(false);
-    let outer_fg_obs = Mutex::new(Vec::new());
-    let inner_cluster_fg_obs = Mutex::new(Vec::new());
-    let inner_ov_fg_obs = Mutex::new(Vec::new());
-    let inner_ov_fg_res: Mutex<Option<Option<Result<(), ()>>>> = Mutex::new(None);
-    let fg_outer_b = Barrier::new(2);
-    outer.parallel_for(2, 1, |_, _| {
-        outer_fg_obs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(current_thread_qos());
-        fg_outer_b.wait();
-        if thread::current().id() != caller_tid {
-            let inner_b = Barrier::new(2);
-            inner_cluster.parallel_for(2, 1, |_, _| {
-                inner_cluster_fg_obs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(current_thread_qos());
-                inner_b.wait();
-            });
-            let ov_b = Barrier::new(2);
-            let res: Option<Result<(), ()>> = inner_overlapped.dispatch_overlapped(
-                1,
-                &|_| {
-                    inner_ov_fg_obs
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(current_thread_qos());
-                    ov_b.wait();
-                },
-                &|| false,
-                || {
-                    inner_ov_fg_obs
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(current_thread_qos());
-                    ov_b.wait();
-                    Ok(())
-                },
-            );
-            *inner_ov_fg_res.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
-            fg_worker_ran.store(true, Ordering::Release);
-        }
-    });
-    assert!(fg_worker_ran.load(Ordering::Acquire));
+    // Both outer and inner workers restored Foreground BEFORE completion (no follow-up dispatch).
     assert_eq!(
-        outer_fg_obs.into_inner().unwrap_or_else(|e| e.into_inner()),
-        vec![ThreadQosClass::Foreground; 2]
+        outer_post.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        vec![(1, ThreadQosClass::Foreground)]
     );
     assert_eq!(
-        inner_cluster_fg_obs
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner()),
-        vec![ThreadQosClass::Foreground; 2]
-    );
-    assert_eq!(
-        inner_ov_fg_obs
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner()),
-        vec![ThreadQosClass::Foreground; 2]
-    );
-    assert_eq!(
-        inner_ov_fg_res
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner()),
-        Some(Some(Ok(())))
+        inner_post.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        vec![(1, ThreadQosClass::Foreground)]
     );
 }
 
 #[cfg(target_vendor = "apple")]
 #[test]
-fn apple_native_qos_switches_caller_and_cluster_workers_and_restores() {
+fn apple_native_qos_restores_before_completion_without_followup_dispatch() {
+    use std::collections::HashMap;
     use std::sync::Barrier;
+
+    type QosMap = HashMap<usize, Option<(libc::qos_class_t, libc::c_int)>>;
 
     let (initial_qos, initial_rel) =
         query_apple_thread_qos().expect("pthread_get_qos_class_np failed");
     let pool = ClusterThreadPool::with_cores(ClusterRole::PrimeBurst, vec![0, 1, 2, 3]);
     assert_eq!(pool.num_threads(), 4);
     let caller_tid = thread::current().id();
-    let worker_utility_obs = Mutex::new(Vec::new());
-    let worker_interactive_obs = Mutex::new(Vec::new());
 
-    // 1. Normal exit restores exact (qos_class, rel_prio) on caller and switches all 3 workers.
+    let post_restore: Arc<Mutex<QosMap>> = Arc::new(Mutex::new(HashMap::new()));
+    let post_cb = Arc::clone(&post_restore);
+    *pool
+        .shared
+        .post_restore_hook
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move |worker_id, _| {
+        post_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(worker_id, query_apple_thread_qos());
+    }));
+
+    // 1. Normal completion under Utility, NO subsequent foreground dispatch.
+    let worker_utility_obs = Mutex::new(Vec::new());
     {
         let _u = scoped_thread_qos(ThreadQosClass::Utility);
         let (q, rel) = query_apple_thread_qos().expect("pthread_get_qos_class_np failed");
@@ -839,42 +889,60 @@ fn apple_native_qos_switches_caller_and_cluster_workers_and_restores() {
         assert_eq!(wq as u32, libc::qos_class_t::QOS_CLASS_UTILITY as u32);
         assert_eq!(wrel, 0);
     }
+    let restored_map = post_restore.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(restored_map.len(), 3);
+    for wid in 1..=3 {
+        let (rq, rrel) = restored_map[&wid].expect("post-restore pthread_get_qos_class_np failed");
+        assert_eq!(
+            rq as u32,
+            libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE as u32
+        );
+        assert_eq!(rrel, 0);
+    }
 
-    // 2. Panic unwind restores exact (qos_class, rel_prio) on caller.
-    let panicked = catch_unwind(|| {
+    // 2. Panic unwind restores exact (qos_class, rel_prio) on caller AND worker pre-completion.
+    let panicked_caller = catch_unwind(|| {
         let _u = scoped_thread_qos(ThreadQosClass::Utility);
         let (q, rel) = query_apple_thread_qos().expect("pthread_get_qos_class_np failed");
         assert_eq!(q as u32, libc::qos_class_t::QOS_CLASS_UTILITY as u32);
         assert_eq!(rel, 0);
         panic!("unwind native qos guard");
     });
-    assert!(panicked.is_err());
+    assert!(panicked_caller.is_err());
     let (unwind_qos, unwind_rel) =
         query_apple_thread_qos().expect("pthread_get_qos_class_np failed");
     assert_eq!(unwind_qos as u32, initial_qos as u32);
     assert_eq!(unwind_rel, initial_rel);
 
-    // 3. Subsequent foreground dispatch restores all 3 PrimeBurst workers to USER_INTERACTIVE (rel 0).
-    let b_fg = Barrier::new(4);
-    pool.parallel_for(4, 1, |_, _| {
-        if thread::current().id() != caller_tid {
-            worker_interactive_obs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(query_apple_thread_qos());
-        }
-        b_fg.wait();
-    });
-    let interactive_samples = worker_interactive_obs
-        .into_inner()
-        .unwrap_or_else(|e| e.into_inner());
-    assert_eq!(interactive_samples.len(), 3);
-    for sample in interactive_samples {
-        let (wq, wrel) = sample.expect("pthread_get_qos_class_np failed");
-        assert_eq!(
-            wq as u32,
-            libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE as u32
-        );
-        assert_eq!(wrel, 0);
-    }
+    let panic_pool = ClusterThreadPool::with_cores(ClusterRole::PrimeBurst, vec![0, 1]);
+    assert_eq!(panic_pool.num_threads(), 2);
+    let panic_post: Arc<Mutex<QosMap>> = Arc::new(Mutex::new(HashMap::new()));
+    let panic_post_cb = Arc::clone(&panic_post);
+    *panic_pool
+        .shared
+        .post_restore_hook
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move |worker_id, _| {
+        panic_post_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(worker_id, query_apple_thread_qos());
+    }));
+    let panicked_worker = catch_unwind(AssertUnwindSafe(|| {
+        let _u = scoped_thread_qos(ThreadQosClass::Utility);
+        panic_pool.parallel_for(2, 1, |start, _| {
+            if start != 0 {
+                panic!("apple worker qos panic");
+            }
+        });
+    }));
+    assert!(panicked_worker.is_err());
+    let panic_restored = panic_post.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(panic_restored.len(), 1);
+    let (prq, prrel) = panic_restored[&1].expect("post-panic pthread_get_qos_class_np failed");
+    assert_eq!(
+        prq as u32,
+        libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE as u32
+    );
+    assert_eq!(prrel, 0);
 }
