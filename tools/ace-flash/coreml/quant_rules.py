@@ -267,21 +267,14 @@ def lint_mil_ops(ops: Sequence[str | Mapping[str, Any]]) -> list[str]:
         # Apple ANE Bug #10: M1 (H13G) mis-fuses rank-3 equal-dim transpose(0, 1)
         # (e.g. [8, 8, 256] or [16, 16, 128]) with downstream ops (-11.68 dB in LM Layer 3).
         if kind == "transpose" and isinstance(entry, Mapping):
-            shape = _normalize_int_tuple(entry.get("shape"))
-            perm = _normalize_int_tuple(entry.get("perm"))
-            if (
-                shape is not None
-                and perm is not None
-                and len(shape) == 3
-                and len(perm) == 3
-                and all(-3 <= p < 3 for p in perm)
-            ):
-                norm_perm = tuple(p % 3 for p in perm)
-                if norm_perm == (1, 0, 2) and shape[0] == shape[1] > 1:
-                    issues.append(
-                        f"{label}: banned Bug #10 rank-3 equal-dim `transpose` "
-                        f"(shape={list(shape)}, perm={list(perm)}); rewrite with pure-4D slice + distinct-dim transpose(1, 2)"
-                    )
+            shape = entry.get("shape")
+            perm = entry.get("perm")
+            if is_bug10_equal_dim_3d_transpose(shape, perm):
+                issues.append(
+                    f"{label}: banned Bug #10 rank-3 equal-dim `transpose` "
+                    f"(shape={list(_normalize_int_tuple(shape) or ())}, perm={list(_normalize_int_tuple(perm) or ())}); "
+                    f"rewrite with pure-4D slice + distinct-dim transpose(1, 2)"
+                )
 
         # Iron Rule #3c: unbounded clip overflows FLT_MAX to +Inf in FP16 MIL lowering.
         if kind in ("clip", "clamp"):
@@ -338,6 +331,35 @@ def _normalize_int_tuple(raw: Any) -> tuple[int, ...] | None:
         else:
             return None
     return tuple(out)
+
+
+def normalize_3d_perm(perm: Any) -> tuple[int, int, int] | None:
+    """Normalize a rank-3 permutation tuple (handling negative axes `-3..=2`).
+
+    Returns `None` if `perm` is not a 3-element integer sequence or has
+    out-of-range or duplicate axes.
+    """
+    raw = _normalize_int_tuple(perm)
+    if raw is None or len(raw) != 3:
+        return None
+    if not all(-3 <= p < 3 for p in raw):
+        return None
+    norm = (raw[0] % 3, raw[1] % 3, raw[2] % 3)
+    if len(set(norm)) != 3:
+        return None
+    return norm
+
+
+def is_bug10_equal_dim_3d_transpose(
+    shape: Sequence[Any] | None,
+    perm: Sequence[Any] | None,
+) -> bool:
+    """Return True if `(shape, perm)` triggers Apple ANE Bug #10 (M1 H13G equal-dim 3D transpose(0, 1))."""
+    norm_shape = _normalize_int_tuple(shape)
+    norm_perm = normalize_3d_perm(perm)
+    if norm_shape is None or len(norm_shape) != 3 or norm_perm is None:
+        return False
+    return norm_perm == (1, 0, 2) and norm_shape[0] == norm_shape[1] > 1
 
 
 def _extract_var_val(var: Any) -> Any:

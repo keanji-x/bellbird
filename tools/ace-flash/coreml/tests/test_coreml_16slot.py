@@ -2125,3 +2125,124 @@ def test_bug10_pure4d_numpy_bit_equivalence(seq_n: int):
     dq_old = dq_out.squeeze(0).squeeze(1).transpose(1, 0).reshape(seq_n, 8, 256).transpose(1, 0, 2)
     dq_new = dq_out.reshape(1, 8, 256, seq_n).squeeze(0).transpose(0, 2, 1)
     assert np.array_equal(dq_new, dq_old)
+
+
+def test_compat_gate_masks_mil_string_literals_bidirectionally(tmp_path: Path):
+    def _write_mlc(name: str, mil_text: str) -> Path:
+        mlc = tmp_path / f"{name}.mlmodelc"
+        mlc.mkdir()
+        (mlc / "model.mil").write_text(mil_text, encoding="utf-8")
+        return mlc
+
+    # (a) False-negative guard: fake const inside string literal must NOT overwrite real p0 = [1, 0, 2].
+    fn_guard = _write_mlc(
+        "fn_guard",
+        """program(1.3) {
+            func verify_8<ios18>(tensor<fp16, [8, 8, 256]> x) {
+                block b0() {
+                    tensor<int32, [3]> p0 = const()[name = string("p0"), val = tensor<int32, [3]>([1, 0, 2])];
+                    tensor<fp16, [8, 8, 256]> mid = relu(x = x)[name = string("tensor<int32, [3]> p0 = const()[val = tensor<int32, [3]>([0, 2, 1])]")];
+                    tensor<fp16, [8, 8, 256]> q_t = transpose(perm = p0, x = mid)[name = string("q_t")];
+                } -> (q_t);
+            }
+        }
+        """,
+    )
+    errs_fn = compat_gate._lint_mlmodelc_mil(fn_guard)
+    assert len(errs_fn) == 1
+    assert "Bug #10" in errs_fn[0] and "q_t" in errs_fn[0]
+
+    # Same fake const embedded in the name attribute of the real const itself (and with escaped backslash before quote).
+    fn_guard_same_stmt = _write_mlc(
+        "fn_guard_same_stmt",
+        r"""program(1.3) {
+            func verify_8<ios18>(tensor<fp16, [8, 8, 256]> x) {
+                block b0() {
+                    tensor<int32, [3]> p0 = const()[name = string("p0 = const()[val = tensor<int32, [3]>([0, 2, 1])]\\"), val = tensor<int32, [3]>([1, 0, 2])];
+                    tensor<fp16, [8, 8, 256]> q_t = transpose(perm = p0, x = x)[name = string("q_t")];
+                } -> (q_t);
+            }
+        }
+        """,
+    )
+    errs_fn_same = compat_gate._lint_mlmodelc_mil(fn_guard_same_stmt)
+    assert len(errs_fn_same) == 1
+    assert "Bug #10" in errs_fn_same[0] and "q_t" in errs_fn_same[0]
+
+    # (b) False-positive guard: fake transpose, depth_to_space, rank-5 tensor, and fake func inside
+    # double-quoted string literals (including escaped quotes \") must NOT trigger any lint error.
+    fp_guard = _write_mlc(
+        "fp_guard",
+        r"""program(1.3) {
+            func main<ios18>(tensor<fp16, [8, 8, 256]> x) {
+                block b0() {
+                    tensor<fp16, [8, 8, 256]> y = relu(x = x)[name = string("prefix \" tensor<fp16, [8, 8, 256]> y = transpose(perm = tensor<int32, [3]>([1, 0, 2]), x = a) depth_to_space(x) tensor<fp16, [1, 2, 3, 4, 5]> func fake<ios18>(x) { } \" suffix")];
+                    tensor<fp16, [8, 8, 256]> z = add(x = y, y = x)[BLOBFILE(path = string("depth_to_space(z) tensor<fp16, [1, 1, 2, 3, 4]>"))];
+                } -> (z);
+            }
+        }
+        """,
+    )
+    assert compat_gate._lint_mlmodelc_mil(fp_guard, check_rank5=True) == []
+
+
+@pytest.mark.parametrize(
+    ("shape", "perm", "expected"),
+    [
+        ([8, 8, 256], [1, 0, 2], True),
+        ([16, 16, 128], [1, -3, -1], True),
+        ([8, 8, 256], [-2, 0, 2], True),
+        ([8, 8, 256], [-2, -3, -1], True),
+        ([8, 8, 256], [0, 2, 1], False),
+        ([2, 8, 256], [1, 0, 2], False),
+        ([2, 8, 256], [1, -3, -1], False),
+        ([1, 1, 256], [1, 0, 2], False),
+        ([8, 8, 256], [4, 0, 2], False),  # out-of-range axis
+        ([8, 8, 256], [-4, 0, 2], False),  # negative out-of-range axis
+        ([8, 8, 256], [1, 1, 2], False),  # duplicate axis
+        ([8, 8, 256], [1, -2, 2], False),  # duplicate axis after mod-3 normalization
+        ([8, 8, 256], [0, 1, 2], False),  # identity perm
+    ],
+)
+def test_bug10_ssot_boundary_matrix(tmp_path: Path, shape: list[int], perm: list[int], expected: bool):
+    # 1. SSOT predicate
+    assert qr.is_bug10_equal_dim_3d_transpose(shape, perm) is expected
+
+    # 2. quant_rules.lint_mil_ops
+    issues = qr.lint_mil_ops([{"op_type": "transpose", "name": "t0", "shape": shape, "perm": perm}])
+    assert any("Bug #10" in m for m in issues) is expected
+
+    # 3. compat_gate._lint_mlmodelc_mil (inline perm & const perm)
+    shape_s = ", ".join(str(d) for d in shape)
+    perm_s = ", ".join(str(p) for p in perm)
+    mlc = tmp_path / "matrix.mlmodelc"
+    mlc.mkdir()
+    (mlc / "model.mil").write_text(
+        f"""program(1.3) {{
+            func main<ios18>(tensor<fp16, [{shape_s}]> x) {{
+                block b0() {{
+                    tensor<int32, [3]> p = const()[name = string("p"), val = tensor<int32, [3]>([{perm_s}])];
+                    tensor<fp16, [{shape_s}]> y = transpose(perm = p, x = x)[name = string("y")];
+                }} -> (y);
+            }}
+        }}
+        """,
+        encoding="utf-8",
+    )
+    errs_const = compat_gate._lint_mlmodelc_mil(mlc)
+    assert any("Bug #10" in e for e in errs_const) is expected
+
+    (mlc / "model.mil").write_text(
+        f"""program(1.3) {{
+            func main<ios18>(tensor<fp16, [{shape_s}]> x) {{
+                block b0() {{
+                    tensor<fp16, [{shape_s}]> y = transpose(x = x, perm = tensor<int32, [3]>([{perm_s}]))[name = string("y")];
+                }} -> (y);
+            }}
+        }}
+        """,
+        encoding="utf-8",
+    )
+    errs_inline = compat_gate._lint_mlmodelc_mil(mlc)
+    assert any("Bug #10" in e for e in errs_inline) is expected
+

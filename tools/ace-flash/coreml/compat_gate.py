@@ -60,6 +60,7 @@ from coreml.quant_rules import (  # noqa: E402
     SLOT16_FORBIDDEN_SUBGRAPHS,
     SLOT16_LAZY_FALLBACK_SUBGRAPHS,
     SLOT16_VOCODER_TWO_SHARD,
+    is_bug10_equal_dim_3d_transpose,
 )
 from qtts_packer.header import read_qtts_header  # noqa: E402
 
@@ -345,71 +346,80 @@ def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int] | None
     return text[open_idx + 1 : close_idx], close_idx
 
 
-def _is_inside_string(text: str, start: int, target: int) -> bool:
-    in_str = False
-    escape = False
-    for i in range(start, target):
-        ch = text[i]
-        if in_str:
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
+def _mask_mil_string_literals(text: str) -> str:
+    """Replace contents of double-quoted MIL string literals with spaces, preserving quotes & newlines."""
+    if '"' not in text:
+        return text
+    n = len(text)
+    out: list[str] = []
+    pos = 0
+    while pos < n:
+        q_start = text.find('"', pos)
+        if q_start < 0:
+            out.append(text[pos:])
+            break
+        out.append(text[pos : q_start + 1])
+        i = q_start + 1
+        while i < n:
+            ch = text[i]
+            if ch == "\\":
+                if i + 1 < n:
+                    out.append(" ")
+                    out.append("\n" if text[i + 1] == "\n" else " ")
+                    i += 2
+                else:
+                    out.append(" ")
+                    i += 1
             elif ch == '"':
-                in_str = False
-        elif ch == '"':
-            in_str = True
-    return in_str
+                out.append('"')
+                i += 1
+                break
+            elif ch == "\n":
+                out.append("\n")
+                i += 1
+            else:
+                next_q = text.find('"', i)
+                next_b = text.find("\\", i)
+                next_nl = text.find("\n", i)
+                candidates = [p for p in (next_q, next_b, next_nl) if p >= 0]
+                end = min(candidates) if candidates else n
+                out.append(" " * (end - i))
+                i = end
+        pos = i
+    return "".join(out)
 
 
-def _iter_mil_functions(text: str) -> list[tuple[str, str]]:
+def _iter_mil_functions(masked_text: str) -> list[tuple[str, str]]:
     funcs: list[tuple[str, str]] = []
     pos = 0
     while True:
-        match = _MIL_FUNC_HEADER_RE.search(text, pos)
+        match = _MIL_FUNC_HEADER_RE.search(masked_text, pos)
         if match is None:
             break
-        if _is_inside_string(text, pos, match.start()):
-            q_end = match.start()
-            escape = False
-            while q_end < len(text):
-                ch = text[q_end]
-                if escape:
-                    escape = False
-                elif ch == "\\":
-                    escape = True
-                elif ch == '"':
-                    q_end += 1
-                    break
-                q_end += 1
-            pos = q_end
-            continue
         fn_name = match.group(1)
-        extracted_params = _extract_balanced_parens(text, match.end() - 1)
+        extracted_params = _extract_balanced_parens(masked_text, match.end() - 1)
         if extracted_params is None:
             break
         _, rp_idx = extracted_params
-        brace_idx = text.find("{", rp_idx + 1)
+        brace_idx = masked_text.find("{", rp_idx + 1)
         if brace_idx < 0:
             break
-        end_idx = _find_matching_delim(text, brace_idx, "{", "}")
+        end_idx = _find_matching_delim(masked_text, brace_idx, "{", "}")
         if end_idx < 0:
             break
-        funcs.append((fn_name, text[brace_idx + 1 : end_idx]))
+        funcs.append((fn_name, masked_text[brace_idx + 1 : end_idx]))
         pos = end_idx + 1
     return funcs
 
 
-def _lint_bug10_transposes(model_name: str, text: str) -> list[str]:
+def _lint_bug10_transposes(model_name: str, masked_text: str) -> list[str]:
     errs: list[str] = []
-    for fn_name, fn_body in _iter_mil_functions(text):
+    for fn_name, fn_body in _iter_mil_functions(masked_text):
         perm_consts: dict[str, tuple[int, int, int]] = {}
         for cm in _MIL_PERM_CONST_RE.finditer(fn_body):
             perm_consts[cm.group(1)] = (int(cm.group(2)), int(cm.group(3)), int(cm.group(4)))
         for tm in _MIL_TRANSPOSE_3D_RE.finditer(fn_body):
-            d0, d1, d2 = int(tm.group(1)), int(tm.group(2)), int(tm.group(3))
-            if not (d0 == d1 > 1):
-                continue
+            shape = (int(tm.group(1)), int(tm.group(2)), int(tm.group(3)))
             out_name = tm.group(4)
             extracted_args = _extract_balanced_parens(fn_body, tm.end() - 1)
             if extracted_args is None:
@@ -423,12 +433,11 @@ def _lint_bug10_transposes(model_name: str, text: str) -> list[str]:
                 am = _MIL_PERM_ARG_RE.search(args_s)
                 if am is not None:
                     raw_perm = perm_consts.get(am.group(1))
-            if raw_perm is not None and all(-3 <= p < 3 for p in raw_perm):
-                if tuple(p % 3 for p in raw_perm) == (1, 0, 2):
-                    errs.append(
-                        f"{model_name}: function `{fn_name}` model.mil contains banned Bug #10 rank-3 equal-dim "
-                        f"`transpose` `{out_name}` (shape=[{d0}, {d1}, {d2}], perm={list(raw_perm)})"
-                    )
+            if is_bug10_equal_dim_3d_transpose(shape, raw_perm):
+                errs.append(
+                    f"{model_name}: function `{fn_name}` model.mil contains banned Bug #10 rank-3 equal-dim "
+                    f"`transpose` `{out_name}` (shape={list(shape)}, perm={list(raw_perm or ())})"
+                )
     return errs
 
 
@@ -441,12 +450,12 @@ def _lint_mlmodelc_mil(mlc_path: Path, *, check_rank5: bool = True) -> list[str]
     size = mil_path.stat().st_size
     if size == 0 or size > MAX_VOCODER_MIL_LINT_BYTES:
         return [f"{mlc_path.name}: model.mil size {size} out of bounds"]
-    text = mil_path.read_text(encoding="utf-8")
+    masked = _mask_mil_string_literals(mil_path.read_text(encoding="utf-8"))
     errs: list[str] = []
-    if "depth_to_space(" in text:
+    if "depth_to_space(" in masked:
         errs.append(f"{mlc_path.name}: model.mil contains banned `depth_to_space` op (Apple ANE Bug #9)")
     if check_rank5:
-        for match in _MIL_TENSOR_SHAPE_RE.finditer(text):
+        for match in _MIL_TENSOR_SHAPE_RE.finditer(masked):
             shape_s = match.group(1).strip()
             if not shape_s:
                 continue
@@ -456,7 +465,7 @@ def _lint_mlmodelc_mil(mlc_path: Path, *, check_rank5: bool = True) -> list[str]
                     f"{mlc_path.name}: model.mil contains banned rank-{len(dims)} tensor [{shape_s}] (must be pure 4D)"
                 )
                 break
-    errs.extend(_lint_bug10_transposes(mlc_path.name, text))
+    errs.extend(_lint_bug10_transposes(mlc_path.name, masked))
     return errs
 
 
