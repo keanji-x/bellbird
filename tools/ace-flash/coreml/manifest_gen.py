@@ -72,6 +72,16 @@ DEFAULT_ALIGN_LOOKAHEAD_MS = 700
 DEFAULT_ALIGN_BLANK_PROB = 0.20
 VALID_ALIGN_SHARDS: frozenset[str] = frozenset(f"music{i}" for i in range(6))
 
+DEFAULT_VOCODER_MODE = "two_shard"
+VALID_VOCODER_MODES: tuple[str, ...] = ("two_shard", "monolithic")
+DEFAULT_VOCODER_STRIP_STEPS = 160
+DEFAULT_VOCODER_STRIP_HALO = 16
+MIN_VOCODER_STRIP_HALO = 13
+VOCODER_TOTAL_STEPS_256 = 1024
+VOCODER_256_MONO_DIR = "vocoder_256.mlmodelc"
+VOCODER_256_FRONT_DIR = "vocoder_256_a.mlmodelc"
+VOCODER_256_TAIL_DIR = "vocoder_256_b.mlmodelc"
+
 BASE_LOGICAL_SUBGRAPHS: tuple[str, ...] = (
     "prompt0",
     "prompt1",
@@ -218,6 +228,130 @@ def _validate_align_attn(
     }
 
 
+def build_vocoder_strip_plan(
+    strip_steps: int = DEFAULT_VOCODER_STRIP_STEPS,
+    strip_halo: int = DEFAULT_VOCODER_STRIP_HALO,
+    total_steps: int = VOCODER_TOTAL_STEPS_256,
+) -> list[dict[str, int]]:
+    """Compute exact overlapping strip plan covering `0..total_steps` (matches Rust `bundle.rs` 1:1).
+
+    Pure stdlib so `manifest_gen.py`, `compat_gate.py`, and `export_vocoder_256_ab.py` share one SSOT.
+    """
+    if not (_is_strict_int(total_steps) and _is_strict_int(strip_steps) and _is_strict_int(strip_halo)):
+        raise ValueError("total_steps, strip_steps, and strip_halo must be strict ints")
+    if total_steps <= 0:
+        raise ValueError(f"total_steps must be > 0, got {total_steps}")
+    if strip_halo < MIN_VOCODER_STRIP_HALO:
+        raise ValueError(f"strip_halo={strip_halo} must be >= {MIN_VOCODER_STRIP_HALO}")
+    if strip_steps <= 2 * strip_halo:
+        raise ValueError(f"strip_steps={strip_steps} must be > 2 * strip_halo ({2 * strip_halo})")
+    if strip_steps > total_steps:
+        raise ValueError(f"strip_steps={strip_steps} must be <= total_steps={total_steps}")
+
+    valid = strip_steps - 2 * strip_halo
+    strips: list[dict[str, int]] = []
+    pos = 0
+    while pos < total_steps:
+        if pos == 0:
+            take = min(valid, total_steps)
+            plan = {
+                "src_start": 0,
+                "src_end": strip_steps,
+                "crop_start": 0,
+                "crop_end": take,
+                "dst_start": 0,
+            }
+        elif total_steps - pos <= valid:
+            take = total_steps - pos
+            plan = {
+                "src_start": total_steps - strip_steps,
+                "src_end": total_steps,
+                "crop_start": strip_steps - take,
+                "crop_end": strip_steps,
+                "dst_start": pos,
+            }
+        else:
+            src_start = min(max(0, pos - strip_halo), total_steps - strip_steps)
+            crop_start = pos - src_start
+            plan = {
+                "src_start": src_start,
+                "src_end": src_start + strip_steps,
+                "crop_start": crop_start,
+                "crop_end": crop_start + valid,
+                "dst_start": pos,
+            }
+        take = plan["crop_end"] - plan["crop_start"]
+        if (plan["src_start"] > 0 and plan["crop_start"] < strip_halo) or (
+            plan["src_end"] < total_steps and strip_steps - plan["crop_end"] < strip_halo
+        ):
+            raise ValueError(f"strip plan lacks halo={strip_halo} on inner seam: {plan}")
+        pos = plan["dst_start"] + take
+        strips.append(plan)
+
+    covered = 0
+    for s in strips:
+        if s["dst_start"] != covered:
+            raise ValueError(f"strip plan gap/overlap at dst={s['dst_start']} (expected {covered})")
+        covered += s["crop_end"] - s["crop_start"]
+    if covered != total_steps:
+        raise ValueError(f"strip plan covered {covered} != total_steps={total_steps}")
+    return strips
+
+
+def _build_coreml_vocoder_and_warmup(
+    *,
+    vocoder_mode: str,
+    vocoder_strip_steps: int,
+    vocoder_strip_halo: int,
+) -> tuple[dict[str, str], dict[str, Any], list[dict[str, str]]]:
+    if vocoder_mode not in VALID_VOCODER_MODES:
+        raise ValueError(
+            f"vocoder_mode={vocoder_mode!r} must be one of {VALID_VOCODER_MODES}"
+        )
+    warmup: list[dict[str, str]] = [
+        *[{"model": f"music{i}.mlmodelc", "function": "verify_8"} for i in range(6)],
+        {"model": "dspark_draft.mlmodelc"},
+        {"model": "dspark_append.mlmodelc", "function": "n4"},
+        {"model": "head_raw.mlmodelc", "function": "n8"},
+        *[{"model": f"dit{i}_{suf}.mlmodelc"} for i in range(3) for suf in ("a", "b")],
+    ]
+    if vocoder_mode == "two_shard":
+        _ = build_vocoder_strip_plan(
+            strip_steps=vocoder_strip_steps,
+            strip_halo=vocoder_strip_halo,
+            total_steps=VOCODER_TOTAL_STEPS_256,
+        )
+        compute_units = {
+            "ane_subgraphs": "cpuAndNeuralEngine",
+            "vocoder_256_a": "cpuAndNeuralEngine",
+            "vocoder_256_b": "cpuAndNeuralEngine",
+        }
+        voc_spec: dict[str, Any] = {
+            "mode": "two_shard",
+            "front": VOCODER_256_FRONT_DIR,
+            "tail": VOCODER_256_TAIL_DIR,
+            "strip_steps": int(vocoder_strip_steps),
+            "strip_halo": int(vocoder_strip_halo),
+        }
+        warmup.extend(
+            [
+                {"model": VOCODER_256_FRONT_DIR},
+                {"model": VOCODER_256_TAIL_DIR},
+            ]
+        )
+    else:
+        compute_units = {
+            "ane_subgraphs": "cpuAndNeuralEngine",
+            "vocoder_256": "cpuAndNeuralEngine",
+        }
+        voc_spec = {
+            "mode": "monolithic",
+            "model": VOCODER_256_MONO_DIR,
+        }
+        warmup.append({"model": VOCODER_256_MONO_DIR})
+    return compute_units, voc_spec, warmup
+
+
 def build_coreml_manifest(
     *,
     model_fp: str,
@@ -235,6 +369,9 @@ def build_coreml_manifest(
     align_lookahead_ms: int = DEFAULT_ALIGN_LOOKAHEAD_MS,
     align_blank_prob: float = DEFAULT_ALIGN_BLANK_PROB,
     align_shard: str = DEFAULT_ALIGN_SHARD,
+    vocoder_mode: str = DEFAULT_VOCODER_MODE,
+    vocoder_strip_steps: int = DEFAULT_VOCODER_STRIP_STEPS,
+    vocoder_strip_halo: int = DEFAULT_VOCODER_STRIP_HALO,
 ) -> dict[str, Any]:
     """Build `accel_bundle_manifest.json` matching `bundle.rs`, `config.rs`, and `manifest.rs`."""
     if not MODEL_FP_RE.match(model_fp):
@@ -255,6 +392,11 @@ def build_coreml_manifest(
         align_lookahead_ms=align_lookahead_ms,
         align_blank_prob=align_blank_prob,
         align_shard=align_shard,
+    )
+    compute_units, voc_spec, warmup_models = _build_coreml_vocoder_and_warmup(
+        vocoder_mode=vocoder_mode,
+        vocoder_strip_steps=vocoder_strip_steps,
+        vocoder_strip_halo=vocoder_strip_halo,
     )
     subgraphs = list(BASE_LOGICAL_SUBGRAPHS) + list(DSPARK_LOGICAL_SUBGRAPHS)
     ace_bundle: dict[str, Any] = {
@@ -286,10 +428,9 @@ def build_coreml_manifest(
         "target_tag": "coreml:ane",
         "model_fp": model_fp,
         "quant": quant_label,
-        "compute_units": {
-            "ane_subgraphs": "cpuAndNeuralEngine",
-            "vocoder_256": "cpuAndNeuralEngine",
-        },
+        "compute_units": compute_units,
+        "coreml_vocoder_256": voc_spec,
+        "coreml_warmup_models": warmup_models,
         "ace_bundle": ace_bundle,
         "subgraphs": subgraphs,
     }
@@ -528,6 +669,9 @@ def write_coreml_manifest_and_audits(
     align_lookahead_ms: int = DEFAULT_ALIGN_LOOKAHEAD_MS,
     align_blank_prob: float = DEFAULT_ALIGN_BLANK_PROB,
     align_shard: str = DEFAULT_ALIGN_SHARD,
+    vocoder_mode: str = DEFAULT_VOCODER_MODE,
+    vocoder_strip_steps: int = DEFAULT_VOCODER_STRIP_STEPS,
+    vocoder_strip_halo: int = DEFAULT_VOCODER_STRIP_HALO,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Write `accel_bundle_manifest.json` and all 20 `<id>.audit.json` files into `out_dir`."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -546,6 +690,9 @@ def write_coreml_manifest_and_audits(
         align_lookahead_ms=align_lookahead_ms,
         align_blank_prob=align_blank_prob,
         align_shard=align_shard,
+        vocoder_mode=vocoder_mode,
+        vocoder_strip_steps=vocoder_strip_steps,
+        vocoder_strip_halo=vocoder_strip_halo,
     )
     audits = build_coreml_audits(
         capacity=capacity,
