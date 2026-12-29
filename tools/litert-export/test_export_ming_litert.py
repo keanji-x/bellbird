@@ -121,6 +121,68 @@ def test_convert_qdq_and_verify_builtin_only(tmp_path: Path, weight_dtype: str):
     assert ver["worst_snr_db"] >= min_snr
 
 
+def _make_ming_time_onnx() -> onnx.ModelProto:
+    node = helper.make_node
+    constants = {
+        "one": np.array([1], np.int64),
+        "two": np.array([2], np.int64),
+        "shape": np.array([1, 2, 256], np.int64),
+        "scale": np.array([1000.0], np.float32),
+        "freq": np.geomspace(1, 1e-4, 128, dtype=np.float32)[None, :],
+    }
+    nodes = [
+        node("Squeeze", ["time"], ["scalar"]),
+        node("Expand", ["scalar", "one"], ["step"]),
+        node("Tile", ["step", "two"], ["pair"]),
+        node("Unsqueeze", ["pair", "one"], ["column"]),
+        node("Mul", ["column", "scale"], ["scaled"]),
+        node("Mul", ["scaled", "freq"], ["phase"]),
+        node("Sin", ["phase"], ["sin"]),
+        node("Cos", ["phase"], ["cos"]),
+        node("Concat", ["sin", "cos"], ["embedding"], axis=1),
+        node("Reshape", ["embedding", "shape"], ["out"]),
+    ]
+    graph = helper.make_graph(
+        nodes, "time_embedding",
+        [helper.make_tensor_value_info("time", TensorProto.FLOAT, [1])],
+        [helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 2, 256])],
+        [numpy_helper.from_array(v, k) for k, v in constants.items()],
+    )
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8)
+
+
+def test_ming_dit_time_embedding_all_flow_steps():
+    from ai_edge_litert.interpreter import Interpreter
+
+    model = _make_ming_time_onnx()
+    _, plain = MOD.convert_onnx_to_tflite(model)
+    assert {"SIN", "COS"} <= plain["op_histogram"].keys()
+    buf, meta = MOD.convert_onnx_to_tflite(model, ming_dit_time_lut=True)
+    assert not {"SIN", "COS"}.intersection(meta["op_histogram"])
+    assert meta["op_histogram"]["RESHAPE"] == 1  # Only the ordinary output reshape remains.
+    interpreter = Interpreter(model_content=buf)
+    interpreter.allocate_tensors()
+    run = interpreter.get_signature_runner()
+    freq = numpy_helper.to_array(model.graph.initializer[-1])
+    lib = (SCRIPT_PATH.parents[2] / "crates/voice-ming/src/lib.rs").read_text(encoding="utf-8")
+    assert f"pub const MAX_FLOW_STEPS: usize = {MOD._MAX_FLOW_STEPS};" in lib
+    times = {j / n for n in range(1, MOD._MAX_FLOW_STEPS + 1) for j in range(n)}
+    assert len(times) == 80
+    for t in sorted(times):
+        step = np.array([t], np.float32)
+        phase = step * 1000 * freq
+        row = np.concatenate([np.sin(phase), np.cos(phase)], axis=1)
+        np.testing.assert_allclose(run(time=step)["out"], np.stack([row, row], axis=1), atol=1e-6)
+
+
+def test_ming_dit_rejects_shared_time_branch():
+    model = _make_ming_time_onnx()
+    model.graph.node.append(helper.make_node("Add", ["out", "scalar"], ["shared"]))
+    model.graph.output[0].name = "shared"
+    with pytest.raises(ValueError, match="shared intermediate"):
+        MOD.convert_onnx_to_tflite(model, ming_dit_time_lut=True)
+
+
 def test_convert_rejects_mismatched_signature():
     onnx_model = _make_transformer_like_onnx()
     with pytest.raises(ValueError, match="Input mismatch"):
