@@ -70,6 +70,10 @@ DIT_FB_NORMS_PER_LAYER = 2
 DIT_PREFIX_FCS = 5
 FB_PREFIX_FCS = 1
 
+MING_DIT_TIME_FREQS_METADATA_KEY = "bellbird.ming.dit.time_freqs"
+MING_DIT_TIME_EMBED_DIM = 256
+MING_DIT_TIME_LUT_STEPS = 80
+
 WEIGHT_MATCH_RTOL = 1e-5
 WEIGHT_MATCH_ATOL = 1e-6
 
@@ -157,6 +161,43 @@ def _get_const_map(model: Any, sg: Any, opcodes: list[str], tfl: Any) -> dict[in
             if src in raw:
                 raw[dst] = raw[src].astype(np.float32)
     return raw
+
+
+def _read_model_metadata_f32(
+    model: Any,
+    key: str,
+    shape: tuple[int, ...],
+    path_name: str,
+) -> np.ndarray | None:
+    found_buf_idx: int | None = None
+    for i in range(model.MetadataLength()):
+        md = model.Metadata(i)
+        name_raw = md.Name()
+        if not name_raw:
+            continue
+        if name_raw.decode("utf-8") == key:
+            if found_buf_idx is not None:
+                raise ValueError(f"{path_name}: duplicate metadata key {key!r}")
+            found_buf_idx = int(md.Buffer())
+    if found_buf_idx is None:
+        return None
+    if not (0 <= found_buf_idx < model.BuffersLength()):
+        raise ValueError(
+            f"{path_name}: metadata {key!r} buffer index {found_buf_idx} out of range "
+            f"[0, {model.BuffersLength()})"
+        )
+    buf = model.Buffers(found_buf_idx)
+    raw = buf.DataAsNumpy().tobytes() if buf.DataLength() > 0 else b""
+    expected_bytes = int(np.prod(shape)) * 4
+    if len(raw) != expected_bytes:
+        raise ValueError(
+            f"{path_name}: metadata {key!r} expected {expected_bytes} bytes for shape {shape}, "
+            f"got {len(raw)}"
+        )
+    arr = np.frombuffer(raw, dtype="<f4").reshape(shape).copy()
+    if not np.isfinite(arr).all():
+        raise ValueError(f"{path_name}: metadata {key!r} contains non-finite values")
+    return np.asarray(arr, dtype=np.float32)
 
 
 def _validate_finite_dict(name: str, weights: dict[str, np.ndarray]) -> None:
@@ -323,6 +364,7 @@ def extract_dit_or_fb(path: Path, *, is_dit: bool) -> dict[str, np.ndarray]:
     rope_cos: np.ndarray | None = None
     rope_sin: np.ndarray | None = None
     extra: dict[str, np.ndarray] = {}
+    skipped_time_lut_fc = False
 
     for i in range(sg.OperatorsLength()):
         op = sg.Operators(i)
@@ -344,6 +386,27 @@ def extract_dit_or_fb(path: Path, *, is_dit: bool) -> dict[str, np.ndarray]:
             if w.shape == (QWEN_HEAD_DIM, QWEN_HEAD_DIM):
                 rot_mat = w
                 continue
+            if is_dit and w.shape == (MING_DIT_TIME_EMBED_DIM, MING_DIT_TIME_LUT_STEPS):
+                if skipped_time_lut_fc:
+                    raise ValueError(
+                        f"{path.name}: duplicate folded time-LUT FULLY_CONNECTED op {i}"
+                    )
+                w_name_raw = sg.Tensors(ins[1]).Name()
+                wname = w_name_raw.decode("utf-8", errors="strict") if w_name_raw else ""
+                if wname != "time_table":
+                    raise ValueError(
+                        f"{path.name}: unexpected (256, 80) FULLY_CONNECTED tensor {wname!r} at op {i}"
+                    )
+                if not (
+                    b is not None
+                    and b.shape == (MING_DIT_TIME_EMBED_DIM,)
+                    and np.all(b == 0.0)
+                ):
+                    raise ValueError(
+                        f"{path.name}: invalid bias on folded time-LUT FULLY_CONNECTED op {i}"
+                    )
+                skipped_time_lut_fc = True
+                continue
             fcs.append((w, b))
         elif oname == "MUL":
             for idx in ins:
@@ -359,6 +422,25 @@ def extract_dit_or_fb(path: Path, *, is_dit: bool) -> dict[str, np.ndarray]:
                         rope_cos = arr
                     elif rope_sin is None:
                         rope_sin = arr
+
+    if is_dit and skipped_time_lut_fc:
+        if "time_freqs" in extra:
+            raise ValueError(
+                f"{path.name}: DiT graph unexpectedly contains both folded time_table FC "
+                "and time_freqs MUL constant"
+            )
+        meta_freqs = _read_model_metadata_f32(
+            model,
+            MING_DIT_TIME_FREQS_METADATA_KEY,
+            (1, 128),
+            path.name,
+        )
+        if meta_freqs is None:
+            raise ValueError(
+                f"{path.name}: folded time_table FC requires metadata "
+                f"{MING_DIT_TIME_FREQS_METADATA_KEY!r}"
+            )
+        extra["time_freqs"] = meta_freqs
 
     prefix_cnt = DIT_PREFIX_FCS if is_dit else FB_PREFIX_FCS
     expected_fcs = prefix_cnt + DIT_FB_LAYERS * DIT_FB_FCS_PER_LAYER + 1

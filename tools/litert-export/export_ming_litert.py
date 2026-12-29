@@ -339,6 +339,7 @@ class TflGraphBuilder:
         self.outputs: List[int] = []
         self.input_names: List[str] = []
         self.output_names: List[str] = []
+        self.metadata: List[Tuple[str, int]] = []
         self._dequant_cache: Dict[int, int] = {}
         self._name_counter = 0
 
@@ -353,6 +354,12 @@ class TflGraphBuilder:
         idx = len(self.buffers)
         self.buffers.append(data)
         return idx
+
+    def add_metadata(self, name: str, data: bytes) -> None:
+        if any(existing == name for existing, _ in self.metadata):
+            raise ValueError(f"Duplicate TFLite metadata key: {name!r}")
+        buf_idx = self.add_buffer(bytes(data))
+        self.metadata.append((name, buf_idx))
 
     def add_tensor(
         self,
@@ -634,6 +641,20 @@ class TflGraphBuilder:
         builder.PrependUOffsetTRelative(sig_off)
         sigs_vec = builder.EndVector()
 
+        metadata_vec = 0
+        if self.metadata:
+            md_offs: List[int] = []
+            for mname, mbuf in self.metadata:
+                mk_off = builder.CreateString(mname)
+                tfl_schema.MetadataStart(builder)
+                tfl_schema.MetadataAddName(builder, mk_off)
+                tfl_schema.MetadataAddBuffer(builder, mbuf)
+                md_offs.append(tfl_schema.MetadataEnd(builder))
+            tfl_schema.ModelStartMetadataVector(builder, len(md_offs))
+            for off in reversed(md_offs):
+                builder.PrependUOffsetTRelative(off)
+            metadata_vec = builder.EndVector()
+
         # 7. Root Model ("TFL3").
         desc_off = builder.CreateString(self.description)
         tfl_schema.ModelStart(builder)
@@ -642,6 +663,8 @@ class TflGraphBuilder:
         tfl_schema.ModelAddSubgraphs(builder, sgs_vec)
         tfl_schema.ModelAddDescription(builder, desc_off)
         tfl_schema.ModelAddBuffers(builder, buffers_vec)
+        if metadata_vec:
+            tfl_schema.ModelAddMetadata(builder, metadata_vec)
         tfl_schema.ModelAddSignatureDefs(builder, sigs_vec)
         model_off = tfl_schema.ModelEnd(builder)
         builder.Finish(model_off, file_identifier=b"TFL3")
@@ -737,6 +760,8 @@ def _opt_batch_matmul(adj_x: bool = False, adj_y: bool = False) -> Callable[[fla
     return _build
 
 
+MING_DIT_TIME_FREQS_METADATA_KEY = "bellbird.ming.dit.time_freqs"
+
 # Mirrors the Euler loop in crates/voice-ming/src/lib.rs.
 _MAX_FLOW_STEPS = 16
 _MING_TIMES = np.array(
@@ -746,7 +771,7 @@ _MING_TIMES = np.array(
 
 def _ming_time_table(
     nodes: Sequence[onnx.NodeProto], consts: Mapping[str, np.ndarray],
-) -> Tuple[set[int], str, np.ndarray]:
+) -> Tuple[set[int], str, np.ndarray, np.ndarray]:
     """Fold only the time -> Concat(Sin, Cos) branch, using the source graph's frequencies."""
     branch: Dict[str, int] = {}
     for i, node in enumerate(nodes):
@@ -762,9 +787,57 @@ def _ming_time_table(
     else:
         raise ValueError("Expected Ming DiT sinusoidal time embedding")
 
+    if [nodes[branch[x]].op_type for x in node.input] != ["Sin", "Cos"]:
+        raise ValueError("Expected Ming DiT time Concat inputs in exact [Sin, Cos] order")
+    sin_node = nodes[branch[node.input[0]]]
+    cos_node = nodes[branch[node.input[1]]]
+    if (
+        len(sin_node.input) != 1
+        or len(cos_node.input) != 1
+        or sin_node.input[0] != cos_node.input[0]
+    ):
+        raise ValueError("Expected Ming DiT Sin and Cos nodes to share the same phase tensor")
+    phase_name = sin_node.input[0]
+
     internal = (set(branch) | {"time"}) - {output}
     if any(internal.intersection(n.input) for n in nodes[i + 1:]):
         raise ValueError("Ming DiT time embedding has shared intermediate tensors")
+
+    ancestor_indices: set[int] = set()
+    pending: List[str] = [phase_name]
+    while pending:
+        tensor_name = pending.pop()
+        src_idx = branch.get(tensor_name)
+        if src_idx is None or src_idx in ancestor_indices:
+            continue
+        ancestor_indices.add(src_idx)
+        pending.extend(nodes[src_idx].input)
+
+    freq_candidates: List[np.ndarray] = []
+    for idx in sorted(ancestor_indices):
+        op = nodes[idx]
+        if op.op_type != "Mul":
+            continue
+        for inp in op.input:
+            if inp not in consts:
+                continue
+            arr = np.asarray(consts[inp])
+            if arr.shape != (1, 128):
+                continue
+            if arr.dtype != np.float32:
+                raise ValueError(
+                    f"Ming DiT time_freqs Mul constant must be float32, got {arr.dtype}"
+                )
+            if not np.isfinite(arr).all():
+                raise ValueError("Ming DiT time_freqs Mul constant contains non-finite values")
+            freq_candidates.append(np.ascontiguousarray(arr, dtype=np.float32))
+    if len(freq_candidates) != 1:
+        raise ValueError(
+            f"Expected exactly 1 (1, 128) time_freqs Mul constant on Ming DiT shared phase "
+            f"ancestor path, got {len(freq_candidates)}"
+        )
+    time_freqs = freq_candidates[0]
+
     rows = []
     for t in _MING_TIMES:
         values = dict(consts, time=np.array([t], dtype=np.float32))
@@ -778,7 +851,22 @@ def _ming_time_table(
         if pair.shape != (2, 256) or not np.isfinite(pair).all() or not np.array_equal(pair[0], pair[1]):
             raise ValueError("Expected two identical Ming DiT time embeddings")
         rows.append(pair[0])
-    return set(branch.values()), output, np.asarray(rows, dtype=np.float32)
+    rows_arr = np.asarray(rows, dtype=np.float32)
+    expected_rows = np.asarray(
+        [
+            np.concatenate(
+                [np.sin(t * 1000.0 * time_freqs), np.cos(t * 1000.0 * time_freqs)],
+                axis=1,
+            ).reshape(256)
+            for t in _MING_TIMES
+        ],
+        dtype=np.float32,
+    )
+    if not np.allclose(rows_arr, expected_rows, rtol=1e-5, atol=1e-5):
+        raise ValueError(
+            "Ming DiT time embedding does not match sin/cos(t * 1000.0 * time_freqs)"
+        )
+    return set(branch.values()), output, rows_arr, time_freqs
 
 
 def _emit_ming_time(fb: TflGraphBuilder, time: int, table: np.ndarray, name: str) -> int:
@@ -1037,9 +1125,13 @@ def convert_onnx_to_tflite(
     resolved_outputs = {resolve(o) for o in graph_outputs}
     skip_indices: set[int] = set()
     if ming_dit_time_lut:
-        skip_indices, name, table = _ming_time_table(runtime_nodes, consts)
+        skip_indices, name, table, time_freqs = _ming_time_table(runtime_nodes, consts)
         tensor_ids[name] = _emit_ming_time(fb, tensor_ids["time"], table, name)
         tensor_shapes[name] = [2, 256]
+        fb.add_metadata(
+            MING_DIT_TIME_FREQS_METADATA_KEY,
+            np.ascontiguousarray(time_freqs, dtype="<f4").tobytes(),
+        )
 
     for idx, node in enumerate(runtime_nodes):
         if idx in skip_indices:
