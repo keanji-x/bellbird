@@ -108,16 +108,13 @@ _CHAINABLE_LOGICAL_IDS = frozenset(
 _SAFE_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.mlmodelc$")
 _SAFE_FN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _MIL_FUNC_MAIN_RE = re.compile(r"^[ \t]*func[ \t]+main(?=[ \t<(])(?:[ \t]*<[^>\n]*>)?[ \t]*\(", re.MULTILINE)
-_MIL_FUNC_DECL_RE = re.compile(
-    r"^[ \t]*func[ \t]+([A-Za-z0-9_.-]+)(?:[ \t]*<[^>\n]*>)?[ \t]*\(",
-    re.MULTILINE,
-)
+_MIL_FUNC_HEADER_RE = re.compile(r"\bfunc\s+(\w+)(?:\s*<[^>\n]*>)?\s*\(")
 _MIL_PERM_CONST_RE = re.compile(
     r"tensor<\s*int32\s*,\s*\[\s*3\s*\]\s*>\s+([A-Za-z0-9_.$]+)\s*=\s*const\s*\([^)]*\)\s*\[[^;]*?\bval\s*=\s*tensor<\s*int32\s*,\s*\[\s*3\s*\]\s*>\s*\(\s*\[\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*\]\s*\)",
     re.DOTALL,
 )
 _MIL_TRANSPOSE_3D_RE = re.compile(
-    r"tensor<\s*[A-Za-z0-9_]+\s*,\s*\[\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\]\s*>\s+([A-Za-z0-9_.$]+)\s*=\s*transpose\s*\(([^)]*)\)",
+    r"tensor<\s*[A-Za-z0-9_]+\s*,\s*\[\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\]\s*>\s+([A-Za-z0-9_.$]+)\s*=\s*transpose\s*\(",
     re.DOTALL,
 )
 _MIL_PERM_ARG_RE = re.compile(r"\bperm\s*=\s*([A-Za-z0-9_.$]+)")
@@ -339,18 +336,59 @@ def _find_matching_delim(text: str, open_idx: int, open_ch: str, close_ch: str) 
     return -1
 
 
+def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int] | None:
+    if open_idx < 0 or open_idx >= len(text) or text[open_idx] != "(":
+        return None
+    close_idx = _find_matching_delim(text, open_idx, "(", ")")
+    if close_idx < 0:
+        return None
+    return text[open_idx + 1 : close_idx], close_idx
+
+
+def _is_inside_string(text: str, start: int, target: int) -> bool:
+    in_str = False
+    escape = False
+    for i in range(start, target):
+        ch = text[i]
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+    return in_str
+
+
 def _iter_mil_functions(text: str) -> list[tuple[str, str]]:
     funcs: list[tuple[str, str]] = []
     pos = 0
     while True:
-        match = _MIL_FUNC_DECL_RE.search(text, pos)
+        match = _MIL_FUNC_HEADER_RE.search(text, pos)
         if match is None:
             break
+        if _is_inside_string(text, pos, match.start()):
+            q_end = match.start()
+            escape = False
+            while q_end < len(text):
+                ch = text[q_end]
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    q_end += 1
+                    break
+                q_end += 1
+            pos = q_end
+            continue
         fn_name = match.group(1)
-        lp_idx = match.end() - 1
-        rp_idx = _find_matching_delim(text, lp_idx, "(", ")")
-        if rp_idx < 0:
+        extracted_params = _extract_balanced_parens(text, match.end() - 1)
+        if extracted_params is None:
             break
+        _, rp_idx = extracted_params
         brace_idx = text.find("{", rp_idx + 1)
         if brace_idx < 0:
             break
@@ -373,7 +411,10 @@ def _lint_bug10_transposes(model_name: str, text: str) -> list[str]:
             if not (d0 == d1 > 1):
                 continue
             out_name = tm.group(4)
-            args_s = tm.group(5)
+            extracted_args = _extract_balanced_parens(fn_body, tm.end() - 1)
+            if extracted_args is None:
+                continue
+            args_s, _ = extracted_args
             raw_perm: tuple[int, int, int] | None = None
             im = _MIL_PERM_INLINE_RE.search(args_s)
             if im is not None:
