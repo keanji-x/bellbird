@@ -421,6 +421,111 @@ impl<'a> SequentialDecoderState<'a> {
     }
 }
 
+enum AlignPubState {
+    Pending {
+        checked_frames: usize,
+        published: bool,
+    },
+    Finalized(Option<voice_align::lyric_align::LyricAlignmentTimeline>),
+}
+
+struct LyricAlignPublisher<'a> {
+    la: Option<&'a crate::frontend::PreparedLyricsAlignment>,
+    meta: Option<&'a crate::config::AlignAttnMeta>,
+    on_align: &'a mut dyn FnMut(Option<&voice_align::lyric_align::LyricAlignmentTimeline>),
+    state: AlignPubState,
+}
+
+impl<'a> LyricAlignPublisher<'a> {
+    fn new(
+        la: Option<&'a crate::frontend::PreparedLyricsAlignment>,
+        meta: Option<&'a crate::config::AlignAttnMeta>,
+        on_align: &'a mut dyn FnMut(Option<&voice_align::lyric_align::LyricAlignmentTimeline>),
+    ) -> Self {
+        Self {
+            la,
+            meta,
+            on_align,
+            state: AlignPubState::Pending {
+                checked_frames: 0,
+                published: false,
+            },
+        }
+    }
+
+    fn publish(
+        &mut self,
+        sess: &mut crate::dspark::DsparkSession,
+        lm_done: bool,
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        let AlignPubState::Pending {
+            checked_frames,
+            published,
+        } = &mut self.state
+        else {
+            return Ok(());
+        };
+        let (Some(la), Some(meta)) = (self.la, self.meta) else {
+            return Ok(());
+        };
+        if lm_done {
+            let was_published = *published;
+            let Some(col) = sess.take_align_collector() else {
+                if was_published {
+                    if cancel.is_cancelled() {
+                        return Err(TtsError::Cancelled);
+                    }
+                    (self.on_align)(None);
+                }
+                self.state = AlignPubState::Finalized(None);
+                return Ok(());
+            };
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            let final_tl = col.finish(la, meta);
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            if let Some(ref tl) = final_tl {
+                (self.on_align)(Some(tl));
+            } else if was_published {
+                (self.on_align)(None);
+            }
+            self.state = AlignPubState::Finalized(final_tl);
+            return Ok(());
+        }
+        let Some(col) = sess.align_collector() else {
+            return Ok(());
+        };
+        let frames = col.frame_count();
+        if frames <= *checked_frames {
+            return Ok(());
+        }
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        let snap = col.snapshot(la, meta);
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        *checked_frames = frames;
+        if let Some(ref tl) = snap {
+            *published = true;
+            (self.on_align)(Some(tl));
+        }
+        Ok(())
+    }
+
+    fn into_final(self) -> Option<voice_align::lyric_align::LyricAlignmentTimeline> {
+        match self.state {
+            AlignPubState::Finalized(tl) => tl,
+            AlignPubState::Pending { .. } => None,
+        }
+    }
+}
+
 struct FlowSlotRequest<'a> {
     cfg: &'a crate::config::AceConfig,
     shard_refs: &'a [&'a str],
@@ -929,79 +1034,11 @@ impl AceMusicPipeline {
                     let mut rendered = 0usize;
                     let mut first_window = true;
                     let mut lm_done = lm_session.is_finished();
-                    let mut lyric_alignment: Option<voice_align::lyric_align::LyricAlignmentTimeline> = None;
-                    let mut last_snapshot_frames: usize = 0;
-                    let mut emitted_snapshot = false;
-                    #[allow(clippy::too_many_arguments)]
-                    fn emit_align_snapshot(
-                        sess: &crate::dspark::DsparkSession,
-                        lyric_alignment: &Option<voice_align::lyric_align::LyricAlignmentTimeline>,
-                        last_snapshot_frames: &mut usize,
-                        emitted_snapshot: &mut bool,
-                        prepared_la: Option<&crate::frontend::PreparedLyricsAlignment>,
-                        align_meta: Option<&crate::config::AlignAttnMeta>,
-                        cancel: &CancelToken,
-                        on_lyric_alignment: &mut dyn FnMut(Option<&voice_align::lyric_align::LyricAlignmentTimeline>),
-                    ) -> Result<(), TtsError> {
-                        if lyric_alignment.is_some() {
-                            return Ok(());
-                        }
-                        let (Some(col), Some(la), Some(meta)) = (
-                            sess.align_collector(),
-                            prepared_la,
-                            align_meta,
-                        ) else {
-                            return Ok(());
-                        };
-                        let frames = col.frame_count();
-                        if frames <= *last_snapshot_frames {
-                            return Ok(());
-                        }
-                        if cancel.is_cancelled() {
-                            return Err(TtsError::Cancelled);
-                        }
-                        let snap = col.snapshot(la, meta);
-                        if cancel.is_cancelled() {
-                            return Err(TtsError::Cancelled);
-                        }
-                        *last_snapshot_frames = frames;
-                        if let Some(ref tl) = snap {
-                            *emitted_snapshot = true;
-                            on_lyric_alignment(Some(tl));
-                        }
-                        Ok(())
-                    }
-                    fn emit_align_if_done(
-                        sess: &mut crate::dspark::DsparkSession,
-                        lyric_alignment: &mut Option<voice_align::lyric_align::LyricAlignmentTimeline>,
-                        emitted_snapshot: bool,
-                        prepared_la: Option<&crate::frontend::PreparedLyricsAlignment>,
-                        align_meta: Option<&crate::config::AlignAttnMeta>,
-                        cancel: &CancelToken,
-                        on_lyric_alignment: &mut dyn FnMut(Option<&voice_align::lyric_align::LyricAlignmentTimeline>),
-                    ) -> Result<(), TtsError> {
-                        if lyric_alignment.is_none() {
-                            if let (Some(col), Some(la), Some(meta)) = (
-                                sess.take_align_collector(),
-                                prepared_la,
-                                align_meta,
-                            ) {
-                                if cancel.is_cancelled() {
-                                    return Err(TtsError::Cancelled);
-                                }
-                                *lyric_alignment = col.finish(la, meta);
-                                if cancel.is_cancelled() {
-                                    return Err(TtsError::Cancelled);
-                                }
-                                if let Some(ref tl) = *lyric_alignment {
-                                    on_lyric_alignment(Some(tl));
-                                } else if emitted_snapshot {
-                                    on_lyric_alignment(None);
-                                }
-                            }
-                        }
-                        Ok(())
-                    }
+                    let mut align_pub = LyricAlignPublisher::new(
+                        prepared.lyric_align.as_ref(),
+                        cfg.align_attn.as_ref(),
+                        &mut *on_lyric_alignment,
+                    );
                     let mut loop_err: Option<TtsError> = None;
 
                     loop {
@@ -1061,54 +1098,22 @@ impl AceMusicPipeline {
                             break;
                         }
                         let lm_len = lm_session.tokens().len();
+                        if first_window && lm_len < 2 {
+                            loop_err = Some(invalid("music LM emitted fewer than 2 tokens"));
+                            break;
+                        }
+                        if let Err(err) = align_pub.publish(&mut lm_session, lm_done, cancel) {
+                            loop_err = Some(err);
+                            break;
+                        }
                         if first_window {
-                            if lm_len < 2 {
-                                loop_err = Some(invalid("music LM emitted fewer than 2 tokens"));
-                                break;
-                            }
                             let est_total = if lm_done { lm_len } else { prepared.target_frames };
                             target_samples_cell.set(est_total.saturating_mul(samples_per_latent_f32));
                             if lm_done {
-                                if let Err(err) = emit_align_if_done(
-                                    &mut lm_session,
-                                    &mut lyric_alignment,
-                                    emitted_snapshot,
-                                    prepared.lyric_align.as_ref(),
-                                    cfg.align_attn.as_ref(),
-                                    cancel,
-                                    &mut *on_lyric_alignment,
-                                ) {
-                                    loop_err = Some(err);
-                                    break;
-                                }
                                 ctx.total_nfe_steps = done_nfe_steps + count_remaining_windows(rendered, lm_len) * nfe_per_window;
-                            } else if let Err(err) = emit_align_snapshot(
-                                &lm_session,
-                                &lyric_alignment,
-                                &mut last_snapshot_frames,
-                                &mut emitted_snapshot,
-                                prepared.lyric_align.as_ref(),
-                                cfg.align_attn.as_ref(),
-                                cancel,
-                                &mut *on_lyric_alignment,
-                            ) {
-                                loop_err = Some(err);
-                                break;
                             }
                             on_progress(MusicProgress { stage: MusicStage::RenderingFlow, current: 0, total: ctx.total_nfe_steps });
                         } else if lm_done {
-                            if let Err(err) = emit_align_if_done(
-                                &mut lm_session,
-                                &mut lyric_alignment,
-                                emitted_snapshot,
-                                prepared.lyric_align.as_ref(),
-                                cfg.align_attn.as_ref(),
-                                cancel,
-                                &mut *on_lyric_alignment,
-                            ) {
-                                loop_err = Some(err);
-                                break;
-                            }
                             target_samples_cell.set(lm_len.saturating_mul(samples_per_latent_f32));
                             // P2 #2: EOS at exact window boundary (0 new tokens) -> skip redundant DiT render.
                             if lm_len <= rendered {
@@ -1139,20 +1144,6 @@ impl AceMusicPipeline {
                                 break;
                             }
                             ctx.total_nfe_steps = done_nfe_steps + count_remaining_windows(rendered, lm_len) * nfe_per_window;
-                        } else if lm_len >= 2 {
-                            if let Err(err) = emit_align_snapshot(
-                                &lm_session,
-                                &lyric_alignment,
-                                &mut last_snapshot_frames,
-                                &mut emitted_snapshot,
-                                prepared.lyric_align.as_ref(),
-                                cfg.align_attn.as_ref(),
-                                cancel,
-                                &mut *on_lyric_alignment,
-                            ) {
-                                loop_err = Some(err);
-                                break;
-                            }
                         }
                         let lm_tokens = lm_session.tokens();
 
@@ -1281,7 +1272,7 @@ impl AceMusicPipeline {
                         lm_ms: lm_ms_acc,
                         flow_ms: flow_ms_acc,
                         decode_ms: worker_decode_ms,
-                        lyric_alignment,
+                        lyric_alignment: align_pub.into_final(),
                     })
                 })?;
 
