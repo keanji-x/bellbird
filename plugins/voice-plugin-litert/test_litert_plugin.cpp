@@ -548,32 +548,52 @@ int main() {
         assert(!voice_litert::is_litert_vendor_plugin_filename("libLiteRtDispatch_"));
         assert(!voice_litert::is_litert_vendor_plugin_filename(""));
 
-        // 8a. resolve_litert_vendor_dispatch_dir (sibling to litert_compile_cache)
+        // 8a. resolve_litert_vendor_dispatch_dir (sibling to litert_compile_cache, keyed by
+        //     canonical runtime_dir hash so distinct runtime dirs never collide)
         const std::string gen_dir =
             "/data/user/0/io.bellbird.tts/cache/accel/litert/gen_0123456789abcdef";
+        const std::string rdir_a = "/data/app/~~aaa/io.bellbird.tts/lib/arm64";
+        const std::string rdir_b = "/data/app/~~bbb/io.bellbird.tts/lib/arm64";
+        const std::string hash_a = voice_litert::sha256_bytes_hex(
+            reinterpret_cast<const uint8_t*>(rdir_a.data()), rdir_a.size()).substr(0, 16u);
+        const std::string hash_b = voice_litert::sha256_bytes_hex(
+            reinterpret_cast<const uint8_t*>(rdir_b.data()), rdir_b.size()).substr(0, 16u);
+        assert(hash_a != hash_b);
         const std::string mtk_stage = voice_litert::resolve_litert_vendor_dispatch_dir(
-            gen_dir, "2.5.0_abcdef012345", voice_litert::NpuVendor::MediaTek);
+            gen_dir, "2.5.0_abcdef012345", voice_litert::NpuVendor::MediaTek, rdir_a);
+        const std::string mtk_stage_b = voice_litert::resolve_litert_vendor_dispatch_dir(
+            gen_dir, "2.5.0_abcdef012345", voice_litert::NpuVendor::MediaTek, rdir_b);
         assert(mtk_stage ==
-               "/data/user/0/io.bellbird.tts/cache/litert_vendor_dispatch/2.5.0_abcdef012345_mtk");
+               "/data/user/0/io.bellbird.tts/cache/litert_vendor_dispatch/2.5.0_abcdef012345_mtk_" +
+                   hash_a);
+        assert(mtk_stage_b ==
+               "/data/user/0/io.bellbird.tts/cache/litert_vendor_dispatch/2.5.0_abcdef012345_mtk_" +
+                   hash_b);
+        assert(mtk_stage != mtk_stage_b);
         assert(mtk_stage.find("/accel/") == std::string::npos);
         assert(mtk_stage.find("/litert_compile_cache/") == std::string::npos);
         assert(voice_litert::resolve_litert_vendor_dispatch_dir(
-                   gen_dir + "/", "2.5.0_abcdef012345", voice_litert::NpuVendor::GoogleTensor) ==
-               "/data/user/0/io.bellbird.tts/cache/litert_vendor_dispatch/2.5.0_abcdef012345_google_tensor");
+                   gen_dir + "/", "2.5.0_abcdef012345", voice_litert::NpuVendor::GoogleTensor, rdir_a) ==
+               "/data/user/0/io.bellbird.tts/cache/litert_vendor_dispatch/2.5.0_abcdef012345_google_tensor_" +
+                   hash_a);
         assert(voice_litert::resolve_litert_vendor_dispatch_dir(
-                   gen_dir, "2.5.0_abcdef012345", voice_litert::NpuVendor::None).empty());
+                   gen_dir, "2.5.0_abcdef012345", voice_litert::NpuVendor::None, rdir_a).empty());
         assert(voice_litert::resolve_litert_vendor_dispatch_dir(
-                   gen_dir, "", voice_litert::NpuVendor::MediaTek).empty());
+                   gen_dir, "2.5.0_abcdef012345", voice_litert::NpuVendor::MediaTek, "").empty());
         assert(voice_litert::resolve_litert_vendor_dispatch_dir(
-                   gen_dir, "../evil", voice_litert::NpuVendor::MediaTek).empty());
+                   gen_dir, "2.5.0_abcdef012345", voice_litert::NpuVendor::MediaTek, "relative/path").empty());
         assert(voice_litert::resolve_litert_vendor_dispatch_dir(
-                   "/some/bundle/dir", "2.5.0_abcdef012345", voice_litert::NpuVendor::MediaTek).empty());
+                   gen_dir, "", voice_litert::NpuVendor::MediaTek, rdir_a).empty());
+        assert(voice_litert::resolve_litert_vendor_dispatch_dir(
+                   gen_dir, "../evil", voice_litert::NpuVendor::MediaTek, rdir_a).empty());
+        assert(voice_litert::resolve_litert_vendor_dispatch_dir(
+                   "/some/bundle/dir", "2.5.0_abcdef012345", voice_litert::NpuVendor::MediaTek, rdir_a).empty());
         assert(voice_litert::resolve_litert_vendor_dispatch_dir(
                    "/data/user/0/io.bellbird.tts/cache/not_accel/litert/gen_0123456789abcdef",
-                   "2.5.0_abcdef012345", voice_litert::NpuVendor::MediaTek).empty());
+                   "2.5.0_abcdef012345", voice_litert::NpuVendor::MediaTek, rdir_a).empty());
         assert(voice_litert::resolve_litert_vendor_dispatch_dir(
                    "/data/user/0/io.bellbird.tts/cache/accel/litert/gen_nothex",
-                   "2.5.0_abcdef012345", voice_litert::NpuVendor::MediaTek).empty());
+                   "2.5.0_abcdef012345", voice_litert::NpuVendor::MediaTek, rdir_a).empty());
 
         const std::string iso_base =
             (env_tmp != nullptr && env_tmp[0] != '\0')
@@ -633,6 +653,39 @@ int main() {
         write_file(voice_qnn::join_path_simple(rdir_third, "libLiteRtDispatch_Other.so"), "other-d");
         assert(voice_litert::inspect_runtime_dir_vendor_conflict(
             rdir_third, voice_litert::NpuVendor::MediaTek, &has_conflict, &iso_err));
+        assert(has_conflict);
+
+        // Single-vendor runtime_dir containing a subdirectory with another vendor's dispatch lib
+        const std::string rdir_subdir = voice_qnn::join_path_simple(iso_root, "rt_subdir");
+        assert(::mkdir(rdir_subdir.c_str(), 0700) == 0);
+        write_file(voice_qnn::join_path_simple(rdir_subdir, voice_litert::kMtkDispatchLib), "mtk-d");
+        const std::string hidden_sub = voice_qnn::join_path_simple(rdir_subdir, "nested");
+        assert(::mkdir(hidden_sub.c_str(), 0700) == 0);
+        write_file(voice_qnn::join_path_simple(hidden_sub, voice_litert::kGoogleTensorDispatchLib), "gt-d");
+        assert(voice_litert::inspect_runtime_dir_vendor_conflict(
+            rdir_subdir, voice_litert::NpuVendor::MediaTek, &has_conflict, &iso_err));
+        assert(has_conflict);
+
+        // Single-vendor runtime_dir containing a directory symlink -> conflict
+        const std::string rdir_dirsym = voice_qnn::join_path_simple(iso_root, "rt_dirsym");
+        assert(::mkdir(rdir_dirsym.c_str(), 0700) == 0);
+        write_file(voice_qnn::join_path_simple(rdir_dirsym, voice_litert::kMtkDispatchLib), "mtk-d");
+        const std::string ext_dir = voice_qnn::join_path_simple(iso_root, "ext_dir");
+        assert(::mkdir(ext_dir.c_str(), 0700) == 0);
+        assert(::symlink(ext_dir.c_str(),
+                         voice_qnn::join_path_simple(rdir_dirsym, "dir_link").c_str()) == 0);
+        assert(voice_litert::inspect_runtime_dir_vendor_conflict(
+            rdir_dirsym, voice_litert::NpuVendor::MediaTek, &has_conflict, &iso_err));
+        assert(has_conflict);
+
+        // Single-vendor runtime_dir containing a self-referential symlink loop -> conflict
+        const std::string rdir_loop = voice_qnn::join_path_simple(iso_root, "rt_loop");
+        assert(::mkdir(rdir_loop.c_str(), 0700) == 0);
+        write_file(voice_qnn::join_path_simple(rdir_loop, voice_litert::kMtkDispatchLib), "mtk-d");
+        const std::string loop_link = voice_qnn::join_path_simple(rdir_loop, "self_loop");
+        assert(::symlink(loop_link.c_str(), loop_link.c_str()) == 0);
+        assert(voice_litert::inspect_runtime_dir_vendor_conflict(
+            rdir_loop, voice_litert::NpuVendor::MediaTek, &has_conflict, &iso_err));
         assert(has_conflict);
 
         // 8c. reconcile_vendor_library_dir

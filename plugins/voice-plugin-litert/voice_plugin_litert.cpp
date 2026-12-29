@@ -592,9 +592,10 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
 
         // 2. Create LiteRT environment. Compiler cache dir MUST live outside any Android
         //    closed generation dir (`.../accel/<backend>/gen_<16hex>`) or bundle dir.
-        //    When multiple vendor dispatch/compiler plugins coexist in `runtime_dir`, isolate
-        //    the active vendor into `<app_cache_dir>/litert_vendor_dispatch/<ver>_<vendor>` via
-        //    exact symlinks so LiteRT 2.5.0 cannot lock onto the wrong vendor singleton.
+        //    When multiple vendor dispatch/compiler plugins (or subdirectories/directory
+        //    symlinks) coexist in `runtime_dir`, isolate the active vendor into
+        //    `<app_cache_dir>/litert_vendor_dispatch/<ver>_<vendor>_<rdir_hash16>` via exact
+        //    symlinks so LiteRT 2.5.0 cannot lock onto the wrong vendor singleton.
         voice_litert::NpuVendor active_vendor = voice_litert::NpuVendor::None;
         std::string dispatch_dir = rdir;
         std::string compiler_dir = rdir;
@@ -603,33 +604,37 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
                 active_vendor = voice_litert::NpuVendor::MediaTek;
             } else if (check_google_tensor_npu_ready(rdir, nullptr)) {
                 active_vendor = voice_litert::NpuVendor::GoogleTensor;
+            } else {
+                return h->fail(
+                    VOICE_ACCEL_ERR_UNSUP,
+                    "open_v3: litert:npu dispatch runtime or vendor driver unavailable");
+            }
+
+            std::string real_rdir;
+            if (!voice_litert::canonicalize_dir_path(rdir, &real_rdir, &err)) {
+                return h->fail(VOICE_ACCEL_ERR_IO, "open_v3: " + err);
             }
 
             bool has_vendor_conflict = false;
             std::string conflict_err;
             if (!voice_litert::inspect_runtime_dir_vendor_conflict(
-                    rdir, active_vendor, &has_vendor_conflict, &conflict_err)) {
+                    real_rdir, active_vendor, &has_vendor_conflict, &conflict_err)) {
                 return h->fail(VOICE_ACCEL_ERR_IO, "open_v3: " + conflict_err);
             }
             if (has_vendor_conflict) {
-                if (active_vendor == voice_litert::NpuVendor::None) {
-                    return h->fail(
-                        VOICE_ACCEL_ERR_UNSUP,
-                        "open_v3: multiple LiteRT vendor dispatch libraries present in runtime_dir "
-                        "without a recognized NPU vendor");
-                }
                 const std::string staging_dir = voice_litert::resolve_litert_vendor_dispatch_dir(
-                    cdir, cache_key_tag, active_vendor);
+                    cdir, cache_key_tag, active_vendor, real_rdir);
                 if (staging_dir.empty()) {
                     return h->fail(
                         VOICE_ACCEL_ERR_IO,
                         "open_v3: cannot isolate conflicting LiteRT vendor dispatch libraries "
-                        "(cache_dir is not an Android accel/<backend>/gen_<16hex> dir or invalid cache key)");
+                        "(cache_dir is not an Android accel/<backend>/gen_<16hex> dir, invalid "
+                        "cache key, or invalid canonical runtime_dir)");
                 }
                 {
                     std::lock_guard<std::mutex> dispatch_lock(g_vendor_dispatch_mutex);
                     if (!voice_litert::reconcile_vendor_library_dir(
-                            rdir, staging_dir, active_vendor, &err)) {
+                            real_rdir, staging_dir, active_vendor, &err)) {
                         return h->fail(VOICE_ACCEL_ERR_IO, "open_v3: " + err);
                     }
                 }

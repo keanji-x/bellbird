@@ -7,6 +7,7 @@
 #include "voice_accel_plugin.h"
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -698,16 +699,21 @@ inline std::string resolve_litert_compile_cache_dir(
         ver_tag + "_" + gen_name);
 }
 
-// Resolve `<app_cache_dir>/litert_vendor_dispatch/<ver_tag>_<vendor_slug>` (sibling to
-// `litert_compile_cache`, never inside `accel/` or `litert_compile_cache/`) so LiteRT 2.5.0
-// sees only the active vendor's Dispatch & CompilerPlugin libraries via symlink isolation.
+inline std::string sha256_bytes_hex(const uint8_t* data, size_t len);
+
+// Resolve `<app_cache_dir>/litert_vendor_dispatch/<ver_tag>_<vendor_slug>_<rdir_hash16>`
+// (sibling to `litert_compile_cache`, never inside `accel/` or `litert_compile_cache/`) so
+// LiteRT 2.5.0 sees only the active vendor's Dispatch & CompilerPlugin libraries via symlink
+// isolation, and distinct canonical `runtime_dir` paths never collide on the same staging leaf.
 inline std::string resolve_litert_vendor_dispatch_dir(
     const std::string& cache_dir,
     const std::string& litert_version_tag,
-    NpuVendor          vendor
+    NpuVendor          vendor,
+    const std::string& canonical_runtime_dir
 ) {
     const char* slug = vendor_slug(vendor);
-    if (slug == nullptr || slug[0] == '\0') {
+    if (slug == nullptr || slug[0] == '\0' || canonical_runtime_dir.empty() ||
+        canonical_runtime_dir[0] != '/') {
         return std::string();
     }
     const std::string ver_tag = sanitize_version_tag(litert_version_tag);
@@ -717,9 +723,42 @@ inline std::string resolve_litert_vendor_dispatch_dir(
         !resolve_app_cache_root_and_gen_from_cache_dir(cache_dir, &app_cache_dir, &gen_name)) {
         return std::string();
     }
+    const std::string rdir_hash16 =
+        sha256_bytes_hex(
+            reinterpret_cast<const uint8_t*>(canonical_runtime_dir.data()),
+            canonical_runtime_dir.size())
+            .substr(0, 16u);
     return voice_qnn::join_path_simple(
         voice_qnn::join_path_simple(app_cache_dir, "litert_vendor_dispatch"),
-        ver_tag + "_" + slug);
+        ver_tag + "_" + slug + "_" + rdir_hash16);
+}
+
+inline bool canonicalize_dir_path(
+    const std::string& path,
+    std::string*       out_real,
+    std::string*       err_out
+) {
+    if (out_real == nullptr) {
+        if (err_out) *err_out = "canonicalize_dir_path: NULL out_real";
+        return false;
+    }
+    out_real->clear();
+    if (path.empty()) {
+        if (err_out) *err_out = "canonicalize_dir_path: empty path";
+        return false;
+    }
+    char* raw_real = ::realpath(path.c_str(), nullptr);
+    if (raw_real == nullptr) {
+        const int saved_errno = errno;
+        if (err_out) {
+            *err_out = "realpath failed for runtime_dir '" + path +
+                       "': " + std::strerror(saved_errno);
+        }
+        return false;
+    }
+    std::unique_ptr<char, decltype(&std::free)> real_guard(raw_real, &std::free);
+    *out_real = raw_real;
+    return true;
 }
 
 struct ScopedDir {
@@ -773,8 +812,9 @@ inline bool ensure_single_non_symlink_dir(
     return true;
 }
 
-inline bool read_symlink_target(
-    const std::string& path,
+inline bool read_symlink_target_at(
+    int                dir_fd,
+    const std::string& name,
     off_t              size_hint,
     std::string*       out_target
 ) {
@@ -785,7 +825,7 @@ inline bool read_symlink_target(
     constexpr size_t kMaxCap = 65536u;
     while (cap <= kMaxCap) {
         std::string buf(cap, '\0');
-        const ssize_t n = ::readlink(path.c_str(), buf.data(), buf.size());
+        const ssize_t n = ::readlinkat(dir_fd, name.c_str(), buf.data(), buf.size());
         if (n < 0) return false;
         if (static_cast<size_t>(n) < buf.size()) {
             buf.resize(static_cast<size_t>(n));
@@ -798,11 +838,23 @@ inline bool read_symlink_target(
     return false;
 }
 
-// Non-recursively scan `runtime_dir` for LiteRT vendor dispatch/compiler plugin libraries.
+inline bool read_symlink_target(
+    const std::string& path,
+    off_t              size_hint,
+    std::string*       out_target
+) {
+    return read_symlink_target_at(AT_FDCWD, path, size_hint, out_target);
+}
+
+// Non-recursively scan `runtime_dir` for LiteRT vendor dispatch/compiler plugin libraries or any
+// subdirectory / directory-or-dangling symlink (since LiteRT's `FindLiteRtSharedLibs` walks
+// subdirectories and symlinks recursively).
 // Sets `*out_has_conflict = true` if:
-//   (i)  `active_vendor != NpuVendor::None` and any matching file is not one of
-//        `active_vendor`'s dispatch/compiler filenames; OR
-//   (ii) `active_vendor == NpuVendor::None` and >= 2 `libLiteRtDispatch_*.so` files exist.
+//   (i)   any non-`.`/`..` entry is a directory, or a symlink that is broken/looping or points
+//         to a directory (forcing isolation into a strictly flat single-vendor staging dir); OR
+//   (ii)  `active_vendor != NpuVendor::None` and any matching file is not one of
+//         `active_vendor`'s dispatch/compiler filenames; OR
+//   (iii) `active_vendor == NpuVendor::None` and >= 2 `libLiteRtDispatch_*.so` files exist.
 inline bool inspect_runtime_dir_vendor_conflict(
     const std::string& runtime_dir,
     NpuVendor          active_vendor,
@@ -823,6 +875,15 @@ inline bool inspect_runtime_dir_vendor_conflict(
         const int saved_errno = errno;
         if (err_out) {
             *err_out = "opendir failed for runtime_dir '" + runtime_dir +
+                       "': " + std::strerror(saved_errno);
+        }
+        return false;
+    }
+    const int dir_fd = ::dirfd(dir.dir);
+    if (dir_fd < 0) {
+        const int saved_errno = errno;
+        if (err_out) {
+            *err_out = "dirfd failed for runtime_dir '" + runtime_dir +
                        "': " + std::strerror(saved_errno);
         }
         return false;
@@ -852,6 +913,28 @@ inline bool inspect_runtime_dir_vendor_conflict(
         if (std::strcmp(dname, ".") == 0 || std::strcmp(dname, "..") == 0) {
             continue;
         }
+        struct stat lst {};
+        if (::fstatat(dir_fd, dname, &lst, AT_SYMLINK_NOFOLLOW) != 0) {
+            const int saved_errno = errno;
+            if (err_out) {
+                *err_out = "fstatat failed for runtime_dir entry '" +
+                           voice_qnn::join_path_simple(runtime_dir, dname) +
+                           "': " + std::strerror(saved_errno);
+            }
+            return false;
+        }
+        if (S_ISDIR(lst.st_mode)) {
+            *out_has_conflict = true;
+            return true;
+        }
+        if (S_ISLNK(lst.st_mode)) {
+            struct stat st {};
+            const int stat_rc = ::fstatat(dir_fd, dname, &st, 0);
+            if (stat_rc != 0 || S_ISDIR(st.st_mode)) {
+                *out_has_conflict = true;
+                return true;
+            }
+        }
         const std::string name(dname);
         if (!is_litert_vendor_plugin_filename(name)) {
             continue;
@@ -859,22 +942,45 @@ inline bool inspect_runtime_dir_vendor_conflict(
         if (active_vendor != NpuVendor::None) {
             if (name != want_dispatch && name != want_compiler) {
                 *out_has_conflict = true;
+                return true;
             }
         } else if (name.compare(0, kDispatchPrefixLen, kDispatchPrefix) == 0) {
             ++dispatch_count;
             if (dispatch_count >= 2u) {
                 *out_has_conflict = true;
+                return true;
             }
         }
     }
     return true;
 }
 
+inline std::string sha256_bytes_hex(const uint8_t* data, size_t len) {
+    voice_qnn::Sha256 h;
+    if (len > 0 && data != nullptr) {
+        h.update(data, len);
+    }
+    return h.final_hex(64);
+}
+
+struct ScopedFd {
+    int fd = -1;
+    explicit ScopedFd(int f) noexcept : fd(f) {}
+    ~ScopedFd() noexcept {
+        if (fd >= 0) ::close(fd);
+    }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+};
+
 // Reconcile an isolated vendor-specific staging directory containing ONLY symlinks to
 // `active_vendor`'s dispatch library (required) and compiler plugin library (optional) in
-// `realpath(runtime_dir)`. Fails closed if parent or staging dir is a symlink/non-dir, if the
-// required dispatch lib is missing, or if any subdirectory / non-removable entry exists inside
-// `staging_dir` (because LiteRT's `FindLiteRtSharedLibs` walks recursively).
+// `realpath(runtime_dir)`. Uses dirfd + `*at` syscalls (`open`, `mkdirat`, `openat` with
+// `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, `fdopendir`, `fstatat`, `readlinkat`, `unlinkat`,
+// `symlinkat`) to eliminate path-based TOCTOU races. Fails closed if parent or staging dir is
+// a symlink/non-dir, if the required dispatch lib is missing, or if any subdirectory /
+// non-removable entry exists inside `staging_dir` (because LiteRT's `FindLiteRtSharedLibs`
+// walks recursively).
 inline bool reconcile_vendor_library_dir(
     const std::string& runtime_dir,
     const std::string& staging_dir,
@@ -888,17 +994,10 @@ inline bool reconcile_vendor_library_dir(
         return false;
     }
 
-    char* raw_real = ::realpath(runtime_dir.c_str(), nullptr);
-    if (raw_real == nullptr) {
-        const int saved_errno = errno;
-        if (err_out) {
-            *err_out = "realpath failed for runtime_dir '" + runtime_dir +
-                       "': " + std::strerror(saved_errno);
-        }
+    std::string real_rdir;
+    if (!canonicalize_dir_path(runtime_dir, &real_rdir, err_out)) {
         return false;
     }
-    std::unique_ptr<char, decltype(&std::free)> real_guard(raw_real, &std::free);
-    const std::string real_rdir(raw_real);
 
     const std::string dispatch_target = voice_qnn::join_path_simple(real_rdir, dispatch_lib);
     if (!voice_qnn::file_readable_regular(dispatch_target)) {
@@ -926,8 +1025,58 @@ inline bool reconcile_vendor_library_dir(
         return false;
     }
 
-    if (!ensure_single_non_symlink_dir(parent_dir, err_out) ||
-        !ensure_single_non_symlink_dir(clean_staging, err_out)) {
+    constexpr int kDirOpenFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    int raw_parent_fd = ::open(parent_dir.c_str(), kDirOpenFlags);
+    if (raw_parent_fd < 0 && errno == ENOENT) {
+        if (::mkdir(parent_dir.c_str(), 0700) != 0 && errno != EEXIST) {
+            const int saved_errno = errno;
+            if (err_out) {
+                *err_out = "mkdir failed for vendor parent dir '" + parent_dir +
+                           "': " + std::strerror(saved_errno);
+            }
+            return false;
+        }
+        raw_parent_fd = ::open(parent_dir.c_str(), kDirOpenFlags);
+    }
+    if (raw_parent_fd < 0) {
+        const int saved_errno = errno;
+        if (err_out) {
+            *err_out = "open failed for vendor parent dir '" + parent_dir +
+                       "': " + std::strerror(saved_errno);
+        }
+        return false;
+    }
+    ScopedFd parent_fd(raw_parent_fd);
+    struct stat pst {};
+    if (::fstat(parent_fd.fd, &pst) != 0 || !S_ISDIR(pst.st_mode)) {
+        if (err_out) {
+            *err_out = "vendor parent path is not a real directory: " + parent_dir;
+        }
+        return false;
+    }
+
+    if (::mkdirat(parent_fd.fd, leaf_name.c_str(), 0700) != 0 && errno != EEXIST) {
+        const int saved_errno = errno;
+        if (err_out) {
+            *err_out = "mkdirat failed for vendor staging dir '" + clean_staging +
+                       "': " + std::strerror(saved_errno);
+        }
+        return false;
+    }
+    ScopedFd leaf_fd(::openat(parent_fd.fd, leaf_name.c_str(), kDirOpenFlags));
+    if (leaf_fd.fd < 0) {
+        const int saved_errno = errno;
+        if (err_out) {
+            *err_out = "openat failed for vendor staging dir '" + clean_staging +
+                       "': " + std::strerror(saved_errno);
+        }
+        return false;
+    }
+    struct stat lst {};
+    if (::fstat(leaf_fd.fd, &lst) != 0 || !S_ISDIR(lst.st_mode)) {
+        if (err_out) {
+            *err_out = "vendor staging path is not a real directory: " + clean_staging;
+        }
         return false;
     }
 
@@ -946,15 +1095,27 @@ inline bool reconcile_vendor_library_dir(
 
     std::vector<std::string> to_remove;
     {
-        ScopedDir dir(::opendir(clean_staging.c_str()));
-        if (dir.dir == nullptr) {
+        const int dup_fd = ::dup(leaf_fd.fd);
+        if (dup_fd < 0) {
             const int saved_errno = errno;
             if (err_out) {
-                *err_out = "opendir failed for vendor staging_dir '" + clean_staging +
+                *err_out = "dup failed for vendor staging dir '" + clean_staging +
                            "': " + std::strerror(saved_errno);
             }
             return false;
         }
+        DIR* raw_dir = ::fdopendir(dup_fd);
+        if (raw_dir == nullptr) {
+            const int saved_errno = errno;
+            ::close(dup_fd);
+            if (err_out) {
+                *err_out = "fdopendir failed for vendor staging dir '" + clean_staging +
+                           "': " + std::strerror(saved_errno);
+            }
+            return false;
+        }
+        ScopedDir dir(raw_dir);
+        ::rewinddir(dir.dir);
         while (true) {
             errno = 0;
             const struct dirent* entry = ::readdir(dir.dir);
@@ -962,7 +1123,7 @@ inline bool reconcile_vendor_library_dir(
                 if (errno != 0) {
                     const int saved_errno = errno;
                     if (err_out) {
-                        *err_out = "readdir failed for vendor staging_dir '" + clean_staging +
+                        *err_out = "readdir failed for vendor staging dir '" + clean_staging +
                                    "': " + std::strerror(saved_errno);
                     }
                     return false;
@@ -973,40 +1134,43 @@ inline bool reconcile_vendor_library_dir(
             if (std::strcmp(dname, ".") == 0 || std::strcmp(dname, "..") == 0) {
                 continue;
             }
-            const std::string name(dname);
-            const std::string entry_path = voice_qnn::join_path_simple(clean_staging, name);
             struct stat st {};
-            if (::lstat(entry_path.c_str(), &st) != 0) {
+            if (::fstatat(leaf_fd.fd, dname, &st, AT_SYMLINK_NOFOLLOW) != 0) {
                 const int saved_errno = errno;
                 if (err_out) {
-                    *err_out = "lstat failed for staging entry '" + entry_path +
+                    *err_out = "fstatat failed for staging entry '" +
+                               voice_qnn::join_path_simple(clean_staging, dname) +
                                "': " + std::strerror(saved_errno);
                 }
                 return false;
             }
             if (S_ISDIR(st.st_mode)) {
                 if (err_out) {
-                    *err_out = "unexpected subdirectory inside vendor staging_dir: " + entry_path;
+                    *err_out = "unexpected subdirectory inside vendor staging_dir: " +
+                               voice_qnn::join_path_simple(clean_staging, dname);
                 }
                 return false;
             }
             if (!S_ISLNK(st.st_mode) && !S_ISREG(st.st_mode)) {
                 if (err_out) {
-                    *err_out = "unexpected non-regular entry inside vendor staging_dir: " + entry_path;
+                    *err_out = "unexpected non-regular entry inside vendor staging_dir: " +
+                               voice_qnn::join_path_simple(clean_staging, dname);
                 }
                 return false;
             }
+            const std::string name(dname);
             if (!is_expected_name(name)) {
-                to_remove.push_back(entry_path);
+                to_remove.push_back(name);
             }
         }
     }
 
-    for (const auto& entry_path : to_remove) {
-        if (::unlink(entry_path.c_str()) != 0) {
+    for (const auto& entry_name : to_remove) {
+        if (::unlinkat(leaf_fd.fd, entry_name.c_str(), 0) != 0) {
             const int saved_errno = errno;
             if (err_out) {
-                *err_out = "failed to remove stale entry '" + entry_path +
+                *err_out = "failed to remove stale entry '" +
+                           voice_qnn::join_path_simple(clean_staging, entry_name) +
                            "': " + std::strerror(saved_errno);
             }
             return false;
@@ -1014,23 +1178,25 @@ inline bool reconcile_vendor_library_dir(
     }
 
     for (const auto& kv : expected) {
-        const std::string link_path = voice_qnn::join_path_simple(clean_staging, kv.first);
+        const std::string& lib_name = kv.first;
         const std::string& want_target = kv.second;
         struct stat st {};
         bool need_create = false;
-        if (::lstat(link_path.c_str(), &st) == 0) {
+        if (::fstatat(leaf_fd.fd, lib_name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
             if (S_ISDIR(st.st_mode)) {
                 if (err_out) {
-                    *err_out = "unexpected subdirectory at symlink path: " + link_path;
+                    *err_out = "unexpected subdirectory at symlink path: " +
+                               voice_qnn::join_path_simple(clean_staging, lib_name);
                 }
                 return false;
             }
             if (S_ISLNK(st.st_mode)) {
                 std::string cur_target;
-                if (!read_symlink_target(link_path, st.st_size, &cur_target)) {
+                if (!read_symlink_target_at(leaf_fd.fd, lib_name, st.st_size, &cur_target)) {
                     const int saved_errno = errno;
                     if (err_out) {
-                        *err_out = "readlink failed for '" + link_path +
+                        *err_out = "readlinkat failed for '" +
+                                   voice_qnn::join_path_simple(clean_staging, lib_name) +
                                    "': " + std::strerror(saved_errno);
                     }
                     return false;
@@ -1039,10 +1205,11 @@ inline bool reconcile_vendor_library_dir(
                     continue;
                 }
             }
-            if (::unlink(link_path.c_str()) != 0) {
+            if (::unlinkat(leaf_fd.fd, lib_name.c_str(), 0) != 0) {
                 const int saved_errno = errno;
                 if (err_out) {
-                    *err_out = "failed to replace entry '" + link_path +
+                    *err_out = "failed to replace entry '" +
+                               voice_qnn::join_path_simple(clean_staging, lib_name) +
                                "': " + std::strerror(saved_errno);
                 }
                 return false;
@@ -1053,40 +1220,24 @@ inline bool reconcile_vendor_library_dir(
         } else {
             const int saved_errno = errno;
             if (err_out) {
-                *err_out = "lstat failed for '" + link_path +
+                *err_out = "fstatat failed for '" +
+                           voice_qnn::join_path_simple(clean_staging, lib_name) +
                            "': " + std::strerror(saved_errno);
             }
             return false;
         }
-        if (need_create && ::symlink(want_target.c_str(), link_path.c_str()) != 0) {
+        if (need_create && ::symlinkat(want_target.c_str(), leaf_fd.fd, lib_name.c_str()) != 0) {
             const int saved_errno = errno;
             if (err_out) {
-                *err_out = "symlink failed for '" + link_path + "' -> '" + want_target +
-                           "': " + std::strerror(saved_errno);
+                *err_out = "symlinkat failed for '" +
+                           voice_qnn::join_path_simple(clean_staging, lib_name) + "' -> '" +
+                           want_target + "': " + std::strerror(saved_errno);
             }
             return false;
         }
     }
     return true;
 }
-
-inline std::string sha256_bytes_hex(const uint8_t* data, size_t len) {
-    voice_qnn::Sha256 h;
-    if (len > 0 && data != nullptr) {
-        h.update(data, len);
-    }
-    return h.final_hex(64);
-}
-
-struct ScopedFd {
-    int fd = -1;
-    explicit ScopedFd(int f) noexcept : fd(f) {}
-    ~ScopedFd() noexcept {
-        if (fd >= 0) ::close(fd);
-    }
-    ScopedFd(const ScopedFd&) = delete;
-    ScopedFd& operator=(const ScopedFd&) = delete;
-};
 
 class MappedFile;
 
