@@ -108,6 +108,22 @@ _CHAINABLE_LOGICAL_IDS = frozenset(
 _SAFE_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.mlmodelc$")
 _SAFE_FN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _MIL_FUNC_MAIN_RE = re.compile(r"^[ \t]*func[ \t]+main(?=[ \t<(])(?:[ \t]*<[^>\n]*>)?[ \t]*\(", re.MULTILINE)
+_MIL_FUNC_DECL_RE = re.compile(
+    r"^[ \t]*func[ \t]+([A-Za-z0-9_.-]+)(?:[ \t]*<[^>\n]*>)?[ \t]*\(",
+    re.MULTILINE,
+)
+_MIL_PERM_CONST_RE = re.compile(
+    r"tensor<\s*int32\s*,\s*\[\s*3\s*\]\s*>\s+([A-Za-z0-9_.$]+)\s*=\s*const\s*\([^)]*\)\s*\[[^;]*?\bval\s*=\s*tensor<\s*int32\s*,\s*\[\s*3\s*\]\s*>\s*\(\s*\[\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*\]\s*\)",
+    re.DOTALL,
+)
+_MIL_TRANSPOSE_3D_RE = re.compile(
+    r"tensor<\s*[A-Za-z0-9_]+\s*,\s*\[\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\]\s*>\s+([A-Za-z0-9_.$]+)\s*=\s*transpose\s*\(([^)]*)\)",
+    re.DOTALL,
+)
+_MIL_PERM_ARG_RE = re.compile(r"\bperm\s*=\s*([A-Za-z0-9_.$]+)")
+_MIL_PERM_INLINE_RE = re.compile(
+    r"\bperm\s*=\s*tensor<\s*int32\s*,\s*\[\s*3\s*\]\s*>\s*\(\s*\[\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*\]\s*\)"
+)
 _MIL_TENSOR_SHAPE_RE = re.compile(r"tensor<\s*(?:fp16|fp32|int8|uint8|int32|bool)\s*,\s*\[([^\]]*)\]\s*>")
 
 
@@ -298,7 +314,84 @@ def parse_vocoder_tail_strip_steps_from_mil(tail_mlc: Path) -> int | None:
     return dims[2]
 
 
-def _lint_vocoder_mil_text(mlc_path: Path) -> list[str]:
+def _find_matching_delim(text: str, open_idx: int, open_ch: str, close_ch: str) -> int:
+    depth = 0
+    in_str = False
+    escape = False
+    for i in range(open_idx, len(text)):
+        ch = text[i]
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def _iter_mil_functions(text: str) -> list[tuple[str, str]]:
+    funcs: list[tuple[str, str]] = []
+    pos = 0
+    while True:
+        match = _MIL_FUNC_DECL_RE.search(text, pos)
+        if match is None:
+            break
+        fn_name = match.group(1)
+        lp_idx = match.end() - 1
+        rp_idx = _find_matching_delim(text, lp_idx, "(", ")")
+        if rp_idx < 0:
+            break
+        brace_idx = text.find("{", rp_idx + 1)
+        if brace_idx < 0:
+            break
+        end_idx = _find_matching_delim(text, brace_idx, "{", "}")
+        if end_idx < 0:
+            break
+        funcs.append((fn_name, text[brace_idx + 1 : end_idx]))
+        pos = end_idx + 1
+    return funcs
+
+
+def _lint_bug10_transposes(model_name: str, text: str) -> list[str]:
+    errs: list[str] = []
+    for fn_name, fn_body in _iter_mil_functions(text):
+        perm_consts: dict[str, tuple[int, int, int]] = {}
+        for cm in _MIL_PERM_CONST_RE.finditer(fn_body):
+            perm_consts[cm.group(1)] = (int(cm.group(2)), int(cm.group(3)), int(cm.group(4)))
+        for tm in _MIL_TRANSPOSE_3D_RE.finditer(fn_body):
+            d0, d1, d2 = int(tm.group(1)), int(tm.group(2)), int(tm.group(3))
+            if not (d0 == d1 > 1):
+                continue
+            out_name = tm.group(4)
+            args_s = tm.group(5)
+            raw_perm: tuple[int, int, int] | None = None
+            im = _MIL_PERM_INLINE_RE.search(args_s)
+            if im is not None:
+                raw_perm = (int(im.group(1)), int(im.group(2)), int(im.group(3)))
+            else:
+                am = _MIL_PERM_ARG_RE.search(args_s)
+                if am is not None:
+                    raw_perm = perm_consts.get(am.group(1))
+            if raw_perm is not None and all(-3 <= p < 3 for p in raw_perm):
+                if tuple(p % 3 for p in raw_perm) == (1, 0, 2):
+                    errs.append(
+                        f"{model_name}: function `{fn_name}` model.mil contains banned Bug #10 rank-3 equal-dim "
+                        f"`transpose` `{out_name}` (shape=[{d0}, {d1}, {d2}], perm={list(raw_perm)})"
+                    )
+    return errs
+
+
+def _lint_mlmodelc_mil(mlc_path: Path, *, check_rank5: bool = True) -> list[str]:
     mil_path = mlc_path / "model.mil"
     if not mil_path.exists() and not mil_path.is_symlink():
         return []
@@ -311,16 +404,18 @@ def _lint_vocoder_mil_text(mlc_path: Path) -> list[str]:
     errs: list[str] = []
     if "depth_to_space(" in text:
         errs.append(f"{mlc_path.name}: model.mil contains banned `depth_to_space` op (Apple ANE Bug #9)")
-    for match in _MIL_TENSOR_SHAPE_RE.finditer(text):
-        shape_s = match.group(1).strip()
-        if not shape_s:
-            continue
-        dims = [d.strip() for d in shape_s.split(",") if d.strip()]
-        if len(dims) >= 5:
-            errs.append(
-                f"{mlc_path.name}: model.mil contains banned rank-{len(dims)} tensor [{shape_s}] (must be pure 4D)"
-            )
-            break
+    if check_rank5:
+        for match in _MIL_TENSOR_SHAPE_RE.finditer(text):
+            shape_s = match.group(1).strip()
+            if not shape_s:
+                continue
+            dims = [d.strip() for d in shape_s.split(",") if d.strip()]
+            if len(dims) >= 5:
+                errs.append(
+                    f"{mlc_path.name}: model.mil contains banned rank-{len(dims)} tensor [{shape_s}] (must be pure 4D)"
+                )
+                break
+    errs.extend(_lint_bug10_transposes(mlc_path.name, text))
     return errs
 
 
@@ -396,8 +491,8 @@ def _validate_manifest_vocoder_and_warmup(
     if disk_layout == "two_shard":
         p_front = bundle_dir / VOCODER_256_FRONT_DIR
         p_tail = bundle_dir / VOCODER_256_TAIL_DIR
-        errors.extend(_lint_vocoder_mil_text(p_front))
-        errors.extend(_lint_vocoder_mil_text(p_tail))
+        errors.extend(_lint_mlmodelc_mil(p_front))
+        errors.extend(_lint_mlmodelc_mil(p_tail))
         mil_steps: int | None = None
         mil_ok = True
         try:
@@ -632,12 +727,16 @@ def validate_16slot_bundle_static(bundle_dir: Path) -> list[str]:
     voc_layout, voc_errs = detect_vocoder_256_layout(bundle_dir)
     errors.extend(voc_errs)
     for name in (*CORE_NON_VOCODER_SUBGRAPHS, *SLOT16_LAZY_FALLBACK_SUBGRAPHS):
-        errors.extend(validate_mlmodelc_tree(bundle_dir / f"{name}.mlmodelc"))
+        mlc = bundle_dir / f"{name}.mlmodelc"
+        errors.extend(validate_mlmodelc_tree(mlc))
+        errors.extend(_lint_mlmodelc_mil(mlc, check_rank5=False))
     if voc_layout == "two_shard":
         for name in SLOT16_VOCODER_TWO_SHARD:
             errors.extend(validate_mlmodelc_tree(bundle_dir / f"{name}.mlmodelc"))
     elif voc_layout == "monolithic":
-        errors.extend(validate_mlmodelc_tree(bundle_dir / VOCODER_256_MONO_DIR))
+        mono_mlc = bundle_dir / VOCODER_256_MONO_DIR
+        errors.extend(validate_mlmodelc_tree(mono_mlc))
+        errors.extend(_lint_mlmodelc_mil(mono_mlc, check_rank5=False))
     errors.extend(_validate_manifest_vocoder_and_warmup(manifest, bundle_dir, voc_layout))
 
     # Check illegal/unexpected physical sub-shards.
