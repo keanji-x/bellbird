@@ -417,9 +417,14 @@ _COREML_CHAINABLE_SUBGRAPHS = frozenset(
     ("prompt0", "prompt1", "lyrics0", "lyrics1", "dit0", "dit1", "dit2", "tail")
 )
 _COREML_RESERVED_NON_LOGICAL_IDS = frozenset(
-    ("dspark_append", "vocoder_256", "vocoder_128")
+    ("dspark_append", "vocoder_256", "vocoder_256_a", "vocoder_256_b", "vocoder_128")
 )
-_COREML_VOCODER_DIRS = ("vocoder_256.mlmodelc", "vocoder_128.mlmodelc")
+_COREML_VOCODER_DIRS = (
+    "vocoder_256.mlmodelc",
+    "vocoder_256_a.mlmodelc",
+    "vocoder_256_b.mlmodelc",
+    "vocoder_128.mlmodelc",
+)
 _ACE_MIN_CAPACITY = 8
 _ACE_MAX_CAPACITY = 24576
 _ACE_MAX_TENSOR_LEN = 16 * 1024 * 1024
@@ -999,22 +1004,49 @@ def _validate_coreml_bundle_manifest(
                 f"Missing CoreML subgraph model directory for {sg_id!r}"
             )
 
-    # Vocoder contract: classic allows 256/128; 16-slot hybrid requires vocoder_256 only.
-    found_vocoders = [v for v in _COREML_VOCODER_DIRS if v in mlmodelc_dirs]
+    # Vocoder contract: monolithic vocoder_256 OR two-shard vocoder_256_a/b (mutually exclusive);
+    # 16-slot hybrid requires vocoder_256 (mono or pair) and forbids vocoder_128.
+    has_v256_mono = "vocoder_256.mlmodelc" in mlmodelc_dirs
+    has_v256_a = "vocoder_256_a.mlmodelc" in mlmodelc_dirs
+    has_v256_b = "vocoder_256_b.mlmodelc" in mlmodelc_dirs
+    has_v256_pair = has_v256_a and has_v256_b
+    has_v128 = "vocoder_128.mlmodelc" in mlmodelc_dirs
+    if has_v256_mono and (has_v256_a or has_v256_b):
+        raise BbpackError(
+            "Ambiguous CoreML vocoder_256: cannot mix vocoder_256.mlmodelc with vocoder_256_a/b.mlmodelc"
+        )
+    if has_v256_a != has_v256_b:
+        raise BbpackError(
+            "Incomplete two-shard CoreML vocoder_256: requires both vocoder_256_a.mlmodelc and vocoder_256_b.mlmodelc"
+        )
     if has_cpu_stages:
-        if "vocoder_256.mlmodelc" not in mlmodelc_dirs:
+        if not (has_v256_mono or has_v256_pair):
             raise BbpackError(
-                f"16-slot {COREML_CPU_STAGES_FILENAME} hybrid bundle requires vocoder_256.mlmodelc"
+                f"16-slot {COREML_CPU_STAGES_FILENAME} hybrid bundle requires vocoder_256.mlmodelc or vocoder_256_a/b.mlmodelc"
             )
-        if "vocoder_128.mlmodelc" in mlmodelc_dirs:
+        if has_v128:
             raise BbpackError(
                 f"16-slot {COREML_CPU_STAGES_FILENAME} hybrid bundle forbids vocoder_128.mlmodelc"
             )
-    elif not found_vocoders:
+    elif not (has_v256_mono or has_v256_pair or has_v128):
         raise BbpackError(
-            "CoreML bundle requires at least one of vocoder_256.mlmodelc or vocoder_128.mlmodelc"
+            "CoreML bundle requires vocoder_256.mlmodelc, vocoder_256_a/b.mlmodelc, or vocoder_128.mlmodelc"
         )
-    allowed_mlmodelc.update(found_vocoders)
+    if "coreml_vocoder_256" in root:
+        voc_meta = root["coreml_vocoder_256"]
+        if not isinstance(voc_meta, dict) or voc_meta.get("mode") not in ("monolithic", "two_shard"):
+            raise BbpackError(
+                f"{ACCEL_BUNDLE_MANIFEST_NAME} coreml_vocoder_256 must be an object with mode 'monolithic' or 'two_shard'"
+            )
+        if voc_meta["mode"] == "two_shard" and not has_v256_pair:
+            raise BbpackError(
+                f"{ACCEL_BUNDLE_MANIFEST_NAME} coreml_vocoder_256.mode is 'two_shard' but vocoder_256_a/b.mlmodelc are missing"
+            )
+        if voc_meta["mode"] == "monolithic" and not has_v256_mono:
+            raise BbpackError(
+                f"{ACCEL_BUNDLE_MANIFEST_NAME} coreml_vocoder_256.mode is 'monolithic' but vocoder_256.mlmodelc is missing"
+            )
+    allowed_mlmodelc.update(v for v in _COREML_VOCODER_DIRS if v in mlmodelc_dirs)
 
     # Reject orphaned `<name>.audit.json` not belonging to any declared logical subgraph.
     expected_audits = {f"{sg_id}.audit.json" for sg_id in declared_ids}

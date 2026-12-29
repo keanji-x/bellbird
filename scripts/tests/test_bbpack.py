@@ -1843,8 +1843,8 @@ def test_coreml_negative_security_and_manifest_guards(
     (d_orphan_audit / "orphan.audit.json").write_bytes(b'{"inputs":{}}')
     assert _try_pack(d_orphan_audit, name="orphan_audit.bbpack") == 1
 
-    # Physical asset ids (dspark_append / vocoder_256 / vocoder_128) must not be declared in logical subgraphs
-    for reserved_id in ("dspark_append", "vocoder_256", "vocoder_128"):
+    # Physical asset ids (dspark_append / vocoder_256* / vocoder_128) must not be declared in logical subgraphs
+    for reserved_id in ("dspark_append", "vocoder_256", "vocoder_256_a", "vocoder_256_b", "vocoder_128"):
         d_reserved = _make_coreml_accel_dir(tmp_path / f"d_res_{reserved_id}")
         man_path = d_reserved / "accel_bundle_manifest.json"
         man_obj = json.loads(man_path.read_text(encoding="utf-8"))
@@ -1989,6 +1989,7 @@ def _make_16slot_coreml_accel_dir(
     split_dits: tuple[str, ...] = ("dit0", "dit1", "dit2"),
     vocoders: tuple[str, ...] = ("vocoder_256",),
     drop_audits: tuple[str, ...] = (),
+    extra_manifest: dict | None = None,
 ) -> Path:
     _make_coreml_accel_dir(
         root,
@@ -1996,6 +1997,7 @@ def _make_16slot_coreml_accel_dir(
         with_split_dit2=False,
         vocoder="",
         drop_audits=drop_audits,
+        extra_manifest=extra_manifest,
     )
     import shutil
 
@@ -2169,3 +2171,94 @@ def test_coreml_r1_review_guards(tmp_path: Path, capsys: pytest.CaptureFixture[s
         _write_signed_archive(tmp_path / f"r1_{lbl}_v.bbpack", priv, qtts_bytes, "coreml", "ane", {p.relative_to(d_m).as_posix(): p.read_bytes() for p in sorted(d_m.rglob("*")) if p.is_file()})
         with pytest.raises(bbpack.BbpackError, match=pat):
             bbpack.verify_bbpack(tmp_path / f"r1_{lbl}_v.bbpack", public_key_hex=pub, require_signature=True)
+
+
+def test_coreml_16slot_two_shard_vocoder_roundtrip_and_guards(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    priv = tmp_path / "v2s.pem"
+    bbpack.main(["keygen", "--private-key", str(priv)])
+    pub = capsys.readouterr().out.strip()
+    fp_ok = bytes.fromhex("0123456789abcdef0123456789abcdef")
+    qtts_bytes = _make_qtts_bytes(fp=fp_ok)
+    qtts = tmp_path / "ace.qtts"
+    qtts.write_bytes(qtts_bytes)
+
+    def _pack(accel_dir: Path, name: str) -> tuple[int, Path, str]:
+        capsys.readouterr()
+        out = tmp_path / name
+        rc = bbpack.main([
+            "pack", "--output", str(out), "--pack-id", "ace-16slot-2s", "--model-id", "ace_music",
+            "--pack-version", "1.0.0", "--target-arch", "ane", "--accel-backend", "coreml",
+            "--model", str(qtts), "--accel-dir", str(accel_dir), "--signing-key", str(priv),
+        ])
+        return rc, out, capsys.readouterr().err
+
+    two_shard_meta = {
+        "coreml_vocoder_256": {
+            "mode": "two_shard",
+            "front": "vocoder_256_a.mlmodelc",
+            "tail": "vocoder_256_b.mlmodelc",
+            "strip_steps": 160,
+            "strip_halo": 16,
+        }
+    }
+    mono_meta = {
+        "coreml_vocoder_256": {"mode": "monolithic", "model": "vocoder_256.mlmodelc"}
+    }
+
+    # Positive round-trips: two-shard without/with coreml_vocoder_256, and monolithic with matching metadata.
+    for label, vocs, meta in [
+        ("2s_nometa", ("vocoder_256_a", "vocoder_256_b"), None),
+        ("2s_meta", ("vocoder_256_a", "vocoder_256_b"), two_shard_meta),
+        ("mono_meta", ("vocoder_256",), mono_meta),
+    ]:
+        d = _make_16slot_coreml_accel_dir(
+            tmp_path / f"ok_{label}",
+            cpu_stages_bytes=qtts_bytes,
+            vocoders=vocs,
+            extra_manifest=meta,
+        )
+        rc, arc, err = _pack(d, f"ok_{label}.bbpack")
+        assert rc == 0, f"{label}: {err}"
+        res = bbpack.verify_bbpack(arc, public_key_hex=pub, require_signature=True)
+        assert res["ok"] is True and res["signatureVerified"] is True
+
+    # Negative pack cases: coexistence, incomplete pair, hybrid + v128, contradicting/invalid metadata.
+    neg_cases = [
+        ("mix_mono_a", ("vocoder_256", "vocoder_256_a"), None, "Ambiguous"),
+        ("mix_mono_b", ("vocoder_256", "vocoder_256_b"), None, "Ambiguous"),
+        ("mix_mono_ab", ("vocoder_256", "vocoder_256_a", "vocoder_256_b"), None, "Ambiguous"),
+        ("lone_a", ("vocoder_256_a",), None, "Incomplete"),
+        ("lone_b", ("vocoder_256_b",), None, "Incomplete"),
+        ("2s_with_v128", ("vocoder_256_a", "vocoder_256_b", "vocoder_128"), None, "forbids vocoder_128"),
+        ("meta_2s_on_mono", ("vocoder_256",), two_shard_meta, "missing"),
+        ("meta_mono_on_2s", ("vocoder_256_a", "vocoder_256_b"), mono_meta, "missing"),
+        ("meta_null", ("vocoder_256_a", "vocoder_256_b"), {"coreml_vocoder_256": None}, "coreml_vocoder_256"),
+        ("meta_list", ("vocoder_256_a", "vocoder_256_b"), {"coreml_vocoder_256": []}, "coreml_vocoder_256"),
+        ("meta_bad_mode", ("vocoder_256_a", "vocoder_256_b"), {"coreml_vocoder_256": {"mode": "split"}}, "coreml_vocoder_256"),
+    ]
+    for label, vocs, meta, expected in neg_cases:
+        d = _make_16slot_coreml_accel_dir(
+            tmp_path / f"neg_{label}",
+            cpu_stages_bytes=qtts_bytes,
+            vocoders=vocs,
+            extra_manifest=meta,
+        )
+        rc, _, err = _pack(d, f"neg_{label}.bbpack")
+        assert rc == 1 and expected in err, f"{label}: rc={rc} err={err!r}"
+
+    # Reserved physical ids vocoder_256_a/b declared in logical subgraphs must fail closed.
+    for reserved_id in ("vocoder_256_a", "vocoder_256_b"):
+        d_res = _make_16slot_coreml_accel_dir(
+            tmp_path / f"res_{reserved_id}",
+            cpu_stages_bytes=qtts_bytes,
+            vocoders=("vocoder_256_a", "vocoder_256_b"),
+        )
+        man_path = d_res / "accel_bundle_manifest.json"
+        man_obj = json.loads(man_path.read_text(encoding="utf-8"))
+        man_obj["subgraphs"].append(reserved_id)
+        man_path.write_text(json.dumps(man_obj), encoding="utf-8")
+        (d_res / f"{reserved_id}.audit.json").write_bytes(b'{"inputs":{}}')
+        rc, _, err = _pack(d_res, f"res_{reserved_id}.bbpack")
+        assert rc == 1 and "must not be declared in logical 'subgraphs'" in err, f"{reserved_id}: {err}"
