@@ -100,7 +100,7 @@ _MIL_CONST_BLOB_RE = re.compile(
 
 _MIL_CONST_INLINE_RE = re.compile(
     r"tensor<\s*(fp16|fp32)\s*,\s*\[([^\]]*)\]\s*>\s+([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*const\s*\(\s*\)\s*"
-    r"\[[^\]]*val\s*=\s*tensor<\s*(?:fp16|fp32)\s*,\s*\[[^\]]*\]\s*>\s*\(\s*\[([^\]]*)\]\s*\)",
+    r"\[[^\]]*val\s*=\s*tensor<\s*(?:fp16|fp32)\s*,\s*\[[^\]]*\]\s*>\s*\(\s*(?=\[)",
     re.MULTILINE,
 )
 
@@ -194,6 +194,82 @@ def _resolve_confined_blob_path(mlc_dir: Path, mlc_resolved: Path, raw_path: str
     return resolved
 
 
+def _extract_balanced_brackets(text: str, start: int) -> tuple[str, int]:
+    """Return `(literal_with_brackets, end_idx)` for a balanced `[...]` literal starting at `start`."""
+    if start >= len(text) or text[start] != "[":
+        raise ValueError("Expected `[` at start of inline MIL tensor literal")
+    depth = 0
+    max_depth = 0
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if ch == "[":
+            depth += 1
+            if depth > max_depth:
+                max_depth = depth
+            if max_depth > 4:
+                raise ValueError(f"Inline MIL tensor literal nesting depth {max_depth} exceeds 4D")
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return text[start : idx + 1], idx + 1
+    raise ValueError("Unclosed `[` in inline MIL tensor literal")
+
+
+def _parse_inline_nested_floats(literal: str) -> list[float]:
+    """Parse a 1D..4D nested MIL numeric array literal (e.g. `[[[[0x1.8d8p-3, ...]]]]`)."""
+    vals: list[float] = []
+    depth = 0
+    tok_chars: list[str] = []
+    expect_item = True
+
+    def _flush_token() -> None:
+        nonlocal expect_item
+        raw = "".join(tok_chars).strip()
+        tok_chars.clear()
+        if not raw:
+            return
+        if not expect_item:
+            raise ValueError(f"Malformed inline MIL tensor literal near {raw!r}")
+        vals.append(_parse_inline_float_token(raw))
+        expect_item = False
+
+    for ch in literal:
+        if ch == "[":
+            if tok_chars and "".join(tok_chars).strip():
+                raise ValueError(f"Unexpected token before `[` in inline MIL literal: {literal!r}")
+            tok_chars.clear()
+            if not expect_item:
+                raise ValueError(f"Missing comma before `[` in inline MIL literal: {literal!r}")
+            depth += 1
+            if depth > 4:
+                raise ValueError(f"Inline MIL tensor literal nesting depth {depth} exceeds 4D")
+            expect_item = True
+        elif ch == "]":
+            _flush_token()
+            if depth <= 0 or expect_item:
+                raise ValueError(f"Malformed `]` or empty/trailing-comma group in inline MIL literal: {literal!r}")
+            depth -= 1
+            expect_item = False
+        elif ch == ",":
+            _flush_token()
+            if depth <= 0 or expect_item:
+                raise ValueError(f"Malformed `,` in inline MIL literal: {literal!r}")
+            expect_item = True
+        elif ch.isspace():
+            if tok_chars:
+                tok_chars.append(ch)
+        else:
+            if depth <= 0:
+                raise ValueError(f"Unexpected character {ch!r} outside brackets in inline MIL literal")
+            tok_chars.append(ch)
+
+    if depth != 0 or tok_chars:
+        raise ValueError(f"Unbalanced inline MIL tensor literal: {literal!r}")
+    if not vals:
+        raise ValueError("Empty inline MIL tensor literal")
+    return vals
+
+
 def _parse_inline_float_token(tok: str) -> float:
     """Parse CoreML MIL inline float tokens including C99 hex floats (e.g. `0x1.098p-7`, `-0x1.fp+1`)."""
     t = tok.strip()
@@ -260,13 +336,23 @@ def extract_weights_from_mlmodelc(mlc_dir: Path) -> dict[str, np.ndarray]:
         _store(key, var_name, arr.astype(np.float32))
 
     for match in _MIL_CONST_INLINE_RE.finditer(mil_text):
-        dtype_s, shape_s, var_name, vals_s = match.groups()
+        dtype_s, shape_s, var_name = match.groups()
         key = _normalize_mil_var_name(var_name)
         if key is None:
             continue
         shape = _parse_shape(shape_s)
-        tokens = [t.strip() for t in vals_s.split(",") if t.strip()]
-        vals = [_parse_inline_float_token(tok) for tok in tokens]
+        count = int(np.prod(shape)) if shape else 1
+        if count <= 0:
+            raise ValueError(f"Invalid empty shape {shape} for {var_name!r}")
+        literal, lit_end = _extract_balanced_brackets(mil_text, match.end())
+        rest = mil_text[lit_end:].lstrip()
+        if not rest.startswith(")"):
+            raise ValueError(f"Malformed inline MIL constant closing parenthesis for {var_name!r}")
+        vals = _parse_inline_nested_floats(literal)
+        if len(vals) != count:
+            raise ValueError(
+                f"Inline MIL constant {var_name!r}: element count {len(vals)} != expected {count} for shape {shape}"
+            )
         np_dt = np.float16 if dtype_s == "fp16" else np.float32
         arr_f32 = np.asarray(vals, dtype=np_dt).astype(np.float32).reshape(shape)
         _store(key, var_name, arr_f32)

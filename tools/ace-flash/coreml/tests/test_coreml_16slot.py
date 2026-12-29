@@ -1516,9 +1516,14 @@ def test_vocoder_extract_c99_hex_floats_names_confinement_and_staging(tmp_path: 
                 f"tensor<fp16, [2]> {mil_name} = const()[name = string(\"{mil_name}\"), val = tensor<fp16, [2]>([0x1.098p-7, -0x1.fp+1])];"
             )
         elif key == "block.0.alpha":
-            hex_vals = ", ".join(["0x1.098p-7"] * 8)
+            hex_vals = ", ".join(["0x1.8d8p-3", "0x1.aap+0", "-0x1.fp+1", "0x1.098p-7", "0x0p+0", "0x1p+0", "-0x1p-2", "0x1.5p-1"])
             mil_lines.append(
-                f"tensor<fp16, [1, 1, 1, 8]> {mil_name} = const()[name = string(\"{mil_name}\"), val = tensor<fp16, [1, 1, 1, 8]>([{hex_vals}])];"
+                f"tensor<fp16, [1, 1, 1, 8]> {mil_name} = const()[name = string(\"{mil_name}\"), val = tensor<fp16, [1, 1, 1, 8]>([[[[{hex_vals}]]]])];"
+            )
+        elif key == "block.0.inverse_beta":
+            hex_vals = ", ".join(["0x1.0p+0"] * 8)
+            mil_lines.append(
+                f"tensor<fp16, [1, 1, 1, 8]> {mil_name} = const()[name = string(\"{mil_name}\"), val = tensor<fp16, [1, 1, 1, 8]>([[[[{hex_vals}]]]])];"
             )
         else:
             blob_parts.append(b"\x00" * 64 + arr.tobytes())
@@ -1535,6 +1540,20 @@ def test_vocoder_extract_c99_hex_floats_names_confinement_and_staging(tmp_path: 
     assert extracted["output.bias"][0] == pytest.approx(float(np.float16(float.fromhex("0x1.098p-7"))))
     assert extracted["output.bias"][1] == pytest.approx(-3.875)
     assert extracted["block.0.alpha"].shape == (8,)
+    assert extracted["block.0.alpha"][0] == pytest.approx(float(np.float16(float.fromhex("0x1.8d8p-3"))))
+    assert extracted["block.0.alpha"][1] == pytest.approx(float(np.float16(float.fromhex("0x1.aap+0"))))
+    assert extracted["block.0.inverse_beta"].shape == (8,)
+    assert np.allclose(extracted["block.0.inverse_beta"], 1.0)
+
+    # Reject malformed/non-numeric tokens, unbalanced brackets, and length mismatch in 4D literals.
+    for bad_inline in (
+        'tensor<fp16, [1, 1, 1, 8]> blocks_0_alpha_to_fp16 = const()[val = tensor<fp16, [1, 1, 1, 8]>([[[[0x1.8d8p-3, not_a_num, 0, 0, 0, 0, 0, 0]]]])];',
+        'tensor<fp16, [1, 1, 1, 8]> blocks_0_alpha_to_fp16 = const()[val = tensor<fp16, [1, 1, 1, 8]>([[[[0x1.8d8p-3, 0.0]]]])];',
+        'tensor<fp16, [1, 1, 1, 8]> blocks_0_alpha_to_fp16 = const()[val = tensor<fp16, [1, 1, 1, 8]>([[[[0x1.8d8p-3, 0, 0, 0, 0, 0, 0, 0]]])];',
+    ):
+        (mlc / "model.mil").write_text(bad_inline, encoding="utf-8")
+        with pytest.raises(ValueError):
+            ev.extract_weights_from_mlmodelc(mlc)
 
     # Reject duplicate normalized key.
     (mlc / "model.mil").write_text(
