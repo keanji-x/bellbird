@@ -17,7 +17,8 @@ use crate::common::{
     check_accel_policy, check_ane_policy, check_bundle_requirements, resolve_bundle_dir,
 };
 use crate::ffi::is_apple_ane_available;
-use crate::vocoder::CoreMlLatentDecoder;
+use crate::residency::CoreMlStageResidency;
+use crate::vocoder::{CoreMlLatentDecoder, CoreMlVocoderConfig};
 
 /// [`ModelFactory`] implementation for ACE Music Flash on Apple Silicon (CoreML ANE).
 #[derive(Debug, Default, Clone, Copy)]
@@ -58,11 +59,19 @@ impl ModelFactory for AppleAceModelFactory {
             ));
         }
 
-        let backend =
-            CoreMlAccelBackend::from_ace_config_with_cpu_stages(&cfg, validated.cpu_stages);
+        let residency = Arc::new(CoreMlStageResidency::new());
+        let backend = CoreMlAccelBackend::from_ace_config_with_cpu_stages_and_residency(
+            &cfg,
+            validated.cpu_stages,
+            Arc::clone(&residency),
+        );
         cfg.verify_against_backend(&backend)?;
         let backend_arc: Arc<dyn AccelBackend> = Arc::new(backend);
-        let vocoder = Arc::new(CoreMlLatentDecoder::open_bundle(&bundle_dir)?);
+        let vocoder = Arc::new(CoreMlLatentDecoder::open_bundle_with_residency(
+            &bundle_dir,
+            CoreMlVocoderConfig::default(),
+            residency,
+        )?);
 
         let pipeline = Arc::new(
             AceMusicPipeline::with_backend_and_decoder(

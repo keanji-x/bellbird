@@ -21,6 +21,8 @@ pub mod cpu_stages;
 #[cfg(feature = "ace")]
 pub mod factory;
 #[cfg(feature = "ace")]
+pub mod residency;
+#[cfg(feature = "ace")]
 pub mod vocoder;
 
 #[cfg(feature = "ming")]
@@ -61,6 +63,8 @@ pub use cpu_stages::{
 };
 #[cfg(feature = "ace")]
 pub use factory::AppleAceModelFactory;
+#[cfg(feature = "ace")]
+pub use residency::{CoreMlModelKey, CoreMlStage, StageReleaseGuard, StageResidency};
 #[cfg(feature = "ace")]
 pub use vocoder::{decode_128_via_256, CoreMlLatentDecoder, CoreMlVocoderConfig};
 
