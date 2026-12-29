@@ -28,7 +28,14 @@ use crate::cpu_stages::{
 };
 
 pub const MAX_AUDIT_JSON_BYTES: u64 = 64 * 1024;
+pub const MAX_BUNDLE_MANIFEST_BYTES: u64 = 64 * 1024;
+pub const MAX_VOCODER_TAIL_MIL_BYTES: u64 = 1024 * 1024;
 pub const DEFAULT_MAX_CHAIN_SHARDS: usize = 2;
+
+/// Exact receptive field halo for `vocoder_256_b` (`blocks_3..7 + out_conv`: `5*2 + 3 = 13`).
+pub const VOCODER_MIN_STRIP_HALO: usize = 13;
+/// Default strip halo for two-shard `vocoder_256_a + vocoder_256_b` when manifest omits it.
+pub const VOCODER_DEFAULT_STRIP_HALO: usize = 16;
 
 /// Steady-state active CoreML ANE function budget for the 16-slot hybrid layout:
 /// `music0..5` (`verify_8`, 6) + `dspark_draft` (1) + `dspark_append` (`n4`, 1) +
@@ -39,6 +46,20 @@ pub const HYBRID_STEADY_ANE_FUNCTIONS: usize = 16;
 /// lazily triggers `music0..5 decode_1`: 16 + 6 = **22 functions (44 E5RT bundles)**, still well
 /// under M4 Pro's 52-bundle and M3 Pro's 60-bundle E5RT LRU ceilings.
 pub const HYBRID_PEAK_ANE_FUNCTIONS: usize = 22;
+
+/// Steady-state active CoreML ANE function budget for the 8GB-safe two-shard vocoder layout
+/// (`vocoder_256_a` + `vocoder_256_b` instead of monolithic `vocoder_256`): **17 functions (34 E5RT bundles)**.
+pub const HYBRID_TWO_SHARD_VOCODER_STEADY_ANE_FUNCTIONS: usize = 17;
+
+/// Worst-case active CoreML ANE function count with two-shard vocoder when an extreme song tail
+/// lazily triggers `music0..5 decode_1`: 17 + 6 = **23 functions (46 E5RT bundles)**.
+pub const HYBRID_TWO_SHARD_VOCODER_PEAK_ANE_FUNCTIONS: usize = 23;
+
+const VOCODER_256_MONO_DIR: &str = "vocoder_256.mlmodelc";
+const VOCODER_256_FRONT_DIR: &str = "vocoder_256_a.mlmodelc";
+const VOCODER_256_TAIL_DIR: &str = "vocoder_256_b.mlmodelc";
+const VOCODER_FEAT_CHANNELS: usize = 512;
+const VOCODER_FEAT_FREQ: usize = 32;
 
 const BASE_REQUIRED_SUBGRAPHS: [&str; 18] = [
     "prompt0",
@@ -73,6 +94,149 @@ pub(crate) fn supports_physical_subshard_chain(subgraph_id: &str) -> bool {
     )
 }
 
+/// Two-shard pure-FP16 `vocoder_256_a.mlmodelc` + `vocoder_256_b.mlmodelc` specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Vocoder256TwoShard {
+    pub front: PathBuf,
+    pub tail: PathBuf,
+    pub strip_steps: usize,
+    pub strip_halo: usize,
+}
+
+/// Resolved 256-frame CoreML vocoder layout (either legacy monolithic or 8GB-safe two-shard).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Vocoder256Spec {
+    Monolithic(PathBuf),
+    TwoShard(Vocoder256TwoShard),
+}
+
+impl Vocoder256Spec {
+    pub fn primary_path(&self) -> &Path {
+        match self {
+            Self::Monolithic(p) => p.as_path(),
+            Self::TwoShard(ts) => ts.front.as_path(),
+        }
+    }
+}
+
+/// Single overlapping strip execution plan for two-shard `vocoder_256_b`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VocoderStripPlan {
+    pub src_start: usize,
+    pub src_end: usize,
+    pub crop_start: usize,
+    pub crop_end: usize,
+    pub dst_start: usize,
+}
+
+/// Data-driven warmup entry emitted in `accel_bundle_manifest.json` (`coreml_warmup_models`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreMlWarmupEntry {
+    pub model: String,
+    pub function: Option<String>,
+}
+
+/// Build an exact overlapping strip partition covering `0..total_steps` for `vocoder_256_b`.
+pub fn build_vocoder_strip_plan(
+    total_steps: usize,
+    strip_steps: usize,
+    strip_halo: usize,
+) -> Result<Vec<VocoderStripPlan>, TtsError> {
+    if total_steps == 0 {
+        return Err(invalid("vocoder strip plan: total_steps must be > 0"));
+    }
+    if strip_halo < VOCODER_MIN_STRIP_HALO {
+        return Err(invalid(format!(
+            "vocoder strip plan: strip_halo={strip_halo} must be >= {VOCODER_MIN_STRIP_HALO}"
+        )));
+    }
+    let two_halo = strip_halo
+        .checked_mul(2)
+        .ok_or_else(|| invalid("vocoder strip plan: strip_halo overflow"))?;
+    if strip_steps <= two_halo {
+        return Err(invalid(format!(
+            "vocoder strip plan: strip_steps={strip_steps} must be > 2 * strip_halo ({two_halo})"
+        )));
+    }
+    if strip_steps > total_steps {
+        return Err(invalid(format!(
+            "vocoder strip plan: strip_steps={strip_steps} must be <= total_steps={total_steps}"
+        )));
+    }
+
+    let valid = strip_steps - two_halo;
+    let mut strips = Vec::new();
+    let mut pos = 0usize;
+    while pos < total_steps {
+        let plan = if pos == 0 {
+            let take = valid.min(total_steps);
+            VocoderStripPlan {
+                src_start: 0,
+                src_end: strip_steps,
+                crop_start: 0,
+                crop_end: take,
+                dst_start: 0,
+            }
+        } else if total_steps - pos <= valid {
+            let take = total_steps - pos;
+            VocoderStripPlan {
+                src_start: total_steps - strip_steps,
+                src_end: total_steps,
+                crop_start: strip_steps - take,
+                crop_end: strip_steps,
+                dst_start: pos,
+            }
+        } else {
+            let src_start = pos.saturating_sub(strip_halo).min(total_steps - strip_steps);
+            let crop_start = pos - src_start;
+            VocoderStripPlan {
+                src_start,
+                src_end: src_start + strip_steps,
+                crop_start,
+                crop_end: crop_start + valid,
+                dst_start: pos,
+            }
+        };
+        let take = plan.crop_end - plan.crop_start;
+        if plan.src_end > total_steps
+            || plan.src_end - plan.src_start != strip_steps
+            || plan.crop_end > strip_steps
+            || take == 0
+        {
+            return Err(invalid(format!(
+                "vocoder strip plan produced invalid strip {plan:?} for total_steps={total_steps}, strip_steps={strip_steps}"
+            )));
+        }
+        if (plan.src_start > 0 && plan.crop_start < strip_halo)
+            || (plan.src_end < total_steps && strip_steps - plan.crop_end < strip_halo)
+        {
+            return Err(invalid(format!(
+                "vocoder strip plan lacks required halo={strip_halo} on inner seam: {plan:?}"
+            )));
+        }
+        pos = plan.dst_start + take;
+        strips.push(plan);
+    }
+
+    let mut covered = 0usize;
+    for s in &strips {
+        let take = s.crop_end - s.crop_start;
+        if s.dst_start != covered {
+            return Err(invalid(format!(
+                "vocoder strip plan gap/overlap at dst={} (expected {covered})",
+                s.dst_start
+            )));
+        }
+        covered += take;
+    }
+    if covered != total_steps {
+        return Err(invalid(format!(
+            "vocoder strip plan covered {covered} steps != total_steps={total_steps}"
+        )));
+    }
+    Ok(strips)
+}
+
 /// Summary returned after validating a read-only CoreML ACE bundle directory.
 #[derive(Debug, Clone)]
 pub struct ValidatedCoreMlBundle {
@@ -81,7 +245,9 @@ pub struct ValidatedCoreMlBundle {
     pub subgraphs: Vec<String>,
     pub requirements: BundleRequirements,
     pub vocoder_256: Option<PathBuf>,
+    pub vocoder_256_spec: Option<Vocoder256Spec>,
     pub vocoder_128: Option<PathBuf>,
+    pub warmup_models: Vec<CoreMlWarmupEntry>,
     pub has_cpu_stages: bool,
     /// Single opened & validated `CpuStagesStore` handed directly to `CoreMlAccelBackend`
     /// so validation and runtime share the exact same instance (zero double-open / mode drift).
@@ -221,44 +387,309 @@ pub fn resolve_subgraph_model_paths(
     )))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ManifestVocoder256Spec {
+    Monolithic,
+    TwoShard {
+        strip_steps: usize,
+        strip_halo: usize,
+    },
+}
+
+fn read_bounded_json_object(path: &Path, max_bytes: u64, label: &str) -> Result<serde_json::Value, TtsError> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| invalid(format!("missing {label}: {e}")))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(invalid(format!(
+            "{label} must be a regular non-symlink file: {}",
+            path.display()
+        )));
+    }
+    if meta.len() == 0 || meta.len() > max_bytes {
+        return Err(invalid(format!(
+            "{label} size {} out of bounds (1..={max_bytes}): {}",
+            meta.len(),
+            path.display()
+        )));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| invalid(format!("open {label} {}: {e}", path.display())))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| invalid(format!("read {label} {}: {e}", path.display())))?;
+    if buf.is_empty() || buf.len() as u64 > max_bytes {
+        return Err(invalid(format!("{label} out of bounds: {}", path.display())));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&buf)
+        .map_err(|e| invalid(format!("malformed {label} {}: {e}", path.display())))?;
+    if !parsed.is_object() {
+        return Err(invalid(format!(
+            "{label} must be a JSON object: {}",
+            path.display()
+        )));
+    }
+    Ok(parsed)
+}
+
 fn read_audit_json_object(bundle_dir: &Path, subgraph_id: &str) -> Result<serde_json::Value, TtsError> {
     if !is_safe_id(subgraph_id) {
         return Err(invalid(format!("unsafe subgraph id: {subgraph_id:?}")));
     }
     let path = bundle_dir.join(format!("{subgraph_id}.audit.json"));
-    let meta = std::fs::symlink_metadata(&path)
-        .map_err(|e| invalid(format!("missing audit JSON for `{subgraph_id}`: {e}")))?;
+    read_bounded_json_object(&path, MAX_AUDIT_JSON_BYTES, &format!("audit JSON for `{subgraph_id}`"))
+}
+
+fn parse_manifest_vocoder_256_spec(manifest: &serde_json::Value) -> Result<Option<ManifestVocoder256Spec>, TtsError> {
+    let Some(raw) = manifest.get("coreml_vocoder_256") else {
+        return Ok(None);
+    };
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| invalid("manifest coreml_vocoder_256 must be a JSON object"))?;
+    let mode = obj
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| invalid("manifest coreml_vocoder_256.mode must be a string"))?;
+    match mode {
+        "two_shard" => {
+            let front = obj
+                .get("front")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| invalid("manifest coreml_vocoder_256.front must be a string"))?;
+            let tail = obj
+                .get("tail")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| invalid("manifest coreml_vocoder_256.tail must be a string"))?;
+            if front != VOCODER_256_FRONT_DIR {
+                return Err(invalid(format!(
+                    "manifest coreml_vocoder_256.front must be `{VOCODER_256_FRONT_DIR}`, got {front:?}"
+                )));
+            }
+            if tail != VOCODER_256_TAIL_DIR {
+                return Err(invalid(format!(
+                    "manifest coreml_vocoder_256.tail must be `{VOCODER_256_TAIL_DIR}`, got {tail:?}"
+                )));
+            }
+            let strip_steps = obj
+                .get("strip_steps")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| v > 0)
+                .ok_or_else(|| {
+                    invalid("manifest coreml_vocoder_256.strip_steps must be a positive integer")
+                })?;
+            let strip_halo = obj
+                .get("strip_halo")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| v >= VOCODER_MIN_STRIP_HALO)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "manifest coreml_vocoder_256.strip_halo must be an integer >= {VOCODER_MIN_STRIP_HALO}"
+                    ))
+                })?;
+            Ok(Some(ManifestVocoder256Spec::TwoShard {
+                strip_steps,
+                strip_halo,
+            }))
+        }
+        "monolithic" => {
+            if let Some(model_val) = obj.get("model") {
+                let model = model_val
+                    .as_str()
+                    .ok_or_else(|| invalid("manifest coreml_vocoder_256.model must be a string"))?;
+                if model != VOCODER_256_MONO_DIR {
+                    return Err(invalid(format!(
+                        "manifest coreml_vocoder_256.model must be `{VOCODER_256_MONO_DIR}`, got {model:?}"
+                    )));
+                }
+            }
+            Ok(Some(ManifestVocoder256Spec::Monolithic))
+        }
+        other => Err(invalid(format!(
+            "unsupported manifest coreml_vocoder_256.mode: {other:?}"
+        ))),
+    }
+}
+
+fn read_manifest_vocoder_256_spec(bundle_dir: &Path) -> Result<Option<ManifestVocoder256Spec>, TtsError> {
+    let path = bundle_dir.join("accel_bundle_manifest.json");
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(invalid(format!("stat accel_bundle_manifest.json: {e}"))),
+    }
+    let obj = read_bounded_json_object(&path, MAX_BUNDLE_MANIFEST_BYTES, "accel_bundle_manifest.json")?;
+    parse_manifest_vocoder_256_spec(&obj)
+}
+
+fn parse_manifest_warmup_models(manifest: &serde_json::Value) -> Result<Vec<CoreMlWarmupEntry>, TtsError> {
+    let Some(raw) = manifest.get("coreml_warmup_models") else {
+        return Ok(Vec::new());
+    };
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| invalid("manifest coreml_warmup_models must be a JSON array"))?;
+    if arr.is_empty() {
+        return Err(invalid("manifest coreml_warmup_models must be non-empty when present"));
+    }
+    let mut entries = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let obj = item.as_object().ok_or_else(|| {
+            invalid(format!("manifest coreml_warmup_models[{idx}] must be an object"))
+        })?;
+        let model = obj
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "manifest coreml_warmup_models[{idx}].model must be a string"
+                ))
+            })?;
+        if !model.ends_with(".mlmodelc") || !is_safe_filename(model) {
+            return Err(invalid(format!(
+                "manifest coreml_warmup_models[{idx}].model invalid: {model:?}"
+            )));
+        }
+        let function = match obj.get("function") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => {
+                let s = v.as_str().ok_or_else(|| {
+                    invalid(format!(
+                        "manifest coreml_warmup_models[{idx}].function must be a string or null"
+                    ))
+                })?;
+                if !is_safe_id(s) {
+                    return Err(invalid(format!(
+                        "manifest coreml_warmup_models[{idx}].function unsafe: {s:?}"
+                    )));
+                }
+                Some(s.to_string())
+            }
+        };
+        entries.push(CoreMlWarmupEntry {
+            model: model.to_string(),
+            function,
+        });
+    }
+    Ok(entries)
+}
+
+/// Read-only bounded parser extracting `T` from `vocoder_256_b.mlmodelc/model.mil`'s
+/// `func main` input signature `tensor<fp16, [1, 512, T, 32]>`.
+///
+/// Returns `Ok(None)` when `model.mil` is absent, and fails closed if `model.mil` is a symlink,
+/// exceeds [`MAX_VOCODER_TAIL_MIL_BYTES`], or declares a malformed/non-FP16/wrong-shape input.
+pub fn parse_vocoder_tail_strip_steps_from_mil(tail_mlc: &Path) -> Result<Option<usize>, TtsError> {
+    let mil_path = tail_mlc.join("model.mil");
+    let meta = match std::fs::symlink_metadata(&mil_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(invalid(format!(
+                "stat {}: {e}",
+                mil_path.display()
+            )));
+        }
+    };
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(invalid(format!(
-            "audit JSON must be a regular non-symlink file: {}",
-            path.display()
+            "vocoder tail model.mil must be a regular non-symlink file: {}",
+            mil_path.display()
         )));
     }
-    if meta.len() == 0 || meta.len() > MAX_AUDIT_JSON_BYTES {
+    if meta.len() == 0 || meta.len() > MAX_VOCODER_TAIL_MIL_BYTES {
         return Err(invalid(format!(
-            "audit JSON size {} out of bounds (1..={MAX_AUDIT_JSON_BYTES}): {}",
+            "vocoder tail model.mil size {} out of bounds (1..={MAX_VOCODER_TAIL_MIL_BYTES}): {}",
             meta.len(),
-            path.display()
+            mil_path.display()
         )));
     }
-    let file = std::fs::File::open(&path)
-        .map_err(|e| invalid(format!("open audit JSON {}: {e}", path.display())))?;
+    let file = std::fs::File::open(&mil_path)
+        .map_err(|e| invalid(format!("open {}: {e}", mil_path.display())))?;
     let mut buf = Vec::new();
-    file.take(MAX_AUDIT_JSON_BYTES + 1)
+    file.take(MAX_VOCODER_TAIL_MIL_BYTES + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| invalid(format!("read audit JSON {}: {e}", path.display())))?;
-    if buf.is_empty() || buf.len() as u64 > MAX_AUDIT_JSON_BYTES {
-        return Err(invalid(format!("audit JSON out of bounds: {}", path.display())));
-    }
-    let parsed: serde_json::Value = serde_json::from_slice(&buf)
-        .map_err(|e| invalid(format!("malformed audit JSON {}: {e}", path.display())))?;
-    if !parsed.is_object() {
+        .map_err(|e| invalid(format!("read {}: {e}", mil_path.display())))?;
+    if buf.is_empty() || buf.len() as u64 > MAX_VOCODER_TAIL_MIL_BYTES {
         return Err(invalid(format!(
-            "audit JSON must be a JSON object: {}",
-            path.display()
+            "vocoder tail model.mil out of bounds: {}",
+            mil_path.display()
         )));
     }
-    Ok(parsed)
+    let text = std::str::from_utf8(&buf)
+        .map_err(|e| invalid(format!("vocoder tail model.mil is not valid UTF-8: {e}")))?;
+
+    let main_idx = text
+        .find("func main")
+        .ok_or_else(|| invalid("vocoder_256_b model.mil missing `func main` declaration"))?;
+    let after_main = &text[main_idx..];
+    let body_idx = after_main
+        .find('{')
+        .ok_or_else(|| invalid("vocoder_256_b model.mil `func main` missing `{`"))?;
+    let header = &after_main[..body_idx];
+    let open_paren = header
+        .find('(')
+        .ok_or_else(|| invalid("vocoder_256_b model.mil `func main` missing `(`"))?;
+    let close_paren = header
+        .rfind(')')
+        .ok_or_else(|| invalid("vocoder_256_b model.mil `func main` missing `)`"))?;
+    if close_paren <= open_paren {
+        return Err(invalid(
+            "vocoder_256_b model.mil `func main` has malformed parameter list",
+        ));
+    }
+    let compact: String = header[open_paren + 1..close_paren]
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let tensor_idx = compact
+        .find("tensor<")
+        .ok_or_else(|| invalid("vocoder_256_b model.mil `func main` missing input `tensor<...>`"))?;
+    let spec_start = tensor_idx + "tensor<".len();
+    let spec_end = compact[spec_start..]
+        .find('>')
+        .map(|i| spec_start + i)
+        .ok_or_else(|| invalid("vocoder_256_b model.mil `func main` has unclosed `tensor<`"))?;
+    let spec = &compact[spec_start..spec_end];
+    let (dtype, shape_raw) = spec
+        .split_once(',')
+        .ok_or_else(|| invalid(format!("vocoder_256_b model.mil malformed tensor spec: `{spec}`")))?;
+    if dtype != "fp16" {
+        return Err(invalid(format!(
+            "vocoder_256_b model.mil input dtype must be fp16, got `{dtype}`"
+        )));
+    }
+    let shape_inner = shape_raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(|| {
+            invalid(format!(
+                "vocoder_256_b model.mil malformed input shape: `{shape_raw}`"
+            ))
+        })?;
+    let dims: Vec<usize> = shape_inner
+        .split(',')
+        .map(|d| {
+            d.parse::<usize>().map_err(|_| {
+                invalid(format!(
+                    "vocoder_256_b model.mil non-integer input dim `{d}` in `[{shape_inner}]`"
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if dims.len() != 4
+        || dims[0] != 1
+        || dims[1] != VOCODER_FEAT_CHANNELS
+        || dims[3] != VOCODER_FEAT_FREQ
+        || dims[2] == 0
+    {
+        return Err(invalid(format!(
+            "vocoder_256_b model.mil input shape must be [1, {VOCODER_FEAT_CHANNELS}, T, {VOCODER_FEAT_FREQ}], got {dims:?}"
+        )));
+    }
+    Ok(Some(dims[2]))
 }
 
 /// Validate a single `<id>.audit.json` file strictly read-only (no symlink, bounded <= 64 KiB,
@@ -317,15 +748,91 @@ pub(crate) fn read_lm_align_attn_cap(
 }
 
 /// Resolve and validate available CoreML vocoder `.mlmodelc` directories in `bundle_dir`.
-/// Returns `(vocoder_256, vocoder_128)` requiring at least one valid vocoder.
-pub fn resolve_vocoder_paths(
+///
+/// Supports both legacy monolithic `vocoder_256.mlmodelc` and 8GB-safe two-shard
+/// `vocoder_256_a.mlmodelc` + `vocoder_256_b.mlmodelc`, failing closed on symlinks,
+/// ambiguous coexistence, lone shards, or manifest vs `model.mil` disagreement.
+pub fn resolve_vocoder_spec(
     bundle_dir: &Path,
     allow_256: bool,
-) -> Result<(Option<PathBuf>, Option<PathBuf>), TtsError> {
-    let p256 = bundle_dir.join("vocoder_256.mlmodelc");
-    let v256 = if allow_256 && is_real_non_symlink_dir(&p256)? {
-        validate_mlmodelc_dir(&p256)?;
-        Some(p256)
+) -> Result<(Option<Vocoder256Spec>, Option<PathBuf>), TtsError> {
+    let p_mono = bundle_dir.join(VOCODER_256_MONO_DIR);
+    let p_front = bundle_dir.join(VOCODER_256_FRONT_DIR);
+    let p_tail = bundle_dir.join(VOCODER_256_TAIL_DIR);
+
+    let has_mono = is_real_non_symlink_dir(&p_mono)?;
+    let has_front = is_real_non_symlink_dir(&p_front)?;
+    let has_tail = is_real_non_symlink_dir(&p_tail)?;
+
+    if has_mono && (has_front || has_tail) {
+        return Err(invalid(format!(
+            "ambiguous CoreML vocoder_256 layout in {}: both `{VOCODER_256_MONO_DIR}` and two-shard `_a`/`_b` exist",
+            bundle_dir.display()
+        )));
+    }
+    if has_front != has_tail {
+        let present = if has_front {
+            VOCODER_256_FRONT_DIR
+        } else {
+            VOCODER_256_TAIL_DIR
+        };
+        return Err(invalid(format!(
+            "incomplete two-shard CoreML vocoder_256 in {}: found only `{present}` (need both `{VOCODER_256_FRONT_DIR}` and `{VOCODER_256_TAIL_DIR}`)",
+            bundle_dir.display()
+        )));
+    }
+
+    let v256_spec = if allow_256 && has_front && has_tail {
+        validate_mlmodelc_dir(&p_front)?;
+        validate_mlmodelc_dir(&p_tail)?;
+        let man_spec = read_manifest_vocoder_256_spec(bundle_dir)?;
+        let (man_steps, man_halo) = match man_spec {
+            Some(ManifestVocoder256Spec::TwoShard {
+                strip_steps,
+                strip_halo,
+            }) => (Some(strip_steps), Some(strip_halo)),
+            Some(ManifestVocoder256Spec::Monolithic) => {
+                return Err(invalid(
+                    "manifest coreml_vocoder_256.mode is `monolithic` but bundle contains two-shard vocoder_256_a/b.mlmodelc",
+                ));
+            }
+            None => (None, None),
+        };
+        let mil_steps = parse_vocoder_tail_strip_steps_from_mil(&p_tail)?;
+        if let (Some(ms), Some(ts)) = (man_steps, mil_steps) {
+            if ms != ts {
+                return Err(invalid(format!(
+                    "vocoder_256_b strip_steps mismatch: manifest={ms} vs model.mil={ts}"
+                )));
+            }
+        }
+        let strip_steps = man_steps.or(mil_steps).ok_or_else(|| {
+            invalid(
+                "two-shard vocoder_256 requires strip_steps from accel_bundle_manifest.json (`coreml_vocoder_256`) or vocoder_256_b.mlmodelc/model.mil",
+            )
+        })?;
+        let strip_halo = man_halo.unwrap_or(VOCODER_DEFAULT_STRIP_HALO);
+        let _ = build_vocoder_strip_plan(
+            voice_ace::audio::ACE_STFT_STEPS_256,
+            strip_steps,
+            strip_halo,
+        )?;
+        Some(Vocoder256Spec::TwoShard(Vocoder256TwoShard {
+            front: p_front,
+            tail: p_tail,
+            strip_steps,
+            strip_halo,
+        }))
+    } else if allow_256 && has_mono {
+        validate_mlmodelc_dir(&p_mono)?;
+        if let Some(ManifestVocoder256Spec::TwoShard { .. }) =
+            read_manifest_vocoder_256_spec(bundle_dir)?
+        {
+            return Err(invalid(
+                "manifest coreml_vocoder_256.mode is `two_shard` but bundle contains monolithic vocoder_256.mlmodelc",
+            ));
+        }
+        Some(Vocoder256Spec::Monolithic(p_mono))
     } else {
         None
     };
@@ -338,13 +845,23 @@ pub fn resolve_vocoder_paths(
         None
     };
 
-    if v256.is_none() && v128.is_none() {
+    if v256_spec.is_none() && v128.is_none() {
         return Err(invalid(format!(
-            "no valid CoreML vocoder (vocoder_256.mlmodelc or vocoder_128.mlmodelc) in {}",
+            "no valid CoreML vocoder (vocoder_256.mlmodelc, vocoder_256_a/b.mlmodelc, or vocoder_128.mlmodelc) in {}",
             bundle_dir.display()
         )));
     }
-    Ok((v256, v128))
+    Ok((v256_spec, v128))
+}
+
+/// Resolve and validate available CoreML vocoder `.mlmodelc` directories in `bundle_dir`.
+/// Returns `(vocoder_256_primary, vocoder_128)` requiring at least one valid vocoder.
+pub fn resolve_vocoder_paths(
+    bundle_dir: &Path,
+    allow_256: bool,
+) -> Result<(Option<PathBuf>, Option<PathBuf>), TtsError> {
+    let (v256_spec, v128) = resolve_vocoder_spec(bundle_dir, allow_256)?;
+    Ok((v256_spec.map(|s| s.primary_path().to_path_buf()), v128))
 }
 
 /// Validate an entire CoreML ACE bundle directory strictly read-only.
@@ -381,6 +898,14 @@ pub fn validate_coreml_bundle_with_chain_limit(
             }
         };
 
+    let manifest_obj = read_bounded_json_object(
+        &bundle_dir.join("accel_bundle_manifest.json"),
+        MAX_BUNDLE_MANIFEST_BYTES,
+        "accel_bundle_manifest.json",
+    )?;
+    let _ = parse_manifest_vocoder_256_spec(&manifest_obj)?;
+    let warmup_models = parse_manifest_warmup_models(&manifest_obj)?;
+
     let cfg = AceConfig::from_bundle_dir(bundle_dir)?;
     if cfg.backend_id != "coreml" || cfg.expected_target_tag() != "coreml:ane" {
         return Err(invalid(format!(
@@ -395,19 +920,11 @@ pub fn validate_coreml_bundle_with_chain_limit(
 
     let cpu_stages_path = bundle_dir.join(CPU_STAGES_FILENAME);
     let has_cpu_stages = is_regular_cpu_stages_file(&cpu_stages_path)?;
-    let cpu_stages = if has_cpu_stages {
-        if cfg.dspark.is_none() {
-            return Err(invalid(
-                "16-slot cpu_stages hybrid bundle requires dspark metadata",
-            ));
-        }
-        Some(Arc::new(CpuStagesStore::open_with_fingerprint(
-            &cpu_stages_path,
-            cfg.model_fp,
-        )?))
-    } else {
-        None
-    };
+    if has_cpu_stages && cfg.dspark.is_none() {
+        return Err(invalid(
+            "16-slot cpu_stages hybrid bundle requires dspark metadata",
+        ));
+    }
 
     let required = required_logical_subgraphs(&cfg)?;
     let declared: HashSet<&str> = manifest_meta.subgraphs.iter().map(String::as_str).collect();
@@ -448,11 +965,11 @@ pub fn validate_coreml_bundle_with_chain_limit(
         }
     }
 
-    let (vocoder_256, vocoder_128) = resolve_vocoder_paths(bundle_dir, true)?;
+    let (vocoder_256_spec, vocoder_128) = resolve_vocoder_spec(bundle_dir, true)?;
     if has_cpu_stages {
-        if vocoder_256.is_none() {
+        if vocoder_256_spec.is_none() {
             return Err(invalid(
-                "16-slot cpu_stages hybrid bundle requires vocoder_256.mlmodelc",
+                "16-slot cpu_stages hybrid bundle requires vocoder_256.mlmodelc or vocoder_256_a/b.mlmodelc",
             ));
         }
         if vocoder_128.is_some() {
@@ -462,13 +979,30 @@ pub fn validate_coreml_bundle_with_chain_limit(
         }
     }
 
+    // Open `CpuStagesStore` only after all cheap metadata/audit/directory checks pass so corrupt
+    // bundles fail fast without spinning up thread pools.
+    let cpu_stages = if has_cpu_stages {
+        Some(Arc::new(CpuStagesStore::open_with_fingerprint(
+            &cpu_stages_path,
+            cfg.model_fp,
+        )?))
+    } else {
+        None
+    };
+
+    let vocoder_256 = vocoder_256_spec
+        .as_ref()
+        .map(|s| s.primary_path().to_path_buf());
+
     Ok(ValidatedCoreMlBundle {
         bundle_dir: bundle_dir.to_path_buf(),
         cfg,
         subgraphs: manifest_meta.subgraphs,
         requirements: manifest_meta.requirements,
         vocoder_256,
+        vocoder_256_spec,
         vocoder_128,
+        warmup_models,
         has_cpu_stages,
         cpu_stages,
     })
@@ -883,5 +1417,204 @@ mod tests {
         crate::cpu_stages::tests::write_sparse_full_cpu_stages_qtts(&real);
         symlink(&real, tmp.0.join(CPU_STAGES_FILENAME)).unwrap();
         assert!(validate_coreml_bundle(&tmp.0).is_err());
+    }
+
+    fn write_two_shard_vocoder_mil(tail_dir: &Path, dtype: &str, c: usize, t: usize, f: usize) {
+        let mil = format!(
+            "program(1.3)\n[buildInfo = dict<string, string>({{}})]\n{{\n    func main<ios18>(tensor<{dtype}, [1, {c}, {t}, {f}]> feat) {{\n    }} -> (feat);\n}}\n"
+        );
+        std::fs::write(tail_dir.join("model.mil"), mil).unwrap();
+    }
+
+    fn write_16_slot_two_shard_bundle(
+        dir: &Path,
+        strip_steps: usize,
+        strip_halo: usize,
+        with_mil: bool,
+        with_manifest_spec: bool,
+        with_warmup: bool,
+    ) {
+        write_16_slot_bundle(dir, 0xAA);
+        std::fs::remove_dir_all(dir.join("vocoder_256.mlmodelc")).unwrap();
+        write_valid_mlmodelc(&dir.join("vocoder_256_a.mlmodelc"));
+        write_valid_mlmodelc(&dir.join("vocoder_256_b.mlmodelc"));
+        if with_mil {
+            write_two_shard_vocoder_mil(
+                &dir.join("vocoder_256_b.mlmodelc"),
+                "fp16",
+                512,
+                strip_steps,
+                32,
+            );
+        }
+        let man_path = dir.join("accel_bundle_manifest.json");
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&man_path).unwrap()).unwrap();
+        if with_manifest_spec {
+            doc["coreml_vocoder_256"] = serde_json::json!({
+                "mode": "two_shard",
+                "front": "vocoder_256_a.mlmodelc",
+                "tail": "vocoder_256_b.mlmodelc",
+                "strip_steps": strip_steps,
+                "strip_halo": strip_halo,
+            });
+        }
+        if with_warmup {
+            doc["coreml_warmup_models"] = serde_json::json!([
+                {"model": "music0.mlmodelc", "function": "verify_8"},
+                {"model": "vocoder_256_a.mlmodelc"},
+                {"model": "vocoder_256_b.mlmodelc"}
+            ]);
+        }
+        std::fs::write(&man_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn strip_plan_partitions_1024_and_enforces_halo_bounds() {
+        for &(strip_steps, halo) in &[(160usize, 16usize), (288, 16), (96, 13), (40, 16), (1024, 16)] {
+            let plan = build_vocoder_strip_plan(1024, strip_steps, halo).unwrap();
+            assert!(!plan.is_empty());
+            let mut covered = 0usize;
+            for s in &plan {
+                assert_eq!(s.src_end - s.src_start, strip_steps);
+                assert_eq!(s.dst_start, covered);
+                let take = s.crop_end - s.crop_start;
+                assert!(take > 0);
+                if s.src_start > 0 {
+                    assert!(s.crop_start >= halo);
+                }
+                if s.src_end < 1024 {
+                    assert!(strip_steps - s.crop_end >= halo);
+                }
+                covered += take;
+            }
+            assert_eq!(covered, 1024);
+        }
+
+        // Exact 8-strip layout for default (1024, 160, 16).
+        assert_eq!(build_vocoder_strip_plan(1024, 160, 16).unwrap().len(), 8);
+
+        assert!(build_vocoder_strip_plan(0, 160, 16).is_err());
+        assert!(build_vocoder_strip_plan(1024, 160, 12).is_err());
+        assert!(build_vocoder_strip_plan(1024, 32, 16).is_err());
+        assert!(build_vocoder_strip_plan(128, 160, 16).is_err());
+    }
+
+    #[test]
+    fn parses_vocoder_tail_strip_steps_from_mil_and_rejects_bad_signatures() {
+        let tmp = TempDir::new("mil_parse");
+        let tail = tmp.0.join("vocoder_256_b.mlmodelc");
+        write_valid_mlmodelc(&tail);
+        assert_eq!(parse_vocoder_tail_strip_steps_from_mil(&tail).unwrap(), None);
+
+        write_two_shard_vocoder_mil(&tail, "fp16", 512, 160, 32);
+        assert_eq!(parse_vocoder_tail_strip_steps_from_mil(&tail).unwrap(), Some(160));
+
+        // Flexible whitespace
+        std::fs::write(
+            tail.join("model.mil"),
+            "func main <ios18> (\n  tensor< fp16 , [ 1 , 512 , 224 , 32 ] > x\n) { } -> (x);",
+        )
+        .unwrap();
+        assert_eq!(parse_vocoder_tail_strip_steps_from_mil(&tail).unwrap(), Some(224));
+
+        // Non-FP16 or wrong channels must fail closed.
+        write_two_shard_vocoder_mil(&tail, "fp32", 512, 160, 32);
+        assert!(parse_vocoder_tail_strip_steps_from_mil(&tail).is_err());
+        write_two_shard_vocoder_mil(&tail, "fp16", 256, 160, 32);
+        assert!(parse_vocoder_tail_strip_steps_from_mil(&tail).is_err());
+        write_two_shard_vocoder_mil(&tail, "fp16", 512, 160, 64);
+        assert!(parse_vocoder_tail_strip_steps_from_mil(&tail).is_err());
+        std::fs::write(tail.join("model.mil"), "not valid mil").unwrap();
+        assert!(parse_vocoder_tail_strip_steps_from_mil(&tail).is_err());
+    }
+
+    #[test]
+    fn resolves_two_shard_vocoder_and_fails_closed_on_conflicts_or_bad_warmup() {
+        let ok = TempDir::new("two_shard_ok");
+        write_16_slot_two_shard_bundle(&ok.0, 160, 16, true, true, true);
+        let validated = validate_coreml_bundle(&ok.0).expect("two-shard bundle valid");
+        assert_eq!(validated.warmup_models.len(), 3);
+        match validated.vocoder_256_spec {
+            Some(Vocoder256Spec::TwoShard(ref ts)) => {
+                assert_eq!(ts.strip_steps, 160);
+                assert_eq!(ts.strip_halo, 16);
+                assert_eq!(validated.vocoder_256.as_deref(), Some(ts.front.as_path()));
+            }
+            other => panic!("expected TwoShard, got {other:?}"),
+        }
+
+        // Derives strip_steps purely from model.mil when manifest omits coreml_vocoder_256.
+        let mil_only = TempDir::new("two_shard_mil_only");
+        write_16_slot_two_shard_bundle(&mil_only.0, 224, 16, true, false, false);
+        let v_mil = validate_coreml_bundle(&mil_only.0).expect("mil-only two-shard valid");
+        match v_mil.vocoder_256_spec {
+            Some(Vocoder256Spec::TwoShard(ref ts)) => {
+                assert_eq!(ts.strip_steps, 224);
+                assert_eq!(ts.strip_halo, VOCODER_DEFAULT_STRIP_HALO);
+            }
+            other => panic!("expected TwoShard, got {other:?}"),
+        }
+
+        // Manifest vs model.mil disagreement must fail closed.
+        let mismatch = TempDir::new("two_shard_mismatch");
+        write_16_slot_two_shard_bundle(&mismatch.0, 160, 16, true, true, false);
+        write_two_shard_vocoder_mil(&mismatch.0.join("vocoder_256_b.mlmodelc"), "fp16", 512, 224, 32);
+        let err = validate_coreml_bundle(&mismatch.0).expect_err("mismatch must fail");
+        assert!(err.to_string().contains("mismatch"), "unexpected err: {err}");
+
+        // Neither manifest nor model.mil -> fail closed.
+        let no_src = TempDir::new("two_shard_no_strip");
+        write_16_slot_two_shard_bundle(&no_src.0, 160, 16, false, false, false);
+        assert!(validate_coreml_bundle(&no_src.0).is_err());
+
+        // Ambiguous coexistence with monolithic vocoder_256.mlmodelc -> fail closed.
+        let ambig = TempDir::new("two_shard_ambig");
+        write_16_slot_two_shard_bundle(&ambig.0, 160, 16, true, true, false);
+        write_valid_mlmodelc(&ambig.0.join("vocoder_256.mlmodelc"));
+        assert!(validate_coreml_bundle(&ambig.0).is_err());
+
+        // Lone `_a` without `_b` -> fail closed.
+        let lone_a = TempDir::new("two_shard_lone_a");
+        write_16_slot_two_shard_bundle(&lone_a.0, 160, 16, false, false, false);
+        std::fs::remove_dir_all(lone_a.0.join("vocoder_256_b.mlmodelc")).unwrap();
+        assert!(validate_coreml_bundle(&lone_a.0).is_err());
+
+        // Empty or unsafe coreml_warmup_models -> fail closed.
+        let bad_warm = TempDir::new("two_shard_bad_warm");
+        write_16_slot_two_shard_bundle(&bad_warm.0, 160, 16, true, true, false);
+        let mp = bad_warm.0.join("accel_bundle_manifest.json");
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&mp).unwrap()).unwrap();
+        doc["coreml_warmup_models"] = serde_json::json!([]);
+        std::fs::write(&mp, serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert!(validate_coreml_bundle(&bad_warm.0).is_err());
+
+        doc["coreml_warmup_models"] = serde_json::json!([{"model": "../evil.mlmodelc"}]);
+        std::fs::write(&mp, serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert!(validate_coreml_bundle(&bad_warm.0).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_vocoder_shards_and_mil() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new("voc_symlink");
+        write_16_slot_two_shard_bundle(&tmp.0, 160, 16, false, true, false);
+        let real_mil = tmp.0.join("real.mil");
+        std::fs::write(
+            &real_mil,
+            "func main<ios18>(tensor<fp16, [1, 512, 160, 32]> feat) { } -> (feat);",
+        )
+        .unwrap();
+        symlink(&real_mil, tmp.0.join("vocoder_256_b.mlmodelc/model.mil")).unwrap();
+        assert!(validate_coreml_bundle(&tmp.0).is_err());
+
+        let tmp2 = TempDir::new("voc_dir_symlink");
+        write_16_slot_bundle(&tmp2.0, 0xAA);
+        let real_a = tmp2.0.join("real_a.mlmodelc");
+        write_valid_mlmodelc(&real_a);
+        symlink(&real_a, tmp2.0.join("vocoder_256_a.mlmodelc")).unwrap();
+        assert!(resolve_vocoder_spec(&tmp2.0, false).is_err());
     }
 }

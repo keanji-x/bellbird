@@ -44,10 +44,14 @@ pub use perf::{
 pub use backend::{CoreMlAccelBackend, CoreMlBackendConfig};
 #[cfg(feature = "ace")]
 pub use bundle::{
-    required_logical_subgraphs, resolve_subgraph_model_paths, resolve_vocoder_paths,
-    validate_audit_json, validate_coreml_bundle, validate_coreml_bundle_with_chain_limit,
-    ValidatedCoreMlBundle, DEFAULT_MAX_CHAIN_SHARDS, HYBRID_PEAK_ANE_FUNCTIONS,
-    HYBRID_STEADY_ANE_FUNCTIONS, MAX_AUDIT_JSON_BYTES,
+    build_vocoder_strip_plan, parse_vocoder_tail_strip_steps_from_mil, required_logical_subgraphs,
+    resolve_subgraph_model_paths, resolve_vocoder_paths, resolve_vocoder_spec, validate_audit_json,
+    validate_coreml_bundle, validate_coreml_bundle_with_chain_limit, CoreMlWarmupEntry,
+    ValidatedCoreMlBundle, Vocoder256Spec, Vocoder256TwoShard, VocoderStripPlan,
+    DEFAULT_MAX_CHAIN_SHARDS, HYBRID_PEAK_ANE_FUNCTIONS, HYBRID_STEADY_ANE_FUNCTIONS,
+    HYBRID_TWO_SHARD_VOCODER_PEAK_ANE_FUNCTIONS, HYBRID_TWO_SHARD_VOCODER_STEADY_ANE_FUNCTIONS,
+    MAX_AUDIT_JSON_BYTES, MAX_BUNDLE_MANIFEST_BYTES, MAX_VOCODER_TAIL_MIL_BYTES,
+    VOCODER_DEFAULT_STRIP_HALO, VOCODER_MIN_STRIP_HALO,
 };
 #[cfg(feature = "ace")]
 pub use cpu_stages::{

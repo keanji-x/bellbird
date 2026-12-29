@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -40,15 +41,22 @@ for _p in (str(REPO_ROOT / "tools" / "ace-flash"), str(REPO_ROOT / "tools" / "qt
 from coreml.manifest_gen import (  # noqa: E402
     BASE_LOGICAL_SUBGRAPHS,
     DSPARK_LOGICAL_SUBGRAPHS,
+    MIN_VOCODER_STRIP_HALO,
+    VOCODER_256_FRONT_DIR,
+    VOCODER_256_MONO_DIR,
+    VOCODER_256_TAIL_DIR,
+    VOCODER_TOTAL_STEPS_256,
     validate_bundle_dims,
 )
 from coreml.pack_cpu_stages import CPU_STAGES_FILENAME, validate_model_fp_hex  # noqa: E402
 from coreml.quant_rules import (  # noqa: E402
     MAX_E5RT_BUNDLES_STEADY,
+    MAX_E5RT_BUNDLES_STEADY_TWO_SHARD_VOCODER,
     SLOT16_CHAINED_DIT_SUBGRAPHS,
     SLOT16_CORE_ANE_SUBGRAPHS,
     SLOT16_FORBIDDEN_SUBGRAPHS,
     SLOT16_LAZY_FALLBACK_SUBGRAPHS,
+    SLOT16_VOCODER_TWO_SHARD,
 )
 from qtts_packer.header import read_qtts_header  # noqa: E402
 
@@ -56,6 +64,8 @@ from qtts_packer.header import read_qtts_header  # noqa: E402
 MAX_MLMODELC_DEPTH = 8
 MAX_MLMODELC_ENTRIES = 2048
 MAX_AUDIT_JSON_BYTES = 64 * 1024
+MAX_VOCODER_TAIL_MIL_BYTES = 1024 * 1024
+MAX_VOCODER_MIL_LINT_BYTES = 64 * 1024 * 1024
 
 MIN_ANE_COVERAGE_PCT = 95.0
 MAX_WARM_LOAD_MS = 500.0
@@ -65,6 +75,10 @@ MIN_COS_SIMILARITY = 0.995
 REQUIRED_MLMODELC_SUBGRAPHS: tuple[str, ...] = (
     *SLOT16_CORE_ANE_SUBGRAPHS,
     *SLOT16_LAZY_FALLBACK_SUBGRAPHS,
+)
+
+CORE_NON_VOCODER_SUBGRAPHS: tuple[str, ...] = tuple(
+    name for name in SLOT16_CORE_ANE_SUBGRAPHS if name != "vocoder_256"
 )
 
 # Steady-state CoreML function routing matching `crates/voice-apple-coreml/src/backend.rs`.
@@ -80,11 +94,16 @@ STEADY_AUDIT_FUNCTIONS: dict[str, str | None] = {
     "dit2_a": None,
     "dit2_b": None,
     "vocoder_256": None,
+    "vocoder_256_a": None,
+    "vocoder_256_b": None,
 }
 
 _CHAINABLE_LOGICAL_IDS = frozenset(
-    {"prompt0", "prompt1", "lyrics0", "lyrics1", "dit0", "dit1", "dit2", "tail"}
+    {"prompt0", "prompt1", "lyrics0", "lyrics1", "dit0", "dit1", "dit2", "tail", "vocoder_256"}
 )
+_SAFE_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.mlmodelc$")
+_SAFE_FN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_MIL_TENSOR_SHAPE_RE = re.compile(r"tensor<\s*(?:fp16|fp32|int8|uint8|int32|bool)\s*,\s*\[([^\]]*)\]\s*>")
 
 
 def _is_finite_number(val: Any) -> bool:
@@ -159,6 +178,221 @@ def _check_illegal_subshards(bundle_dir: Path) -> list[str]:
             errors.append(f"disallowed physical sub-shard for `{prefix}`: {entry.name}")
         elif suffix not in ("a", "b"):
             errors.append(f"illegal sub-shard suffix `_{suffix}` for `{prefix}` (only _a/_b allowed): {entry.name}")
+    return errors
+
+
+def detect_vocoder_256_layout(bundle_dir: Path) -> tuple[str | None, list[str]]:
+    """Detect active `vocoder_256` layout (`two_shard` or `monolithic`), rejecting ambiguity/symlinks."""
+    errors: list[str] = []
+    p_mono = bundle_dir / VOCODER_256_MONO_DIR
+    p_front = bundle_dir / VOCODER_256_FRONT_DIR
+    p_tail = bundle_dir / VOCODER_256_TAIL_DIR
+
+    for p in (p_mono, p_front, p_tail):
+        if p.is_symlink():
+            errors.append(f"symlink rejected for CoreML vocoder: {p.name}")
+    if errors:
+        return None, errors
+
+    has_mono = p_mono.is_dir()
+    has_front = p_front.is_dir()
+    has_tail = p_tail.is_dir()
+
+    if has_mono and (has_front or has_tail):
+        return None, [
+            f"ambiguous vocoder_256 layout: both {VOCODER_256_MONO_DIR} and two-shard _a/_b exist"
+        ]
+    if has_front != has_tail:
+        present = VOCODER_256_FRONT_DIR if has_front else VOCODER_256_TAIL_DIR
+        return None, [
+            f"incomplete two-shard vocoder_256: found only {present} (need both {VOCODER_256_FRONT_DIR} and {VOCODER_256_TAIL_DIR})"
+        ]
+    if has_front and has_tail:
+        return "two_shard", []
+    if has_mono:
+        return "monolithic", []
+    return None, [
+        f"missing CoreML vocoder ({VOCODER_256_FRONT_DIR}+{VOCODER_256_TAIL_DIR} or {VOCODER_256_MONO_DIR})"
+    ]
+
+
+def active_core_ane_subgraphs(bundle_dir: Path) -> tuple[tuple[str, ...], int]:
+    """Return `(active_model_names, max_e5rt_bundles)` for the bundle layout on disk."""
+    layout, _ = detect_vocoder_256_layout(bundle_dir)
+    if layout == "two_shard":
+        return (*CORE_NON_VOCODER_SUBGRAPHS, *SLOT16_VOCODER_TWO_SHARD), MAX_E5RT_BUNDLES_STEADY_TWO_SHARD_VOCODER
+    return SLOT16_CORE_ANE_SUBGRAPHS, MAX_E5RT_BUNDLES_STEADY
+
+
+def parse_vocoder_tail_strip_steps_from_mil(tail_mlc: Path) -> int | None:
+    """Parse `T` from `vocoder_256_b.mlmodelc/model.mil` (`tensor<fp16, [1, 512, T, 32]>`)."""
+    mil_path = tail_mlc / "model.mil"
+    if not mil_path.exists() and not mil_path.is_symlink():
+        return None
+    if mil_path.is_symlink() or not mil_path.is_file():
+        raise ValueError(f"vocoder_256_b model.mil must be a regular non-symlink file: {mil_path}")
+    size = mil_path.stat().st_size
+    if size == 0 or size > MAX_VOCODER_TAIL_MIL_BYTES:
+        raise ValueError(f"vocoder_256_b model.mil size {size} out of bounds (1..={MAX_VOCODER_TAIL_MIL_BYTES})")
+    text = mil_path.read_text(encoding="utf-8")
+    idx = text.find("func main")
+    if idx < 0:
+        raise ValueError("vocoder_256_b model.mil missing `func main`")
+    after = text[idx:]
+    brace = after.find("{")
+    if brace < 0:
+        raise ValueError("vocoder_256_b model.mil `func main` missing `{`")
+    header = after[:brace]
+    lp = header.find("(")
+    rp = header.rfind(")")
+    if lp < 0 or rp <= lp:
+        raise ValueError("vocoder_256_b model.mil malformed `func main` parameter list")
+    compact = "".join(header[lp + 1 : rp].split())
+    t_idx = compact.find("tensor<")
+    if t_idx < 0:
+        raise ValueError("vocoder_256_b model.mil `func main` missing input `tensor<...>`")
+    end_idx = compact.find(">", t_idx)
+    if end_idx < 0:
+        raise ValueError("vocoder_256_b model.mil unclosed `tensor<`")
+    spec = compact[t_idx + len("tensor<") : end_idx]
+    if "," not in spec:
+        raise ValueError(f"vocoder_256_b model.mil malformed tensor spec `{spec}`")
+    dtype_s, shape_s = spec.split(",", 1)
+    if dtype_s != "fp16":
+        raise ValueError(f"vocoder_256_b model.mil input dtype must be fp16, got `{dtype_s}`")
+    if not (shape_s.startswith("[") and shape_s.endswith("]")):
+        raise ValueError(f"vocoder_256_b model.mil malformed input shape `{shape_s}`")
+    dims = [int(tok) for tok in shape_s[1:-1].split(",")]
+    if len(dims) != 4 or dims[0] != 1 or dims[1] != 512 or dims[3] != 32 or dims[2] <= 0:
+        raise ValueError(f"vocoder_256_b model.mil input shape must be [1, 512, T, 32], got {dims}")
+    return dims[2]
+
+
+def _lint_vocoder_mil_text(mlc_path: Path) -> list[str]:
+    mil_path = mlc_path / "model.mil"
+    if not mil_path.exists() and not mil_path.is_symlink():
+        return []
+    if mil_path.is_symlink() or not mil_path.is_file():
+        return [f"{mlc_path.name}: model.mil must be a regular non-symlink file"]
+    size = mil_path.stat().st_size
+    if size == 0 or size > MAX_VOCODER_MIL_LINT_BYTES:
+        return [f"{mlc_path.name}: model.mil size {size} out of bounds"]
+    text = mil_path.read_text(encoding="utf-8")
+    errs: list[str] = []
+    if "depth_to_space(" in text:
+        errs.append(f"{mlc_path.name}: model.mil contains banned `depth_to_space` op (Apple ANE Bug #9)")
+    for match in _MIL_TENSOR_SHAPE_RE.finditer(text):
+        shape_s = match.group(1).strip()
+        if not shape_s:
+            continue
+        dims = [d.strip() for d in shape_s.split(",") if d.strip()]
+        if len(dims) >= 5:
+            errs.append(
+                f"{mlc_path.name}: model.mil contains banned rank-{len(dims)} tensor [{shape_s}] (must be pure 4D)"
+            )
+            break
+    return errs
+
+
+def _validate_manifest_vocoder_and_warmup(
+    manifest: dict[str, Any],
+    bundle_dir: Path,
+    disk_layout: str | None,
+) -> list[str]:
+    errors: list[str] = []
+    voc_meta = manifest.get("coreml_vocoder_256")
+    man_steps: int | None = None
+    if voc_meta is not None:
+        if not isinstance(voc_meta, dict):
+            errors.append("manifest coreml_vocoder_256 must be an object")
+        else:
+            mode = voc_meta.get("mode")
+            if mode == "two_shard":
+                if voc_meta.get("front") != VOCODER_256_FRONT_DIR:
+                    errors.append(
+                        f"manifest coreml_vocoder_256.front must be {VOCODER_256_FRONT_DIR!r}"
+                    )
+                if voc_meta.get("tail") != VOCODER_256_TAIL_DIR:
+                    errors.append(
+                        f"manifest coreml_vocoder_256.tail must be {VOCODER_256_TAIL_DIR!r}"
+                    )
+                steps = voc_meta.get("strip_steps")
+                halo = voc_meta.get("strip_halo")
+                if type(steps) is not int or steps <= 0 or steps > VOCODER_TOTAL_STEPS_256:
+                    errors.append(
+                        f"manifest coreml_vocoder_256.strip_steps invalid: {steps!r}"
+                    )
+                else:
+                    man_steps = steps
+                if type(halo) is not int or halo < MIN_VOCODER_STRIP_HALO:
+                    errors.append(
+                        f"manifest coreml_vocoder_256.strip_halo must be int >= {MIN_VOCODER_STRIP_HALO}, got {halo!r}"
+                    )
+                elif man_steps is not None and man_steps <= 2 * halo:
+                    errors.append(
+                        f"manifest coreml_vocoder_256.strip_steps={man_steps} must be > 2 * strip_halo ({2 * halo})"
+                    )
+                if disk_layout is not None and disk_layout != "two_shard":
+                    errors.append(
+                        f"manifest coreml_vocoder_256.mode='two_shard' disagrees with disk layout {disk_layout!r}"
+                    )
+            elif mode == "monolithic":
+                model = voc_meta.get("model")
+                if model is not None and model != VOCODER_256_MONO_DIR:
+                    errors.append(
+                        f"manifest coreml_vocoder_256.model must be {VOCODER_256_MONO_DIR!r}"
+                    )
+                if disk_layout is not None and disk_layout != "monolithic":
+                    errors.append(
+                        f"manifest coreml_vocoder_256.mode='monolithic' disagrees with disk layout {disk_layout!r}"
+                    )
+            else:
+                errors.append(f"manifest coreml_vocoder_256.mode invalid: {mode!r}")
+
+    if disk_layout == "two_shard":
+        p_front = bundle_dir / VOCODER_256_FRONT_DIR
+        p_tail = bundle_dir / VOCODER_256_TAIL_DIR
+        errors.extend(_lint_vocoder_mil_text(p_front))
+        errors.extend(_lint_vocoder_mil_text(p_tail))
+        try:
+            mil_steps = parse_vocoder_tail_strip_steps_from_mil(p_tail)
+            if man_steps is not None and mil_steps is not None and man_steps != mil_steps:
+                errors.append(
+                    f"vocoder_256_b strip_steps mismatch: manifest={man_steps} vs model.mil={mil_steps}"
+                )
+        except ValueError as exc:
+            errors.append(str(exc))
+
+    warmup = manifest.get("coreml_warmup_models")
+    if warmup is not None:
+        if not isinstance(warmup, list) or not warmup:
+            errors.append("manifest coreml_warmup_models must be a non-empty list")
+        else:
+            for idx, entry in enumerate(warmup):
+                if not isinstance(entry, dict):
+                    errors.append(f"manifest coreml_warmup_models[{idx}] must be an object")
+                    continue
+                model = entry.get("model")
+                if (
+                    not isinstance(model, str)
+                    or model.startswith(".")
+                    or ".." in model
+                    or not _SAFE_MODEL_NAME_RE.match(model)
+                ):
+                    errors.append(
+                        f"manifest coreml_warmup_models[{idx}].model invalid: {model!r}"
+                    )
+                fn = entry.get("function")
+                if fn is not None and (
+                    not isinstance(fn, str)
+                    or fn.startswith(".")
+                    or ".." in fn
+                    or not _SAFE_FN_ID_RE.match(fn)
+                ):
+                    errors.append(
+                        f"manifest coreml_warmup_models[{idx}].function invalid: {fn!r}"
+                    )
+
     return errors
 
 
@@ -295,11 +529,17 @@ def validate_16slot_bundle_static(bundle_dir: Path) -> list[str]:
         except Exception as exc:  # noqa: BLE001
             errors.append(f"malformed audit JSON {audit_path.name}: {exc}")
 
-    # Require all 16 core ANE .mlmodelc dirs + head.mlmodelc (17 total) and validate every tree.
-    for name in REQUIRED_MLMODELC_SUBGRAPHS:
-        p = bundle_dir / f"{name}.mlmodelc"
-        tree_errs = validate_mlmodelc_tree(p)
-        errors.extend(tree_errs)
+    # Validate all non-vocoder core ANE .mlmodelc dirs + head.mlmodelc + active vocoder_256 layout.
+    voc_layout, voc_errs = detect_vocoder_256_layout(bundle_dir)
+    errors.extend(voc_errs)
+    for name in (*CORE_NON_VOCODER_SUBGRAPHS, *SLOT16_LAZY_FALLBACK_SUBGRAPHS):
+        errors.extend(validate_mlmodelc_tree(bundle_dir / f"{name}.mlmodelc"))
+    if voc_layout == "two_shard":
+        for name in SLOT16_VOCODER_TWO_SHARD:
+            errors.extend(validate_mlmodelc_tree(bundle_dir / f"{name}.mlmodelc"))
+    elif voc_layout == "monolithic":
+        errors.extend(validate_mlmodelc_tree(bundle_dir / VOCODER_256_MONO_DIR))
+    errors.extend(_validate_manifest_vocoder_and_warmup(manifest, bundle_dir, voc_layout))
 
     # Check illegal/unexpected physical sub-shards.
     errors.extend(_check_illegal_subshards(bundle_dir))
@@ -390,7 +630,11 @@ def _validate_audit_row(
     return errs
 
 
-def _validate_parity_json(parity_path: Path, min_cos: float) -> tuple[dict[str, float], list[str]]:
+def _validate_parity_json(
+    parity_path: Path,
+    min_cos: float,
+    required_targets: tuple[str, ...] = SLOT16_CORE_ANE_SUBGRAPHS,
+) -> tuple[dict[str, float], list[str]]:
     errs: list[str] = []
     values: dict[str, float] = {}
     if parity_path.is_symlink() or not parity_path.is_file():
@@ -411,7 +655,7 @@ def _validate_parity_json(parity_path: Path, min_cos: float) -> tuple[dict[str, 
         if fval < min_cos:
             errs.append(f"parity[{name}]: cos={fval:.6f} < {min_cos:.6f}")
 
-    missing_targets = sorted(set(SLOT16_CORE_ANE_SUBGRAPHS) - set(doc.keys()))
+    missing_targets = sorted(set(required_targets) - set(doc.keys()))
     if missing_targets:
         errs.append(f"parity JSON missing required core ANE target(s): {missing_targets}")
     return values, errs
@@ -428,9 +672,12 @@ def run_runtime_audit(
     max_warm_ms: float = MAX_WARM_LOAD_MS,
     max_warm_mem_mib: float = MAX_WARM_MEM_MIB,
     min_cos: float = MIN_COS_SIMILARITY,
-    max_e5rt_delta: int = MAX_E5RT_BUNDLES_STEADY,
+    max_e5rt_delta: int | None = None,
 ) -> dict[str, Any]:
     """Run two-round macOS `coreml_audit` per core ANE model with strict eviction & parity gates."""
+    active_models, default_max_delta = active_core_ane_subgraphs(bundle_dir)
+    if max_e5rt_delta is None:
+        max_e5rt_delta = default_max_delta
     failures: list[str] = []
     before_set: set[str] | None = None
     if e5rt_cache_dir is not None:
@@ -449,7 +696,7 @@ def run_runtime_audit(
     round2_results: dict[str, Any] = {}
 
     def _run_round(target: dict[str, Any], label: str, *, enforce_metrics: bool) -> None:
-        for name in SLOT16_CORE_ANE_SUBGRAPHS:
+        for name in active_models:
             mlc = bundle_dir / f"{name}.mlmodelc"
             expected_fn = STEADY_AUDIT_FUNCTIONS[name]
             cmd = _build_audit_cmd(audit_bin, mlc, expected_fn)
@@ -502,12 +749,12 @@ def run_runtime_audit(
 
     parity_values: dict[str, float] = {}
     if parity_json is not None:
-        parity_values, p_errs = _validate_parity_json(parity_json, min_cos)
+        parity_values, p_errs = _validate_parity_json(parity_json, min_cos, active_models)
         failures.extend(p_errs)
 
     missing_inline_cos = [
         name
-        for name in SLOT16_CORE_ANE_SUBGRAPHS
+        for name in active_models
         if not (
             name in round2_results
             and isinstance(round2_results[name], dict)
@@ -517,7 +764,7 @@ def run_runtime_audit(
     ]
     missing_file_cos = [
         name
-        for name in SLOT16_CORE_ANE_SUBGRAPHS
+        for name in active_models
         if not (name in parity_values and parity_values[name] >= min_cos)
     ]
     parity_verified = (len(missing_inline_cos) == 0) or (len(missing_file_cos) == 0)
@@ -587,7 +834,10 @@ def main(argv: list[str] | None = None) -> int:
         runtime_ok = len(rt["failures"]) == 0
     elif args.parity_json is not None:
         # Standalone --parity-json verification even when --audit-bin is not provided.
-        parity_values, p_errs = _validate_parity_json(args.parity_json, MIN_COS_SIMILARITY)
+        active_models, _ = active_core_ane_subgraphs(args.bundle_dir)
+        parity_values, p_errs = _validate_parity_json(
+            args.parity_json, MIN_COS_SIMILARITY, active_models
+        )
         report["parity"] = parity_values
         report["parity_errors"] = p_errs
         report["parity_verified"] = len(p_errs) == 0

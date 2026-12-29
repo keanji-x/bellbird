@@ -4,9 +4,10 @@
 //! and ~27x lower RAM than GPU) and always reports `prefers_sequential_decode() == true` so
 //! `voice-ace` runs decoding synchronously between windows without ANE contention.
 //!
-//! Prioritizes `vocoder_256.mlmodelc` when present. In 16-slot bundles carrying ONLY
-//! `vocoder_256.mlmodelc`, [`CoreMlLatentDecoder::decode_128`] safely runs `decode_256` with
-//! tail-frame replication padding and crops each of the 4 `(side, re/im)` STFT planes to the
+//! Prioritizes `vocoder_256_a.mlmodelc` + `vocoder_256_b.mlmodelc` (8GB-safe pure-FP16 two-shard
+//! strip decoder) or legacy monolithic `vocoder_256.mlmodelc` when present. In 16-slot bundles
+//! carrying only a 256-frame vocoder, [`CoreMlLatentDecoder::decode_128`] safely runs `decode_256`
+//! with tail-frame replication padding and crops each of the 4 `(side, re/im)` STFT planes to the
 //! first 512 frames.
 
 use std::path::{Path, PathBuf};
@@ -18,11 +19,17 @@ use voice_ace::audio::{
 use voice_ace::config::LATENT_DIM;
 use voice_contract::TtsError;
 
-use crate::bundle::resolve_vocoder_paths;
+use crate::bundle::{
+    build_vocoder_strip_plan, resolve_vocoder_spec, Vocoder256Spec, VocoderStripPlan,
+};
 use crate::common::{LazyCoreMlFn, ANE_UNITS};
 use crate::ffi::{CoreMlInput, CoreMlModel, CoreMlOutput};
+use crate::layout::{check_f16_slice_finite, checked_f16_to_f32, checked_f32_to_f16};
 
 const STFT_PLANES: usize = ACE_CHANNELS * 2;
+const VOC_FEAT_CHANNELS: usize = 512;
+const VOC_FEAT_FREQ: usize = 32;
+const VOC_FEAT_F16_LEN: usize = ACE_CHANNELS * VOC_FEAT_CHANNELS * ACE_STFT_STEPS_256 * VOC_FEAT_FREQ;
 
 /// Typed configuration for [`CoreMlLatentDecoder`].
 ///
@@ -75,9 +82,108 @@ pub fn decode_128_via_256(
     Ok(())
 }
 
-/// CoreML [`LatentDecoder`] wrapping `vocoder_256.mlmodelc` (preferred) and `vocoder_128.mlmodelc`.
+/// Execute the overlapping strip loop for `vocoder_256_b` on pure FP16 features
+/// `[2, 512, 1024, 32]`, validating tail output finiteness and converting cropped STFT strips
+/// into `spectrum_out` (`[2, 2, 1024, 2048]` FP32).
+pub(crate) fn run_two_shard_vocoder_strips(
+    feat_f16: &[u16],
+    strip_steps: usize,
+    strips: &[VocoderStripPlan],
+    spectrum_out: &mut [f32],
+    mut run_tail: impl FnMut(&[u16], &mut [u16]) -> Result<(), TtsError>,
+) -> Result<(), TtsError> {
+    if feat_f16.len() != VOC_FEAT_F16_LEN
+        || spectrum_out.len() != DECODER_SPEC_FLOATS_256
+        || strips.is_empty()
+        || strip_steps == 0
+    {
+        return Err(TtsError::InvalidArgument(format!(
+            "run_two_shard_vocoder_strips invalid shape: feat={} (exp {VOC_FEAT_F16_LEN}), out={} (exp {DECODER_SPEC_FLOATS_256}), strip_steps={strip_steps}, strips={}",
+            feat_f16.len(),
+            spectrum_out.len(),
+            strips.len()
+        )));
+    }
+    let strip_in_len = VOC_FEAT_CHANNELS
+        .checked_mul(strip_steps)
+        .and_then(|v| v.checked_mul(VOC_FEAT_FREQ))
+        .ok_or_else(|| TtsError::InvalidArgument("vocoder_256_b strip_in overflow".into()))?;
+    let strip_out_len = 2usize
+        .checked_mul(strip_steps)
+        .and_then(|v| v.checked_mul(ACE_STFT_BINS))
+        .ok_or_else(|| TtsError::InvalidArgument("vocoder_256_b strip_out overflow".into()))?;
+
+    let mut strip_in_f16 = vec![0u16; strip_in_len];
+    let mut strip_out_f16 = vec![0u16; strip_out_len];
+
+    for ch in 0..ACE_CHANNELS {
+        for s in strips {
+            if s.src_end <= s.src_start
+                || s.src_end - s.src_start != strip_steps
+                || s.src_end > ACE_STFT_STEPS_256
+                || s.crop_end <= s.crop_start
+                || s.crop_end > strip_steps
+            {
+                return Err(TtsError::InvalidArgument(format!(
+                    "run_two_shard_vocoder_strips invalid strip plan {s:?} for strip_steps={strip_steps}"
+                )));
+            }
+            let take = s.crop_end - s.crop_start;
+            if s.dst_start
+                .checked_add(take)
+                .is_none_or(|end| end > ACE_STFT_STEPS_256)
+            {
+                return Err(TtsError::InvalidArgument(format!(
+                    "run_two_shard_vocoder_strips dst out of bounds: {s:?}"
+                )));
+            }
+            for c in 0..VOC_FEAT_CHANNELS {
+                let src_base = ((ch * VOC_FEAT_CHANNELS + c) * ACE_STFT_STEPS_256 + s.src_start)
+                    * VOC_FEAT_FREQ;
+                let src_end = ((ch * VOC_FEAT_CHANNELS + c) * ACE_STFT_STEPS_256 + s.src_end)
+                    * VOC_FEAT_FREQ;
+                let dst_base = (c * strip_steps) * VOC_FEAT_FREQ;
+                let dst_end = ((c + 1) * strip_steps) * VOC_FEAT_FREQ;
+                strip_in_f16[dst_base..dst_end].copy_from_slice(&feat_f16[src_base..src_end]);
+            }
+
+            run_tail(&strip_in_f16, &mut strip_out_f16)?;
+            check_f16_slice_finite("vocoder_256_b", &strip_out_f16)?;
+
+            for plane in 0..2 {
+                let src_base = (plane * strip_steps + s.crop_start) * ACE_STFT_BINS;
+                let src_end = (plane * strip_steps + s.crop_end) * ACE_STFT_BINS;
+                let dst_base =
+                    ((ch * 2 + plane) * ACE_STFT_STEPS_256 + s.dst_start) * ACE_STFT_BINS;
+                let dst_end =
+                    ((ch * 2 + plane) * ACE_STFT_STEPS_256 + s.dst_start + take) * ACE_STFT_BINS;
+                checked_f16_to_f32(
+                    &strip_out_f16[src_base..src_end],
+                    &mut spectrum_out[dst_base..dst_end],
+                )
+                .map_err(TtsError::Internal)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+enum Vocoder256Backend {
+    Monolithic(CoreMlModel),
+    TwoShard {
+        front: CoreMlModel,
+        tail: CoreMlModel,
+        strip_steps: usize,
+        #[allow(dead_code)]
+        strip_halo: usize,
+        strips: Vec<VocoderStripPlan>,
+    },
+}
+
+/// CoreML [`LatentDecoder`] wrapping `vocoder_256_a/b.mlmodelc` (8GB-safe), legacy
+/// `vocoder_256.mlmodelc`, and/or `vocoder_128.mlmodelc`.
 pub struct CoreMlLatentDecoder {
-    model_256: Option<CoreMlModel>,
+    model_256: Option<Vocoder256Backend>,
     model_128: Option<LazyCoreMlFn>,
     primary_path: PathBuf,
     cfg: CoreMlVocoderConfig,
@@ -94,9 +200,29 @@ impl CoreMlLatentDecoder {
         bundle_dir: &Path,
         cfg: CoreMlVocoderConfig,
     ) -> Result<Self, TtsError> {
-        let (v256_path, v128_path) = resolve_vocoder_paths(bundle_dir, cfg.allow_256)?;
-        let model_256 = match v256_path {
-            Some(ref p) => Some(CoreMlModel::open_tagged(p, None, ANE_UNITS, "vocoder_256", "voc")?),
+        let (v256_spec, v128_path) = resolve_vocoder_spec(bundle_dir, cfg.allow_256)?;
+        let model_256 = match v256_spec {
+            Some(Vocoder256Spec::Monolithic(ref p)) => Some(Vocoder256Backend::Monolithic(
+                CoreMlModel::open_tagged(p, None, ANE_UNITS, "vocoder_256", "voc")?,
+            )),
+            Some(Vocoder256Spec::TwoShard(ref ts)) => {
+                let strips = build_vocoder_strip_plan(
+                    ACE_STFT_STEPS_256,
+                    ts.strip_steps,
+                    ts.strip_halo,
+                )?;
+                let front =
+                    CoreMlModel::open_tagged(&ts.front, None, ANE_UNITS, "vocoder_256_a", "voc")?;
+                let tail =
+                    CoreMlModel::open_tagged(&ts.tail, None, ANE_UNITS, "vocoder_256_b", "voc")?;
+                Some(Vocoder256Backend::TwoShard {
+                    front,
+                    tail,
+                    strip_steps: ts.strip_steps,
+                    strip_halo: ts.strip_halo,
+                    strips,
+                })
+            }
             None => None,
         };
         let model_128 = v128_path
@@ -110,9 +236,10 @@ impl CoreMlLatentDecoder {
                 m128.get().map_err(TtsError::Internal)?;
             }
         }
-        let primary_path = v256_path
+        let primary_path = v256_spec
+            .map(|s| s.primary_path().to_path_buf())
             .or(v128_path)
-            .expect("resolve_vocoder_paths guarantees at least one path");
+            .expect("resolve_vocoder_spec guarantees at least one path");
         Ok(Self {
             model_256,
             model_128,
@@ -185,10 +312,10 @@ impl LatentDecoder for CoreMlLatentDecoder {
         latents_256x128: &[f32],
         spectrum_out: &mut [f32],
     ) -> Result<(), TtsError> {
-        let model = self
+        let backend = self
             .model_256
             .as_ref()
-            .ok_or_else(|| TtsError::InvalidArgument("vocoder_256.mlmodelc not loaded".into()))?;
+            .ok_or_else(|| TtsError::InvalidArgument("vocoder_256 not loaded".into()))?;
         let exp_in = DECODER_CHUNK_FRAMES_256 * LATENT_DIM;
         if latents_256x128.len() != exp_in || spectrum_out.len() != DECODER_SPEC_FLOATS_256 {
             return Err(TtsError::InvalidArgument(format!(
@@ -197,23 +324,93 @@ impl LatentDecoder for CoreMlLatentDecoder {
                 spectrum_out.len()
             )));
         }
-        let ins = [CoreMlInput::f32(
-            c"latents",
-            &[DECODER_CHUNK_FRAMES_256 as u32, LATENT_DIM as u32],
-            latents_256x128,
-        )
-        .map_err(TtsError::InvalidArgument)?];
-        let mut outs = [CoreMlOutput::f32(
-            c"spectrum",
-            &[2, 2, ACE_STFT_STEPS_256 as u32, ACE_STFT_BINS as u32],
-            spectrum_out,
-        )
-        .map_err(TtsError::InvalidArgument)?];
-        model
-            .predict(&ins, &mut outs)
-            .map_err(|e| TtsError::Internal(format!("CoreML vocoder_256 failed: {e}")))?;
-        crate::perf::emit_apple_hw_sample(None);
-        Ok(())
+        match backend {
+            Vocoder256Backend::Monolithic(model) => {
+                let ins = [CoreMlInput::f32(
+                    c"latents",
+                    &[DECODER_CHUNK_FRAMES_256 as u32, LATENT_DIM as u32],
+                    latents_256x128,
+                )
+                .map_err(TtsError::InvalidArgument)?];
+                let mut outs = [CoreMlOutput::f32(
+                    c"spectrum",
+                    &[2, 2, ACE_STFT_STEPS_256 as u32, ACE_STFT_BINS as u32],
+                    spectrum_out,
+                )
+                .map_err(TtsError::InvalidArgument)?];
+                model
+                    .predict(&ins, &mut outs)
+                    .map_err(|e| TtsError::Internal(format!("CoreML vocoder_256 failed: {e}")))?;
+                crate::perf::emit_apple_hw_sample(None);
+                Ok(())
+            }
+            Vocoder256Backend::TwoShard {
+                front,
+                tail,
+                strip_steps,
+                strip_halo: _,
+                strips,
+            } => {
+                if !latents_256x128.iter().all(|v| v.is_finite()) {
+                    return Err(TtsError::InvalidArgument(
+                        "CoreMlLatentDecoder::decode_256 received non-finite latent input".into(),
+                    ));
+                }
+                let mut lat_f16 = vec![0u16; exp_in];
+                checked_f32_to_f16(latents_256x128, &mut lat_f16).map_err(TtsError::Internal)?;
+                let mut feat_f16 = vec![0u16; VOC_FEAT_F16_LEN];
+                let f_ins = [CoreMlInput::f16(
+                    c"latents",
+                    &[DECODER_CHUNK_FRAMES_256 as u32, LATENT_DIM as u32],
+                    &lat_f16,
+                )
+                .map_err(TtsError::InvalidArgument)?];
+                let mut f_outs = [CoreMlOutput::f16(
+                    c"feat",
+                    &[
+                        ACE_CHANNELS as u32,
+                        VOC_FEAT_CHANNELS as u32,
+                        ACE_STFT_STEPS_256 as u32,
+                        VOC_FEAT_FREQ as u32,
+                    ],
+                    &mut feat_f16,
+                )
+                .map_err(TtsError::InvalidArgument)?];
+                front
+                    .predict(&f_ins, &mut f_outs)
+                    .map_err(|e| TtsError::Internal(format!("CoreML vocoder_256_a failed: {e}")))?;
+                check_f16_slice_finite("vocoder_256_a", &feat_f16)?;
+
+                let t_steps = *strip_steps;
+                run_two_shard_vocoder_strips(
+                    &feat_f16,
+                    t_steps,
+                    strips,
+                    spectrum_out,
+                    |strip_in, strip_out| {
+                        let t_ins = [CoreMlInput::f16(
+                            c"feat",
+                            &[1, VOC_FEAT_CHANNELS as u32, t_steps as u32, VOC_FEAT_FREQ as u32],
+                            strip_in,
+                        )
+                        .map_err(TtsError::InvalidArgument)?];
+                        let mut t_outs = [CoreMlOutput::f16(
+                            c"spec_strip",
+                            &[1, 2, t_steps as u32, ACE_STFT_BINS as u32],
+                            strip_out,
+                        )
+                        .map_err(TtsError::InvalidArgument)?];
+                        tail.predict(&t_ins, &mut t_outs)
+                            .map(|_| ())
+                            .map_err(|e| {
+                                TtsError::Internal(format!("CoreML vocoder_256_b failed: {e}"))
+                            })
+                    },
+                )?;
+                crate::perf::emit_apple_hw_sample(None);
+                Ok(())
+            }
+        }
     }
 
     fn prefers_sequential_decode(&self) -> bool {
@@ -328,5 +525,74 @@ mod tests {
             let expected = frames * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS;
             assert_eq!(emitted, expected, "frames={frames} sample count mismatch");
         }
+    }
+
+    #[test]
+    fn run_two_shard_vocoder_strips_stitches_seam_free_and_rejects_non_finite() {
+        let strip_steps = 160;
+        let strip_halo = 16;
+        let strips = build_vocoder_strip_plan(ACE_STFT_STEPS_256, strip_steps, strip_halo).unwrap();
+
+        // Encode (ch, t) uniquely at c=0, f=0 and (ch, t, f=1) checksums so any off-by-one fails.
+        let mut feat_f16 = vec![0u16; VOC_FEAT_F16_LEN];
+        let mut pair = [0u16; 2];
+        for ch in 0..ACE_CHANNELS {
+            for t in 0..ACE_STFT_STEPS_256 {
+                let idx = ((ch * VOC_FEAT_CHANNELS) * ACE_STFT_STEPS_256 + t) * VOC_FEAT_FREQ;
+                checked_f32_to_f16(&[(t + 1) as f32, (ch + 1) as f32], &mut pair).unwrap();
+                feat_f16[idx] = pair[0];
+                feat_f16[idx + 1] = pair[1];
+            }
+        }
+
+        let mut spectrum_out = vec![-1.0f32; DECODER_SPEC_FLOATS_256];
+        let mut calls = 0usize;
+        run_two_shard_vocoder_strips(
+            &feat_f16,
+            strip_steps,
+            &strips,
+            &mut spectrum_out,
+            |inp, out| {
+                calls += 1;
+                for ts in 0..strip_steps {
+                    let t_val = inp[ts * VOC_FEAT_FREQ];
+                    let ch_val = inp[ts * VOC_FEAT_FREQ + 1];
+                    // Plane 0 (re) gets t_val, plane 1 (im) gets ch_val.
+                    out[ts * ACE_STFT_BINS] = t_val;
+                    out[(strip_steps + ts) * ACE_STFT_BINS] = ch_val;
+                    // Fill tail bin with sentinel 0.
+                    out[ts * ACE_STFT_BINS + ACE_STFT_BINS - 1] = 0;
+                    out[(strip_steps + ts) * ACE_STFT_BINS + ACE_STFT_BINS - 1] = 0;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(calls, ACE_CHANNELS * strips.len());
+        for ch in 0..ACE_CHANNELS {
+            for t in 0..ACE_STFT_STEPS_256 {
+                let re = spectrum_out[((ch * 2) * ACE_STFT_STEPS_256 + t) * ACE_STFT_BINS];
+                let im = spectrum_out[((ch * 2 + 1) * ACE_STFT_STEPS_256 + t) * ACE_STFT_BINS];
+                assert_eq!(re, (t + 1) as f32, "ch={ch} t={t} re mismatch");
+                assert_eq!(im, (ch + 1) as f32, "ch={ch} t={t} im mismatch");
+            }
+        }
+
+        // Non-finite FP16 output from vocoder_256_b must fail closed.
+        let mut bad_out = vec![0.0f32; DECODER_SPEC_FLOATS_256];
+        let err = run_two_shard_vocoder_strips(
+            &feat_f16,
+            strip_steps,
+            &strips,
+            &mut bad_out,
+            |_inp, out| {
+                out.fill(0);
+                out[7] = 0x7E00; // FP16 NaN
+                Ok(())
+            },
+        )
+        .expect_err("non-finite FP16 tail output must fail");
+        assert!(err.to_string().contains("non-finite"), "unexpected err: {err}");
     }
 }

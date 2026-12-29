@@ -72,6 +72,16 @@ DEFAULT_ALIGN_LOOKAHEAD_MS = 700
 DEFAULT_ALIGN_BLANK_PROB = 0.20
 VALID_ALIGN_SHARDS: frozenset[str] = frozenset(f"music{i}" for i in range(6))
 
+DEFAULT_VOCODER_MODE = "two_shard"
+VALID_VOCODER_MODES: tuple[str, ...] = ("two_shard", "monolithic")
+DEFAULT_VOCODER_STRIP_STEPS = 160
+DEFAULT_VOCODER_STRIP_HALO = 16
+MIN_VOCODER_STRIP_HALO = 13
+VOCODER_TOTAL_STEPS_256 = 1024
+VOCODER_256_MONO_DIR = "vocoder_256.mlmodelc"
+VOCODER_256_FRONT_DIR = "vocoder_256_a.mlmodelc"
+VOCODER_256_TAIL_DIR = "vocoder_256_b.mlmodelc"
+
 BASE_LOGICAL_SUBGRAPHS: tuple[str, ...] = (
     "prompt0",
     "prompt1",
@@ -218,6 +228,69 @@ def _validate_align_attn(
     }
 
 
+def _build_coreml_vocoder_and_warmup(
+    *,
+    vocoder_mode: str,
+    vocoder_strip_steps: int,
+    vocoder_strip_halo: int,
+) -> tuple[dict[str, str], dict[str, Any], list[dict[str, str]]]:
+    if vocoder_mode not in VALID_VOCODER_MODES:
+        raise ValueError(
+            f"vocoder_mode={vocoder_mode!r} must be one of {VALID_VOCODER_MODES}"
+        )
+    warmup: list[dict[str, str]] = [
+        *[{"model": f"music{i}.mlmodelc", "function": "verify_8"} for i in range(6)],
+        {"model": "dspark_draft.mlmodelc"},
+        {"model": "dspark_append.mlmodelc", "function": "n4"},
+        {"model": "head_raw.mlmodelc", "function": "n8"},
+        *[{"model": f"dit{i}_{suf}.mlmodelc"} for i in range(3) for suf in ("a", "b")],
+    ]
+    if vocoder_mode == "two_shard":
+        if not (_is_strict_int(vocoder_strip_steps) and _is_strict_int(vocoder_strip_halo)):
+            raise ValueError("vocoder_strip_steps and vocoder_strip_halo must be strict ints")
+        if vocoder_strip_halo < MIN_VOCODER_STRIP_HALO:
+            raise ValueError(
+                f"vocoder_strip_halo={vocoder_strip_halo} must be >= {MIN_VOCODER_STRIP_HALO}"
+            )
+        if vocoder_strip_steps <= 2 * vocoder_strip_halo:
+            raise ValueError(
+                f"vocoder_strip_steps={vocoder_strip_steps} must be > 2 * vocoder_strip_halo ({2 * vocoder_strip_halo})"
+            )
+        if vocoder_strip_steps > VOCODER_TOTAL_STEPS_256:
+            raise ValueError(
+                f"vocoder_strip_steps={vocoder_strip_steps} must be <= {VOCODER_TOTAL_STEPS_256}"
+            )
+        compute_units = {
+            "ane_subgraphs": "cpuAndNeuralEngine",
+            "vocoder_256_a": "cpuAndNeuralEngine",
+            "vocoder_256_b": "cpuAndNeuralEngine",
+        }
+        voc_spec: dict[str, Any] = {
+            "mode": "two_shard",
+            "front": VOCODER_256_FRONT_DIR,
+            "tail": VOCODER_256_TAIL_DIR,
+            "strip_steps": int(vocoder_strip_steps),
+            "strip_halo": int(vocoder_strip_halo),
+        }
+        warmup.extend(
+            [
+                {"model": VOCODER_256_FRONT_DIR},
+                {"model": VOCODER_256_TAIL_DIR},
+            ]
+        )
+    else:
+        compute_units = {
+            "ane_subgraphs": "cpuAndNeuralEngine",
+            "vocoder_256": "cpuAndNeuralEngine",
+        }
+        voc_spec = {
+            "mode": "monolithic",
+            "model": VOCODER_256_MONO_DIR,
+        }
+        warmup.append({"model": VOCODER_256_MONO_DIR})
+    return compute_units, voc_spec, warmup
+
+
 def build_coreml_manifest(
     *,
     model_fp: str,
@@ -235,6 +308,9 @@ def build_coreml_manifest(
     align_lookahead_ms: int = DEFAULT_ALIGN_LOOKAHEAD_MS,
     align_blank_prob: float = DEFAULT_ALIGN_BLANK_PROB,
     align_shard: str = DEFAULT_ALIGN_SHARD,
+    vocoder_mode: str = DEFAULT_VOCODER_MODE,
+    vocoder_strip_steps: int = DEFAULT_VOCODER_STRIP_STEPS,
+    vocoder_strip_halo: int = DEFAULT_VOCODER_STRIP_HALO,
 ) -> dict[str, Any]:
     """Build `accel_bundle_manifest.json` matching `bundle.rs`, `config.rs`, and `manifest.rs`."""
     if not MODEL_FP_RE.match(model_fp):
@@ -255,6 +331,11 @@ def build_coreml_manifest(
         align_lookahead_ms=align_lookahead_ms,
         align_blank_prob=align_blank_prob,
         align_shard=align_shard,
+    )
+    compute_units, voc_spec, warmup_models = _build_coreml_vocoder_and_warmup(
+        vocoder_mode=vocoder_mode,
+        vocoder_strip_steps=vocoder_strip_steps,
+        vocoder_strip_halo=vocoder_strip_halo,
     )
     subgraphs = list(BASE_LOGICAL_SUBGRAPHS) + list(DSPARK_LOGICAL_SUBGRAPHS)
     ace_bundle: dict[str, Any] = {
@@ -286,10 +367,9 @@ def build_coreml_manifest(
         "target_tag": "coreml:ane",
         "model_fp": model_fp,
         "quant": quant_label,
-        "compute_units": {
-            "ane_subgraphs": "cpuAndNeuralEngine",
-            "vocoder_256": "cpuAndNeuralEngine",
-        },
+        "compute_units": compute_units,
+        "coreml_vocoder_256": voc_spec,
+        "coreml_warmup_models": warmup_models,
         "ace_bundle": ace_bundle,
         "subgraphs": subgraphs,
     }
@@ -528,6 +608,9 @@ def write_coreml_manifest_and_audits(
     align_lookahead_ms: int = DEFAULT_ALIGN_LOOKAHEAD_MS,
     align_blank_prob: float = DEFAULT_ALIGN_BLANK_PROB,
     align_shard: str = DEFAULT_ALIGN_SHARD,
+    vocoder_mode: str = DEFAULT_VOCODER_MODE,
+    vocoder_strip_steps: int = DEFAULT_VOCODER_STRIP_STEPS,
+    vocoder_strip_halo: int = DEFAULT_VOCODER_STRIP_HALO,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Write `accel_bundle_manifest.json` and all 20 `<id>.audit.json` files into `out_dir`."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -546,6 +629,9 @@ def write_coreml_manifest_and_audits(
         align_lookahead_ms=align_lookahead_ms,
         align_blank_prob=align_blank_prob,
         align_shard=align_shard,
+        vocoder_mode=vocoder_mode,
+        vocoder_strip_steps=vocoder_strip_steps,
+        vocoder_strip_halo=vocoder_strip_halo,
     )
     audits = build_coreml_audits(
         capacity=capacity,

@@ -36,7 +36,8 @@ for _p in (str(REPO_ROOT / "tools" / "ace-flash"), str(REPO_ROOT / "tools" / "ac
         sys.path.insert(0, _p)
 
 from coreml.compat_gate import (  # noqa: E402
-    REQUIRED_MLMODELC_SUBGRAPHS,
+    CORE_NON_VOCODER_SUBGRAPHS,
+    detect_vocoder_256_layout,
     validate_16slot_bundle_static,
     validate_mlmodelc_tree,
 )
@@ -51,6 +52,11 @@ from coreml.manifest_gen import (  # noqa: E402
     DEFAULT_PREFILL,
     DEFAULT_PROMPT_MAX,
     DEFAULT_TEXT_BUDGET,
+    DEFAULT_VOCODER_STRIP_HALO,
+    DEFAULT_VOCODER_STRIP_STEPS,
+    VOCODER_256_FRONT_DIR,
+    VOCODER_256_MONO_DIR,
+    VOCODER_256_TAIL_DIR,
     validate_bundle_dims,
     write_coreml_manifest_and_audits,
 )
@@ -63,8 +69,9 @@ from coreml.pack_cpu_stages import (  # noqa: E402
     validate_parent_qtts,
 )
 from coreml.quant_rules import (  # noqa: E402
-    SLOT16_CORE_ANE_SUBGRAPHS,
     SLOT16_FORBIDDEN_SUBGRAPHS,
+    SLOT16_LAZY_FALLBACK_SUBGRAPHS,
+    SLOT16_VOCODER_TWO_SHARD,
     quant_recipe_for,
 )
 
@@ -156,16 +163,72 @@ def _validate_reuse_manifest(
     return src_align
 
 
-def _stage_reused_coreml_models(reuse_dir: Path, stage_dir: Path) -> None:
-    """Copy all 16 core ANE `.mlmodelc` dirs + mandatory `head.mlmodelc` (+ `dspark_markov.bin`)."""
+def _validate_vocoder_cli_paths(
+    *,
+    vocoder_256_path: Path | None,
+    vocoder_256_a_path: Path | None,
+    vocoder_256_b_path: Path | None,
+) -> str | None:
+    """Validate vocoder CLI arg combinations; return `'two_shard'`, `'monolithic'`, or `None`."""
+    if (vocoder_256_a_path is None) != (vocoder_256_b_path is None):
+        raise ValueError("Must pass BOTH --vocoder-256-a and --vocoder-256-b together")
+    if vocoder_256_path is not None and vocoder_256_a_path is not None:
+        raise ValueError("Cannot combine --vocoder-256 with --vocoder-256-a / --vocoder-256-b")
+    if vocoder_256_a_path is not None:
+        return "two_shard"
+    if vocoder_256_path is not None:
+        return "monolithic"
+    return None
+
+
+def _stage_reused_coreml_models(
+    reuse_dir: Path,
+    stage_dir: Path,
+    *,
+    vocoder_256_path: Path | None = None,
+    vocoder_256_a_path: Path | None = None,
+    vocoder_256_b_path: Path | None = None,
+) -> str:
+    """Copy core ANE `.mlmodelc` dirs + mandatory `head.mlmodelc` (+ `dspark_markov.bin`).
+
+    Supports upgrading a monolithic `vocoder_256.mlmodelc` reuse bundle to two-shard
+    `vocoder_256_a.mlmodelc` + `vocoder_256_b.mlmodelc` (and vice versa). Returns the staged
+    vocoder layout (`'two_shard'` or `'monolithic'`).
+    """
     if reuse_dir.is_symlink() or not reuse_dir.is_dir():
         raise FileNotFoundError(f"Invalid --reuse-coreml-dir: {reuse_dir}")
 
-    for name in REQUIRED_MLMODELC_SUBGRAPHS:
+    override_mode = _validate_vocoder_cli_paths(
+        vocoder_256_path=vocoder_256_path,
+        vocoder_256_a_path=vocoder_256_a_path,
+        vocoder_256_b_path=vocoder_256_b_path,
+    )
+
+    for name in (*CORE_NON_VOCODER_SUBGRAPHS, *SLOT16_LAZY_FALLBACK_SUBGRAPHS):
         src = reuse_dir / f"{name}.mlmodelc"
         if src.is_symlink() or not src.is_dir():
             raise FileNotFoundError(f"Reuse dir missing required CoreML model: {src}")
         _copy_mlc_dir_safe(src, stage_dir / f"{name}.mlmodelc")
+
+    if override_mode == "two_shard":
+        assert vocoder_256_a_path is not None and vocoder_256_b_path is not None
+        _copy_mlc_dir_safe(vocoder_256_a_path, stage_dir / VOCODER_256_FRONT_DIR)
+        _copy_mlc_dir_safe(vocoder_256_b_path, stage_dir / VOCODER_256_TAIL_DIR)
+        vocoder_mode = "two_shard"
+    elif override_mode == "monolithic":
+        assert vocoder_256_path is not None
+        _copy_mlc_dir_safe(vocoder_256_path, stage_dir / VOCODER_256_MONO_DIR)
+        vocoder_mode = "monolithic"
+    else:
+        detected, det_errs = detect_vocoder_256_layout(reuse_dir)
+        if detected is None:
+            raise ValueError(f"Reuse dir has invalid vocoder_256 layout: {det_errs}")
+        if detected == "two_shard":
+            for name in SLOT16_VOCODER_TWO_SHARD:
+                _copy_mlc_dir_safe(reuse_dir / f"{name}.mlmodelc", stage_dir / f"{name}.mlmodelc")
+        else:
+            _copy_mlc_dir_safe(reuse_dir / VOCODER_256_MONO_DIR, stage_dir / VOCODER_256_MONO_DIR)
+        vocoder_mode = detected
 
     markov_src = reuse_dir / "dspark_markov.bin"
     if markov_src.is_symlink():
@@ -178,6 +241,7 @@ def _stage_reused_coreml_models(reuse_dir: Path, stage_dir: Path) -> None:
         bad_path = stage_dir / f"{bad}.mlmodelc"
         if bad_path.exists() or bad_path.is_symlink():
             raise ValueError(f"Forbidden artifact found in 16-slot staging dir: {bad_path.name}")
+    return vocoder_mode
 
 
 def _export_dit_shards(
@@ -261,6 +325,8 @@ def _export_fresh_coreml_models(
     drafter_path: Path | None,
     markov_path: Path | None,
     vocoder_256_path: Path | None,
+    vocoder_256_a_path: Path | None = None,
+    vocoder_256_b_path: Path | None = None,
     stage_dir: Path,
     work_dir: Path,
     capacity: int,
@@ -268,8 +334,8 @@ def _export_fresh_coreml_models(
     dit_seq: int,
     compile_bin: Path | None,
     align_prefix_cap: int | None = None,
-) -> None:
-    """Export all 16 core ANE `.mlmodelc` models + mandatory `head.mlmodelc`."""
+) -> str:
+    """Export all core ANE `.mlmodelc` models + mandatory `head.mlmodelc`. Returns vocoder mode."""
     import contextlib
 
     import coremltools as ct
@@ -280,10 +346,27 @@ def _export_fresh_coreml_models(
     from coreml import ane_layers as al
     from extract import WeightsOnly
 
+    voc_mode = _validate_vocoder_cli_paths(
+        vocoder_256_path=vocoder_256_path,
+        vocoder_256_a_path=vocoder_256_a_path,
+        vocoder_256_b_path=vocoder_256_b_path,
+    )
     if drafter_path is None or drafter_path.is_symlink() or not drafter_path.is_file():
         raise FileNotFoundError("Fresh export requires regular --drafter <drafter_model.safetensors>")
-    if vocoder_256_path is None or vocoder_256_path.is_symlink() or not vocoder_256_path.is_dir():
-        raise FileNotFoundError("Fresh export requires regular --vocoder-256 <vocoder_256.mlmodelc>")
+    if voc_mode == "two_shard":
+        assert vocoder_256_a_path is not None and vocoder_256_b_path is not None
+        if vocoder_256_a_path.is_symlink() or not vocoder_256_a_path.is_dir():
+            raise FileNotFoundError(f"Invalid --vocoder-256-a: {vocoder_256_a_path}")
+        if vocoder_256_b_path.is_symlink() or not vocoder_256_b_path.is_dir():
+            raise FileNotFoundError(f"Invalid --vocoder-256-b: {vocoder_256_b_path}")
+    elif voc_mode == "monolithic":
+        assert vocoder_256_path is not None
+        if vocoder_256_path.is_symlink() or not vocoder_256_path.is_dir():
+            raise FileNotFoundError("Fresh export requires regular --vocoder-256 <vocoder_256.mlmodelc>")
+    else:
+        raise FileNotFoundError(
+            "Fresh export requires either --vocoder-256-a + --vocoder-256-b or --vocoder-256"
+        )
     if markov_path is None or markov_path.is_symlink() or not markov_path.is_file():
         raise FileNotFoundError("Fresh export requires regular --dspark-markov <dspark_markov.bin>")
 
@@ -471,8 +554,15 @@ def _export_fresh_coreml_models(
     )
     shutil.copy2(markov_path, stage_dir / "dspark_markov.bin")
 
-    # 5. ANE sequential vocoder_256 (never vocoder_128!)
-    _copy_mlc_dir_safe(vocoder_256_path, stage_dir / "vocoder_256.mlmodelc")
+    # 5. ANE sequential vocoder_256 (two-shard or legacy monolithic; never vocoder_128!)
+    if voc_mode == "two_shard":
+        assert vocoder_256_a_path is not None and vocoder_256_b_path is not None
+        _copy_mlc_dir_safe(vocoder_256_a_path, stage_dir / VOCODER_256_FRONT_DIR)
+        _copy_mlc_dir_safe(vocoder_256_b_path, stage_dir / VOCODER_256_TAIL_DIR)
+    else:
+        assert vocoder_256_path is not None
+        _copy_mlc_dir_safe(vocoder_256_path, stage_dir / VOCODER_256_MONO_DIR)
+    return voc_mode
 
 
 def _is_managed_coreml_bundle_dir(out_resolved: Path) -> bool:
@@ -538,6 +628,10 @@ def assemble_16slot_bundle(
     drafter_path: Path | None = None,
     markov_path: Path | None = None,
     vocoder_256_path: Path | None = None,
+    vocoder_256_a_path: Path | None = None,
+    vocoder_256_b_path: Path | None = None,
+    vocoder_strip_steps: int = DEFAULT_VOCODER_STRIP_STEPS,
+    vocoder_strip_halo: int = DEFAULT_VOCODER_STRIP_HALO,
     work_dir: Path | None = None,
     compile_bin: Path | None = None,
     overwrite_nonempty: bool = False,
@@ -549,8 +643,13 @@ def assemble_16slot_bundle(
     prefill: int = DEFAULT_PREFILL,
     align_prefix_cap: int | None = None,
 ) -> Path:
-    """Export or reuse 16 core ANE models + `head`, pack `cpu_stages.qtts`, validate, and publish."""
+    """Export or reuse core ANE models + `head`, pack `cpu_stages.qtts`, validate, and publish."""
     validate_model_fp_hex(model_fp)
+    _validate_vocoder_cli_paths(
+        vocoder_256_path=vocoder_256_path,
+        vocoder_256_a_path=vocoder_256_a_path,
+        vocoder_256_b_path=vocoder_256_b_path,
+    )
     dit_seq, _ = validate_bundle_dims(
         capacity=capacity,
         frames=frames,
@@ -575,6 +674,8 @@ def assemble_16slot_bundle(
             ("dit_bf16", dit_bf16_path),
             ("reuse_coreml_dir", reuse_coreml_dir),
             ("vocoder_256", vocoder_256_path),
+            ("vocoder_256_a", vocoder_256_a_path),
+            ("vocoder_256_b", vocoder_256_b_path),
             ("gguf", gguf_path),
             ("drafter", drafter_path),
             ("dspark_markov", markov_path),
@@ -620,7 +721,13 @@ def assemble_16slot_bundle(
     owned_work_dir: Path | None = None
     try:
         if reuse_coreml_dir is not None:
-            _stage_reused_coreml_models(reuse_coreml_dir, stage_dir)
+            vocoder_mode = _stage_reused_coreml_models(
+                reuse_coreml_dir,
+                stage_dir,
+                vocoder_256_path=vocoder_256_path,
+                vocoder_256_a_path=vocoder_256_a_path,
+                vocoder_256_b_path=vocoder_256_b_path,
+            )
             if dit_bf16_path is not None:
                 owned_work_dir = Path(
                     tempfile.mkdtemp(
@@ -648,12 +755,14 @@ def assemble_16slot_bundle(
                     dir=(work_dir.resolve() if work_dir is not None else out_resolved.parent),
                 )
             )
-            _export_fresh_coreml_models(
+            vocoder_mode = _export_fresh_coreml_models(
                 gguf_path=gguf_path,
                 dit_bf16_path=dit_bf16_path,
                 drafter_path=drafter_path,
                 markov_path=markov_path,
                 vocoder_256_path=vocoder_256_path,
+                vocoder_256_a_path=vocoder_256_a_path,
+                vocoder_256_b_path=vocoder_256_b_path,
                 stage_dir=stage_dir,
                 work_dir=owned_work_dir,
                 capacity=capacity,
@@ -678,6 +787,7 @@ def assemble_16slot_bundle(
         )
         dit_tag = "dit_bf16_int8" if dit_bf16_path is not None else "dit_int8"
         cpu_tag = f"bf16_{text_quant}" if dit_bf16_path is not None else text_quant
+        voc_tag = "voc256ab" if vocoder_mode == "two_shard" else "voc256"
         write_coreml_manifest_and_audits(
             stage_dir,
             model_fp=model_fp,
@@ -688,11 +798,14 @@ def assemble_16slot_bundle(
             text_budget=text_budget,
             dit_seq=dit_seq,
             prefill=prefill,
-            quant_label=f"p3_16slot_lm_dspark_lut6_{dit_tag}_ane_voc256_cpu_stages_{cpu_tag}",
+            quant_label=f"p3_16slot_lm_dspark_lut6_{dit_tag}_ane_{voc_tag}_cpu_stages_{cpu_tag}",
             align_prefix_cap=eff_align_cap,
             align_shard=eff_align_shard,
             align_lookahead_ms=eff_align_lookahead,
             align_blank_prob=eff_align_blank,
+            vocoder_mode=vocoder_mode,
+            vocoder_strip_steps=vocoder_strip_steps,
+            vocoder_strip_halo=vocoder_strip_halo,
         )
 
         # Gate staged output BEFORE touching `out_dir`.
@@ -730,7 +843,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--drafter", type=Path, default=None, help="DSpark drafter_model.safetensors (fresh export)")
     p.add_argument("--dspark-markov", type=Path, default=None, help="ACMK0001 dspark_markov.bin")
-    p.add_argument("--vocoder-256", type=Path, default=None, help="Compiled vocoder_256.mlmodelc (fresh export)")
+    p.add_argument("--vocoder-256", type=Path, default=None, help="Legacy monolithic vocoder_256.mlmodelc")
+    p.add_argument("--vocoder-256-a", type=Path, default=None, help="Two-shard front vocoder_256_a.mlmodelc (8GB-safe)")
+    p.add_argument("--vocoder-256-b", type=Path, default=None, help="Two-shard tail vocoder_256_b.mlmodelc (8GB-safe)")
+    p.add_argument("--vocoder-strip-steps", type=int, default=DEFAULT_VOCODER_STRIP_STEPS)
+    p.add_argument("--vocoder-strip-halo", type=int, default=DEFAULT_VOCODER_STRIP_HALO)
     p.add_argument("--work-dir", type=Path, default=None, help="Parent directory for exclusive intermediate .mlpackage scratch dir")
     p.add_argument("--compile-bin", type=Path, default=None, help="Optional custom MLModel.compileModel binary")
     p.add_argument(
@@ -785,6 +902,10 @@ def main(argv: list[str] | None = None) -> int:
         drafter_path=args.drafter,
         markov_path=args.dspark_markov,
         vocoder_256_path=args.vocoder_256,
+        vocoder_256_a_path=args.vocoder_256_a,
+        vocoder_256_b_path=args.vocoder_256_b,
+        vocoder_strip_steps=args.vocoder_strip_steps,
+        vocoder_strip_halo=args.vocoder_strip_halo,
         work_dir=args.work_dir,
         compile_bin=args.compile_bin,
         overwrite_nonempty=args.overwrite_nonempty,

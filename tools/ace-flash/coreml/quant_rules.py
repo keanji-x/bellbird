@@ -30,14 +30,28 @@ MAX_LAYERS_PER_SHARD = 6
 MAX_LAYERS_WITH_CROSS_ATTN = 4
 MAX_MIL_OPS_PER_SHARD = 5500
 MAX_WEIGHT_BYTES_PER_SHARD = 250 * 1024 * 1024  # 250 MiB
+# Pure FP16 `vocoder_256_a` (bn + blocks_0..2) weighs 329.4 MiB and was verified at
+# 599-849 MiB cold compile peak on an 8 GB M1 iPad Pro.
+VOCODER_FRONT_MAX_WEIGHT_BYTES = 350 * 1024 * 1024  # 350 MiB
 DEAD_ZERO_ROW_EPS = 1e-4
 MAX_CLIP_BOUND = 1e6
+
+# Two-shard pure-FP16 vocoder_256 defaults (exact receptive field of blocks_3..7 + out_conv = 5*2+3 = 13).
+DEFAULT_VOCODER_STRIP_STEPS = 160
+DEFAULT_VOCODER_STRIP_HALO = 16
+MIN_VOCODER_STRIP_HALO = 13
+SLOT16_VOCODER_TWO_SHARD: tuple[str, ...] = ("vocoder_256_a", "vocoder_256_b")
 
 # Apple E5RT per-app LRU bundle ceiling (2 bundles per compiled function).
 STEADY_ANE_FUNCTION_COUNT = 16
 MAX_E5RT_BUNDLES_STEADY = STEADY_ANE_FUNCTION_COUNT * 2  # 32 bundles
 PEAK_ANE_FUNCTION_COUNT = 22  # if tail pos+8 > cap lazily opens music0..5 decode_1
 MAX_E5RT_BUNDLES_PEAK = PEAK_ANE_FUNCTION_COUNT * 2  # 44 bundles
+
+STEADY_ANE_FUNCTION_COUNT_TWO_SHARD_VOCODER = 17
+MAX_E5RT_BUNDLES_STEADY_TWO_SHARD_VOCODER = STEADY_ANE_FUNCTION_COUNT_TWO_SHARD_VOCODER * 2  # 34 bundles
+PEAK_ANE_FUNCTION_COUNT_TWO_SHARD_VOCODER = 23
+MAX_E5RT_BUNDLES_PEAK_TWO_SHARD_VOCODER = PEAK_ANE_FUNCTION_COUNT_TWO_SHARD_VOCODER * 2  # 46 bundles
 
 # ---------------------------------------------------------------------------
 # 16-slot hybrid architecture subgraph inventory
@@ -102,6 +116,8 @@ SLOT16_QUANT_RECIPE: dict[str, str] = {
     "dit2_a": "INT8_ch",
     "dit2_b": "INT8_ch",
     "vocoder_256": "FP16",
+    "vocoder_256_a": "FP16",
+    "vocoder_256_b": "FP16",
 }
 
 
@@ -166,14 +182,15 @@ def validate_safe_envelope(
     weight_bytes: int,
     *,
     has_cross_attn: bool = False,
+    max_weight_bytes: int = MAX_WEIGHT_BYTES_PER_SHARD,
 ) -> list[str]:
     """Validate a single `.mlmodelc` shard against the cross-generation ANE safe envelope.
 
     Returns a list of human-readable violation strings (empty means compliant).
     """
     violations: list[str] = []
-    if num_layers < 0 or op_count < 0 or weight_bytes < 0:
-        violations.append(f"{subgraph_id}: negative envelope metric")
+    if num_layers < 0 or op_count < 0 or weight_bytes < 0 or max_weight_bytes <= 0:
+        violations.append(f"{subgraph_id}: negative envelope metric or invalid max_weight_bytes")
         return violations
     max_layers = MAX_LAYERS_WITH_CROSS_ATTN if has_cross_attn else MAX_LAYERS_PER_SHARD
     if num_layers > max_layers:
@@ -185,9 +202,9 @@ def validate_safe_envelope(
         violations.append(
             f"{subgraph_id}: op_count={op_count} exceeds safe ceiling {MAX_MIL_OPS_PER_SHARD}"
         )
-    if weight_bytes > MAX_WEIGHT_BYTES_PER_SHARD:
+    if weight_bytes > max_weight_bytes:
         mb = weight_bytes / (1024 * 1024)
-        cap_mb = MAX_WEIGHT_BYTES_PER_SHARD / (1024 * 1024)
+        cap_mb = max_weight_bytes / (1024 * 1024)
         violations.append(
             f"{subgraph_id}: weight_bytes={mb:.1f} MiB exceeds safe ceiling {cap_mb:.1f} MiB"
         )
@@ -231,6 +248,21 @@ def lint_mil_ops(ops: Sequence[str | Mapping[str, Any]]) -> list[str]:
             rank = meta.get("rank")
             if rank is None or int(rank) == 4:
                 issues.append(f"{label}: banned ANE op `{kind}` (use static index_select instead)")
+
+        # Apple ANE Bug #9: depth_to_space (F.pixel_shuffle) silently falls back to 0% ANE CPU in
+        # FP16 and scrambles channels in INT8 at C=4096. Use pure-4D two-step reshape + permute.
+        if kind == "depth_to_space":
+            issues.append(
+                f"{label}: banned ANE op `depth_to_space` (Bug #9: 0% ANE in FP16 / C=4096 scramble in INT8; use pure-4D reshape + permute)"
+            )
+
+        # 5D tile / repeat_interleave blew up monolithic vocoder_256 to 6.6 GiB on 8 GB M1 iPad Pro.
+        if kind in ("tile", "repeat_interleave"):
+            rank = meta.get("rank")
+            if rank is not None and int(rank) >= 5:
+                issues.append(
+                    f"{label}: banned rank-{int(rank)} `{kind}` (causes ANE/E5RT memory blowup; rewrite in pure 4D)"
+                )
 
         # Iron Rule #3c: unbounded clip overflows FLT_MAX to +Inf in FP16 MIL lowering.
         if kind in ("clip", "clamp"):
@@ -280,6 +312,28 @@ def _extract_var_rank(var: Any) -> int | None:
         return len(shape)
     except TypeError:
         return None
+
+
+def _extract_max_rank_from_op(op: Any) -> int | None:
+    ranks: list[int] = []
+    outputs = getattr(op, "outputs", None) or ()
+    for out_var in outputs:
+        r = _extract_var_rank(out_var)
+        if r is not None:
+            ranks.append(r)
+    inputs = getattr(op, "inputs", None) or {}
+    if isinstance(inputs, Mapping):
+        for val in inputs.values():
+            if isinstance(val, (list, tuple)):
+                for item in val:
+                    r = _extract_var_rank(item)
+                    if r is not None:
+                        ranks.append(r)
+            else:
+                r = _extract_var_rank(val)
+                if r is not None:
+                    ranks.append(r)
+    return max(ranks) if ranks else None
 
 
 def extract_mil_ops(
@@ -333,11 +387,9 @@ def extract_mil_ops(
                 name = str(getattr(op, "name", op_type))
                 entry = {"op_type": op_type, "name": f"{fn_name}.{name}"}
                 inputs = getattr(op, "inputs", None) or {}
-                outputs = getattr(op, "outputs", None) or ()
-                if outputs:
-                    rank = _extract_var_rank(outputs[0])
-                    if rank is not None:
-                        entry["rank"] = rank
+                rank = _extract_max_rank_from_op(op)
+                if rank is not None:
+                    entry["rank"] = rank
                 if op_type in ("clip", "clamp") and isinstance(inputs, Mapping):
                     entry["alpha"] = _extract_var_val(inputs.get("alpha", inputs.get("min")))
                     entry["beta"] = _extract_var_val(inputs.get("beta", inputs.get("max")))
@@ -355,6 +407,7 @@ def validate_mil_program(
     weight_bytes: int = 0,
     has_cross_attn: bool = False,
     strict_activation: bool = False,
+    max_weight_bytes: int = MAX_WEIGHT_BYTES_PER_SHARD,
 ) -> tuple[int, list[str]]:
     """Run `lint_mil_ops` + `validate_safe_envelope` against real extracted MIL ops.
 
@@ -370,6 +423,7 @@ def validate_mil_program(
             op_count=op_count,
             weight_bytes=weight_bytes,
             has_cross_attn=has_cross_attn,
+            max_weight_bytes=max_weight_bytes,
         )
     )
     return op_count, violations

@@ -646,7 +646,7 @@ def _build_fake_16slot_bundle(bundle_dir: Path, fp_hex: str) -> None:
         text_quant="f16",
         text_dims=COMPACT_TEXT_DIMS,
     )
-    mg.write_coreml_manifest_and_audits(bundle_dir, model_fp=fp_hex)
+    mg.write_coreml_manifest_and_audits(bundle_dir, model_fp=fp_hex, vocoder_mode="monolithic")
 
 
 def test_compat_gate_static_accepts_valid_and_rejects_bad(tmp_path: Path):
@@ -1358,3 +1358,175 @@ def test_open_dit_bf16_overlay_mapping_transpose_parity_and_close(
     with pytest.raises(ValueError, match="missing"):
         pcs.open_dit_bf16_overlay(gguf_weights, sf_file)
     assert len(closed_flags) == 5
+
+
+# ---------------------------------------------------------------------------
+# 7. Two-shard pure-FP16 vocoder_256_a/b, Bug #9 lint, and warmup manifest
+# ---------------------------------------------------------------------------
+def test_bug9_depth_to_space_and_5d_tile_mil_lint():
+    # Dict-style lint
+    assert qr.lint_mil_ops([{"op_type": "depth_to_space", "name": "ps"}])
+    assert qr.lint_mil_ops([{"op_type": "tile", "rank": 5, "name": "bad_tile"}])
+    assert qr.lint_mil_ops([{"op_type": "repeat_interleave", "rank": 5, "name": "bad_ri"}])
+    assert qr.lint_mil_ops([{"op_type": "tile", "rank": 4, "name": "ok_tile"}]) == []
+    assert qr.lint_mil_ops([{"op_type": "repeat_interleave", "rank": 4, "name": "ok_ri"}]) == []
+
+    # Non-dict real-MIL-style op where 5D rank is on an input (output is 4D) must still be caught!
+    class _Op:
+        def __init__(self, op_type: str, in_rank: int, out_rank: int) -> None:
+            self.op_type = op_type
+            self.name = f"{op_type}_op"
+            self.inputs = {"x": types.SimpleNamespace(shape=(1,) * in_rank)}
+            self.outputs = [types.SimpleNamespace(shape=(1,) * out_rank)]
+
+    class _Prog:
+        def __init__(self, ops):
+            self.functions = {"main": types.SimpleNamespace(operations=ops)}
+
+    _, errs_d2s = qr.validate_mil_program("vocoder_256_b", _Prog([_Op("depth_to_space", 4, 4)]), num_layers=0)
+    assert any("depth_to_space" in e for e in errs_d2s)
+
+    _, errs_5d = qr.validate_mil_program("vocoder_256_b", _Prog([_Op("tile", 5, 4)]), num_layers=0)
+    assert any("rank-5" in e and "tile" in e for e in errs_5d)
+
+    # Custom max_weight_bytes allows 329.4 MiB vocoder_256_a under 350 MiB ceiling.
+    assert qr.validate_safe_envelope(
+        "vocoder_256_a", 0, 500, int(329.4 * 1024 * 1024), max_weight_bytes=qr.VOCODER_FRONT_MAX_WEIGHT_BYTES
+    ) == []
+    assert qr.validate_safe_envelope("vocoder_256_a", 0, 500, int(329.4 * 1024 * 1024))
+    assert qr.quant_recipe_for("vocoder_256_a") == "FP16"
+    assert qr.quant_recipe_for("vocoder_256_b") == "FP16"
+
+
+def test_vocoder_strip_plan_and_manifest_warmup(tmp_path: Path):
+    from coreml import export_vocoder_256_ab as ev
+
+    for strip_steps, halo in ((160, 16), (288, 16), (96, 13), (40, 16), (1024, 16)):
+        strips = ev.build_vocoder_strip_plan(strip_steps=strip_steps, strip_halo=halo, total_steps=1024)
+        covered = 0
+        for s in strips:
+            assert s["src_end"] - s["src_start"] == strip_steps
+            assert s["dst_start"] == covered
+            if s["src_start"] > 0:
+                assert s["crop_start"] >= halo
+            if s["src_end"] < 1024:
+                assert strip_steps - s["crop_end"] >= halo
+            covered += s["crop_end"] - s["crop_start"]
+        assert covered == 1024
+
+    assert len(ev.build_vocoder_strip_plan(160, 16, 1024)) == 8
+    with pytest.raises(ValueError, match="strip_halo"):
+        ev.build_vocoder_strip_plan(160, 12, 1024)
+    with pytest.raises(ValueError, match="2 \\* strip_halo"):
+        ev.build_vocoder_strip_plan(32, 16, 1024)
+
+    # Manifest emits coreml_vocoder_256 + coreml_warmup_models for both modes (no head.mlmodelc).
+    fp = "e" * 32
+    man_2s = mg.build_coreml_manifest(model_fp=fp, vocoder_mode="two_shard", vocoder_strip_steps=160, vocoder_strip_halo=16)
+    assert man_2s["coreml_vocoder_256"] == {
+        "mode": "two_shard",
+        "front": "vocoder_256_a.mlmodelc",
+        "tail": "vocoder_256_b.mlmodelc",
+        "strip_steps": 160,
+        "strip_halo": 16,
+    }
+    assert len(man_2s["coreml_warmup_models"]) == 17
+    assert all(e["model"] != "head.mlmodelc" for e in man_2s["coreml_warmup_models"])
+
+    man_mono = mg.build_coreml_manifest(model_fp=fp, vocoder_mode="monolithic")
+    assert man_mono["coreml_vocoder_256"] == {"mode": "monolithic", "model": "vocoder_256.mlmodelc"}
+    assert len(man_mono["coreml_warmup_models"]) == 16
+
+
+def test_compat_gate_and_reuse_upgrade_for_two_shard_vocoder(tmp_path: Path):
+    fp = "f" * 32
+
+    def _make_two_shard(bundle_dir: Path, strip_steps: int = 160, strip_halo: int = 16, mil_steps: int | None = 160) -> None:
+        _build_fake_16slot_bundle(bundle_dir, fp)
+        shutil.rmtree(bundle_dir / "vocoder_256.mlmodelc")
+        _write_fake_mlc(bundle_dir / "vocoder_256_a.mlmodelc")
+        _write_fake_mlc(bundle_dir / "vocoder_256_b.mlmodelc")
+        if mil_steps is not None:
+            (bundle_dir / "vocoder_256_b.mlmodelc" / "model.mil").write_text(
+                f"func main<ios18>(tensor<fp16, [1, 512, {mil_steps}, 32]> feat) {{ }} -> (feat);\n",
+                encoding="utf-8",
+            )
+        mg.write_coreml_manifest_and_audits(
+            bundle_dir,
+            model_fp=fp,
+            vocoder_mode="two_shard",
+            vocoder_strip_steps=strip_steps,
+            vocoder_strip_halo=strip_halo,
+        )
+
+    good_2s = tmp_path / "good_2s"
+    _make_two_shard(good_2s)
+    assert compat_gate.validate_16slot_bundle_static(good_2s) == []
+
+    # Dynamic active subgraph list switches cleanly to 17 models / 34 E5RT bundles.
+    models_2s, max_delta_2s = compat_gate.active_core_ane_subgraphs(good_2s)
+    assert len(models_2s) == 17 and max_delta_2s == 34
+    assert "vocoder_256_a" in models_2s and "vocoder_256_b" in models_2s
+
+    # Legacy monolithic bundle stays valid with monolithic manifest.
+    legacy = tmp_path / "legacy_mono"
+    _build_fake_16slot_bundle(legacy, fp)
+    mg.write_coreml_manifest_and_audits(legacy, model_fp=fp, vocoder_mode="monolithic")
+    assert compat_gate.validate_16slot_bundle_static(legacy) == []
+
+    # Ambiguous coexistence rejected.
+    ambig = tmp_path / "ambig_2s"
+    _make_two_shard(ambig)
+    _write_fake_mlc(ambig / "vocoder_256.mlmodelc")
+    assert any("ambiguous" in e for e in compat_gate.validate_16slot_bundle_static(ambig))
+
+    # Lone _a rejected.
+    lone = tmp_path / "lone_a"
+    _make_two_shard(lone)
+    shutil.rmtree(lone / "vocoder_256_b.mlmodelc")
+    assert any("incomplete" in e for e in compat_gate.validate_16slot_bundle_static(lone))
+
+    # Manifest vs model.mil strip_steps mismatch rejected.
+    mismatch = tmp_path / "mismatch_2s"
+    _make_two_shard(mismatch, strip_steps=160, mil_steps=224)
+    assert any("mismatch" in e for e in compat_gate.validate_16slot_bundle_static(mismatch))
+
+    # Bug #9 depth_to_space and 5D tensor in model.mil rejected.
+    bad_d2s = tmp_path / "bad_d2s"
+    _make_two_shard(bad_d2s)
+    (bad_d2s / "vocoder_256_a.mlmodelc" / "model.mil").write_text(
+        "depth_to_space(x=x, block_size=2)\n", encoding="utf-8"
+    )
+    assert any("depth_to_space" in e for e in compat_gate.validate_16slot_bundle_static(bad_d2s))
+
+    bad_5d = tmp_path / "bad_5d"
+    _make_two_shard(bad_5d)
+    (bad_5d / "vocoder_256_a.mlmodelc" / "model.mil").write_text(
+        "tensor<fp16, [1, 2, 3, 4, 5]> tmp = const();\n", encoding="utf-8"
+    )
+    assert any("rank-5" in e for e in compat_gate.validate_16slot_bundle_static(bad_5d))
+
+    # export_16slot_bundle reuse upgrade replaces monolithic vocoder_256 with _a + _b.
+    va = tmp_path / "src_a" / "vocoder_256_a.mlmodelc"
+    vb = tmp_path / "src_b" / "vocoder_256_b.mlmodelc"
+    _write_fake_mlc(va)
+    _write_fake_mlc(vb)
+    upgraded = tmp_path / "upgraded"
+    upgraded.mkdir()
+    mode = exp16._stage_reused_coreml_models(
+        legacy, upgraded, vocoder_256_a_path=va, vocoder_256_b_path=vb
+    )
+    assert mode == "two_shard"
+    assert (upgraded / "vocoder_256_a.mlmodelc").is_dir()
+    assert (upgraded / "vocoder_256_b.mlmodelc").is_dir()
+    assert not (upgraded / "vocoder_256.mlmodelc").exists()
+
+    # Invalid CLI combinations fail closed.
+    with pytest.raises(ValueError, match="BOTH"):
+        exp16._validate_vocoder_cli_paths(vocoder_256_path=None, vocoder_256_a_path=va, vocoder_256_b_path=None)
+    with pytest.raises(ValueError, match="Cannot combine"):
+        exp16._validate_vocoder_cli_paths(
+            vocoder_256_path=legacy / "vocoder_256.mlmodelc",
+            vocoder_256_a_path=va,
+            vocoder_256_b_path=vb,
+        )
