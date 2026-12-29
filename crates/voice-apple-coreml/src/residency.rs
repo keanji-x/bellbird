@@ -15,10 +15,47 @@
 //! - `release_stage()`, `evict_keys()`, and `clear()` NEVER wait on `cv` (safe to call from
 //!   `Drop`), always dropping detached handles outside `state_mu` under an [`InUseGuard`].
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
+
+thread_local! {
+    static ACTIVE_RESIDENCY_CALLBACKS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+fn residency_callback_key<M>(residency: &StageResidency<M>) -> usize {
+    residency as *const StageResidency<M> as usize
+}
+
+fn is_in_residency_callback<M>(residency: &StageResidency<M>) -> bool {
+    let key = residency_callback_key(residency);
+    ACTIVE_RESIDENCY_CALLBACKS.with(|active| active.borrow().contains(&key))
+}
+
+struct CallbackReentrantGuard {
+    key: usize,
+}
+
+impl CallbackReentrantGuard {
+    fn enter<M>(residency: &StageResidency<M>) -> Self {
+        let key = residency_callback_key(residency);
+        ACTIVE_RESIDENCY_CALLBACKS.with(|active| active.borrow_mut().push(key));
+        Self { key }
+    }
+}
+
+impl Drop for CallbackReentrantGuard {
+    fn drop(&mut self) {
+        ACTIVE_RESIDENCY_CALLBACKS.with(|active| {
+            let mut list = active.borrow_mut();
+            if let Some(pos) = list.iter().rposition(|&k| k == self.key) {
+                list.remove(pos);
+            }
+        });
+    }
+}
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -107,6 +144,8 @@ struct StageState<M> {
     in_use: usize,
     opening: bool,
     generation: u64,
+    #[cfg(test)]
+    waiters: usize,
 }
 
 impl<M> Default for StageState<M> {
@@ -117,6 +156,8 @@ impl<M> Default for StageState<M> {
             in_use: 0,
             opening: false,
             generation: 0,
+            #[cfg(test)]
+            waiters: 0,
         }
     }
 }
@@ -199,18 +240,12 @@ impl<M> Deref for StagedModelLease<M> {
 
 impl<M> Drop for StagedModelLease<M> {
     fn drop(&mut self) {
+        // Guard `in_use` decrement + `cv.notify_all()` BEFORE dropping `Arc<M>` so even if
+        // `M::drop` panics, `in_use` is always restored and waiters are awakened.
+        let _in_use_guard = InUseGuard::new(&self.residency);
+        let _cb = CallbackReentrantGuard::enter(&self.residency);
         // Strictly drop `Arc<M>` outside ALL locks while `in_use > 0` blocks other stages.
         drop(self.model.take());
-        let mut state = self
-            .residency
-            .state_mu
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        state.in_use = state
-            .in_use
-            .checked_sub(1)
-            .expect("StageResidency in_use underflow");
-        self.residency.cv.notify_all();
     }
 }
 
@@ -283,12 +318,14 @@ impl<M> StageResidency<M> {
         &'a self,
         mut guard: TrackedStateGuard<'a, M>,
     ) -> Result<TrackedStateGuard<'a, M>, TtsError> {
-        let inner = guard.guard.take().expect("guard present");
+        let mut inner = guard.guard.take().expect("guard present");
+        inner.waiters += 1;
         drop(guard);
-        let next = self
+        let mut next = self
             .cv
             .wait(inner)
             .map_err(|_| TtsError::Internal("CoreML residency state lock poisoned".into()))?;
+        next.waiters = next.waiters.saturating_sub(1);
         Ok(TrackedStateGuard {
             guard: Some(next),
             _depth: TestLockDepthGuard::enter(),
@@ -310,6 +347,34 @@ impl<M> StageResidency<M> {
         self.state_mu.try_lock().is_ok()
     }
 
+    #[cfg(test)]
+    pub(crate) fn in_use_count_for_test(&self) -> usize {
+        self.state_mu
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .in_use
+    }
+
+    #[cfg(test)]
+    fn wait_for_waiters_for_test(&self, expected: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let count = self
+                .state_mu
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .waiters;
+            if count >= expected {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {expected} cv waiter(s), saw {count}"
+            );
+            std::thread::yield_now();
+        }
+    }
+
     /// Acquire a leased model handle for `(stage, key)`.
     ///
     /// Waits on `cv` until no open is in flight and any prior stage's cached handles and active
@@ -322,6 +387,11 @@ impl<M> StageResidency<M> {
         open_fn: impl FnOnce() -> Result<(M, S), TtsError>,
         after_unlock: impl FnOnce(S),
     ) -> Result<StagedModelLease<M>, TtsError> {
+        if is_in_residency_callback(self) {
+            return Err(TtsError::Internal(
+                "re-entrant CoreML StageResidency::acquire rejected inside callback/drop".into(),
+            ));
+        }
         if stage == CoreMlStage::Idle {
             return Err(TtsError::InvalidArgument(
                 "CoreML StageResidency::acquire rejected CoreMlStage::Idle".into(),
@@ -355,7 +425,10 @@ impl<M> StageResidency<M> {
                     drop(state);
                     // Drop previous stage handles strictly outside ALL locks while `in_use > 0`
                     // prevents any new stage from opening prematurely.
-                    drop(evicted);
+                    {
+                        let _cb = CallbackReentrantGuard::enter(self);
+                        drop(evicted);
+                    }
                     drop(in_use_guard);
                     state = self.lock_state()?;
                     continue;
@@ -374,7 +447,10 @@ impl<M> StageResidency<M> {
         };
 
         let mut opening_guard = OpeningGuard::new(self);
-        let (model, side_effect) = open_fn()?;
+        let (model, side_effect) = {
+            let _cb = CallbackReentrantGuard::enter(self);
+            open_fn()?
+        };
         let arc = Arc::new(model);
 
         {
@@ -392,12 +468,17 @@ impl<M> StageResidency<M> {
         }
         drop(opening_guard);
 
-        // Run side effects (e.g. `coreml_open` telemetry) strictly outside all locks.
-        after_unlock(side_effect);
-        Ok(StagedModelLease {
+        // Construct the lease BEFORE running `after_unlock` so a panic in telemetry/side-effect
+        // unwinds `lease` and restores `in_use` cleanly.
+        let lease = StagedModelLease {
             model: Some(arc),
             residency: Arc::clone(self),
-        })
+        };
+        {
+            let _cb = CallbackReentrantGuard::enter(self);
+            after_unlock(side_effect);
+        }
+        Ok(lease)
     }
 
     /// Release all cached handles if the current stage matches `stage` (also bumps `generation`
@@ -429,7 +510,10 @@ impl<M> StageResidency<M> {
             };
             (detached, guard)
         };
-        drop(detached);
+        if !detached.is_empty() {
+            let _cb = CallbackReentrantGuard::enter(self);
+            drop(detached);
+        }
         drop(in_use_guard);
     }
 
@@ -461,7 +545,10 @@ impl<M> StageResidency<M> {
             };
             (out, guard)
         };
-        drop(detached);
+        if !detached.is_empty() {
+            let _cb = CallbackReentrantGuard::enter(self);
+            drop(detached);
+        }
         drop(in_use_guard);
     }
 
@@ -483,7 +570,10 @@ impl<M> StageResidency<M> {
             };
             (detached, guard)
         };
-        drop(detached);
+        if !detached.is_empty() {
+            let _cb = CallbackReentrantGuard::enter(self);
+            drop(detached);
+        }
         drop(in_use_guard);
     }
 }
@@ -1022,7 +1112,7 @@ mod tests {
                 .unwrap();
         });
 
-        thread::sleep(Duration::from_millis(30));
+        residency.wait_for_waiters_for_test(1);
         assert!(
             !tail_opened.load(Ordering::SeqCst),
             "VocoderTail must NOT open while VocoderFront lease is still held"
@@ -1098,7 +1188,7 @@ mod tests {
                 .unwrap();
         });
 
-        thread::sleep(Duration::from_millis(30));
+        residency.wait_for_waiters_for_test(1);
         assert!(
             !tail2_opened.load(Ordering::SeqCst),
             "VocoderTail must NOT open while VocoderFront is mid-drop"
@@ -1154,6 +1244,177 @@ mod tests {
         drop(lease);
         residency.clear();
         assert_eq!(tracker.live(), 0);
+    }
+
+    #[test]
+    fn reentrant_acquire_in_callbacks_and_drop_fails_fast() {
+        let residency = Arc::new(StageResidency::<MockModel>::new());
+        let tracker = Tracker::new();
+
+        // (a) `open_fn` re-entering `acquire` must return Err immediately without self-waiting.
+        let res_open = Arc::clone(&residency);
+        let open_err = residency.acquire(
+            CoreMlStage::Lm,
+            &key("music0", None),
+            || {
+                let nested = res_open.acquire(
+                    CoreMlStage::Dit,
+                    &key("dit0_a", None),
+                    || panic!("nested open_fn must never run"),
+                    |()| {},
+                );
+                assert!(
+                    nested.is_err(),
+                    "re-entrant acquire inside open_fn must fail fast"
+                );
+                Ok((tracker.open(CoreMlStage::Lm, &res_open), ()))
+            },
+            |()| {},
+        );
+        assert!(open_err.is_ok());
+        drop(open_err);
+
+        // (b) `after_unlock` cross-stage re-entering `acquire` must return Err immediately.
+        let res_after = Arc::clone(&residency);
+        let lease = residency
+            .acquire(
+                CoreMlStage::Dit,
+                &key("dit0_a", None),
+                || Ok((tracker.open(CoreMlStage::Dit, &res_after), ())),
+                |()| {
+                    let nested = res_after.acquire(
+                        CoreMlStage::VocoderFront,
+                        &key("vocoder_256_a", None),
+                        || panic!("nested open_fn must never run"),
+                        |()| {},
+                    );
+                    assert!(
+                        nested.is_err(),
+                        "re-entrant acquire inside after_unlock must fail fast"
+                    );
+                },
+            )
+            .unwrap();
+        drop(lease);
+        residency.clear();
+        assert_eq!(tracker.live(), 0);
+
+        // (c) `Drop` re-entering `acquire` must return Err immediately without deadlocking.
+        struct ReentrantDropModel {
+            residency: Arc<StageResidency<ReentrantDropModel>>,
+            saw_err: Arc<AtomicBool>,
+        }
+        impl Drop for ReentrantDropModel {
+            fn drop(&mut self) {
+                let nested = self.residency.acquire(
+                    CoreMlStage::VocoderTail,
+                    &key("vocoder_256_b", None),
+                    || panic!("nested open_fn must never run inside Drop"),
+                    |()| {},
+                );
+                self.saw_err.store(nested.is_err(), Ordering::SeqCst);
+            }
+        }
+        let rd_res = Arc::new(StageResidency::<ReentrantDropModel>::new());
+        let saw_err = Arc::new(AtomicBool::new(false));
+        let rd_lease = rd_res
+            .acquire(
+                CoreMlStage::VocoderFront,
+                &key("vocoder_256_a", None),
+                || {
+                    Ok((
+                        ReentrantDropModel {
+                            residency: Arc::clone(&rd_res),
+                            saw_err: Arc::clone(&saw_err),
+                        },
+                        (),
+                    ))
+                },
+                |()| {},
+            )
+            .unwrap();
+        rd_res.release_stage(CoreMlStage::VocoderFront);
+        drop(rd_lease);
+        assert!(
+            saw_err.load(Ordering::SeqCst),
+            "re-entrant acquire inside Model::drop must fail fast"
+        );
+        assert_eq!(rd_res.in_use_count_for_test(), 0);
+    }
+
+    #[test]
+    fn panic_in_after_unlock_or_final_drop_restores_in_use_and_unblocks_next_stage() {
+        // (a) Panic inside `after_unlock` unwinds `lease` and restores `in_use == 0`.
+        let residency = Arc::new(StageResidency::<MockModel>::new());
+        let tracker = Tracker::new();
+        let res_a = Arc::clone(&residency);
+        let tr_a = Arc::clone(&tracker);
+        let panicked_after = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = res_a.acquire(
+                CoreMlStage::Lm,
+                &key("music0", None),
+                || Ok((tr_a.open(CoreMlStage::Lm, &res_a), ())),
+                |()| panic!("telemetry panic in after_unlock"),
+            );
+        }));
+        assert!(panicked_after.is_err());
+        assert_eq!(residency.in_use_count_for_test(), 0);
+
+        let next = residency
+            .acquire(
+                CoreMlStage::Dit,
+                &key("dit0_a", None),
+                || Ok((tracker.open(CoreMlStage::Dit, &residency), ())),
+                |()| {},
+            )
+            .unwrap();
+        assert_eq!(residency.current_stage(), CoreMlStage::Dit);
+        drop(next);
+        residency.clear();
+        assert_eq!(tracker.live(), 0);
+        assert_eq!(residency.in_use_count_for_test(), 0);
+
+        // (b) Panic inside `M::drop` (last ref drop) restores `in_use == 0` via InUseGuard.
+        struct PanicDropModel {
+            panic_now: bool,
+        }
+        impl Drop for PanicDropModel {
+            fn drop(&mut self) {
+                if self.panic_now {
+                    panic!("model drop panic");
+                }
+            }
+        }
+        let pd_res = Arc::new(StageResidency::<PanicDropModel>::new());
+        let lease = pd_res
+            .acquire(
+                CoreMlStage::VocoderFront,
+                &key("vocoder_256_a", None),
+                || Ok((PanicDropModel { panic_now: true }, ())),
+                |()| {},
+            )
+            .unwrap();
+        // Detach cache copy so dropping `lease` executes the final `PanicDropModel::drop`.
+        pd_res.release_stage(CoreMlStage::VocoderFront);
+        let panicked_drop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(lease);
+        }));
+        assert!(panicked_drop.is_err());
+        assert_eq!(pd_res.in_use_count_for_test(), 0);
+        assert_eq!(pd_res.current_stage(), CoreMlStage::Idle);
+
+        let next_pd = pd_res
+            .acquire(
+                CoreMlStage::VocoderTail,
+                &key("vocoder_256_b", None),
+                || Ok((PanicDropModel { panic_now: false }, ())),
+                |()| {},
+            )
+            .unwrap();
+        assert_eq!(pd_res.current_stage(), CoreMlStage::VocoderTail);
+        drop(next_pd);
+        pd_res.clear();
+        assert_eq!(pd_res.in_use_count_for_test(), 0);
     }
 
     #[test]
