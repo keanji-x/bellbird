@@ -64,7 +64,9 @@ pub use cpu_stages::{
 #[cfg(feature = "ace")]
 pub use factory::AppleAceModelFactory;
 #[cfg(feature = "ace")]
-pub use residency::{CoreMlModelKey, CoreMlStage, StageReleaseGuard, StageResidency};
+pub use residency::{
+    CoreMlModelKey, CoreMlStage, StageReleaseGuard, StageResidency, StagedModelLease,
+};
 #[cfg(feature = "ace")]
 pub use vocoder::{decode_128_via_256, CoreMlLatentDecoder, CoreMlVocoderConfig};
 
