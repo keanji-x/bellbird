@@ -351,11 +351,12 @@ void main() {
 
     test('offline silent check degrades silently and respects catalog fetch generation', () async {
       var offline = true;
+      final installed = _bbpack(version: 'ming-v99');
       final bridge = _SpyBridge(deviceModelGuideInfo: _guide())
-        ..installedLocalModels = [_bbpack()]
+        ..installedLocalModels = [installed]
         ..onFetchModelCatalog = (src) async {
           if (offline) throw Exception('offline');
-          return _catalogJson(mingVer: src == 'cn' ? 'ming-v4' : 'ming-v3');
+          return _catalogJson(mingVer: src == 'cn' ? 'ming-v100' : 'ming-v99');
         };
       final store = ModelStoreController(bridge: bridge, guide: _guide());
       addTearDown(store.dispose);
@@ -370,7 +371,7 @@ void main() {
       final bg = store.checkForModelUpdates(source: 'cn');
       await Future<void>.delayed(Duration.zero);
       expect(await store.fetchRemoteCatalog(source: 'intl', force: true), isNotNull);
-      hold.complete([_bbpack()]);
+      hold.complete([installed]);
       await bg;
       expect(bridge.fetchedCatalogSources.last, 'intl');
 
@@ -417,7 +418,7 @@ void main() {
       // Second inventory refresh supersedes the first; completing first must NOT unlock early.
       bridge.listHold = invHold2;
       final pageRefresh = store.refreshInstalledLocal();
-      invHold1.complete([_bbpack(version: 'ming-v3')]);
+      invHold1.complete([installed]);
       await Future<void>.delayed(Duration.zero);
       expect(store.finalizingTransfer, isTrue);
 
@@ -429,10 +430,10 @@ void main() {
         onboarding: false,
       )..syncAutoSource(ModelSource.cn);
       addTearDown(pageCtrl.dispose);
-      await pageCtrl.updateInstalledModel(_bbpack());
+      await pageCtrl.updateInstalledModel(installed);
       expect(bridge.downloadModelCalls, 0);
 
-      invHold2.complete([_bbpack(version: 'ming-v4')]);
+      invHold2.complete([_bbpack(version: 'ming-v100')]);
       await pageRefresh;
       await Future<void>.delayed(Duration.zero);
       expect(store.finalizingTransfer, isFalse);
