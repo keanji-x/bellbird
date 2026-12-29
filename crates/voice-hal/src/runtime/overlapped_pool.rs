@@ -16,7 +16,7 @@
 
 use std::cell::RefCell;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -51,6 +51,7 @@ impl Drop for ReentrancyGuard {
     }
 }
 
+use crate::runtime::thread_pool::{current_thread_qos, scoped_thread_qos, ThreadQosClass};
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
 use crate::runtime::thread_pool::pin_current_thread_to_mask;
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
@@ -71,6 +72,9 @@ struct DispatchState {
 // closure (and every reference it captures) always outlives worker execution.
 unsafe impl Send for DispatchState {}
 
+#[cfg(test)]
+type PostRestoreHook = dyn Fn(ThreadQosClass) + Send + Sync;
+
 struct PoolInner {
     state: Mutex<DispatchState>,
     work_cv: Condvar,
@@ -78,6 +82,9 @@ struct PoolInner {
     next_idx: AtomicUsize,
     aborted: AtomicBool,
     panicked: AtomicBool,
+    active_qos: AtomicU8,
+    #[cfg(test)]
+    post_restore_hook: Mutex<Option<Arc<PostRestoreHook>>>,
 }
 
 struct ActiveGuard<'a>(&'a PoolInner);
@@ -88,6 +95,24 @@ impl Drop for ActiveGuard<'_> {
         st.active_workers -= 1;
         if st.active_workers == 0 {
             self.0.done_cv.notify_all();
+        }
+    }
+}
+
+#[cfg(test)]
+struct PostRestoreProbe<'a>(&'a PoolInner);
+
+#[cfg(test)]
+impl Drop for PostRestoreProbe<'_> {
+    fn drop(&mut self) {
+        let hook = self
+            .0
+            .post_restore_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(f) = hook {
+            f(current_thread_qos());
         }
     }
 }
@@ -224,6 +249,9 @@ impl OverlappedWorkerPool {
             next_idx: AtomicUsize::new(0),
             aborted: AtomicBool::new(false),
             panicked: AtomicBool::new(false),
+            active_qos: AtomicU8::new(ThreadQosClass::Foreground as u8),
+            #[cfg(test)]
+            post_restore_hook: Mutex::new(None),
         });
         let safe_name = sanitize_thread_name(thread_name);
         let masks = discover_big_core_worker_masks(extra_workers);
@@ -269,7 +297,7 @@ impl OverlappedWorkerPool {
         let _reentry = ReentrancyGuard::enter(pool_id);
         let mut seen_gen = 0u64;
         loop {
-            let (job_ptr, total) = {
+            let (job_ptr, total, desired_qos) = {
                 let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     if st.shutdown {
@@ -279,13 +307,21 @@ impl OverlappedWorkerPool {
                         if let Some((ptr, total)) = st.job {
                             seen_gen = st.generation;
                             st.active_workers += 1;
-                            break (ptr, total);
+                            let q =
+                                ThreadQosClass::from_u8(inner.active_qos.load(Ordering::Acquire));
+                            break (ptr, total, q);
                         }
                     }
                     st = inner.work_cv.wait(st).unwrap_or_else(|e| e.into_inner());
                 }
             };
             let _active_guard = ActiveGuard(&inner);
+            // Drop order (reverse): `_qos_guard` restores TLS + Apple native QoS first,
+            // `_post_restore_probe` observes the restored state, and `_active_guard` publishes completion.
+            #[cfg(test)]
+            let _post_restore_probe = PostRestoreProbe(&inner);
+            let _qos_guard = (desired_qos != ThreadQosClass::Foreground)
+                .then(|| scoped_thread_qos(desired_qos));
             // Safety: `JoinGuard` holds `dispatch_mu` and waits for `active_workers == 0`
             // before clearing the caller's stack frame.
             let f_ref: &(dyn Fn(usize) + Sync) = unsafe { &*job_ptr };
@@ -326,8 +362,12 @@ impl OverlappedWorkerPool {
         self.inner.aborted.store(false, Ordering::Relaxed);
         self.inner.panicked.store(false, Ordering::Relaxed);
 
+        let caller_qos = current_thread_qos();
         {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.inner
+                .active_qos
+                .store(caller_qos as u8, Ordering::Release);
             st.job = Some((f_static, total_items));
             st.generation = st.generation.wrapping_add(1);
             self.inner.work_cv.notify_all();
@@ -717,5 +757,469 @@ mod tests {
             count.fetch_add(1, Ordering::Relaxed);
         });
         assert_eq!(count.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn overlapped_pool_restores_qos_before_completion_across_normal_cancel_and_panic() {
+        use crate::runtime::thread_pool::qos_test_normal_guard;
+        use std::sync::Barrier;
+
+        let _normal = qos_test_normal_guard();
+        let pool = OverlappedWorkerPool::new("hal-qos-test", 2);
+        assert_eq!(pool.num_extra_workers(), 2);
+        assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
+
+        let install_hook = |p: &OverlappedWorkerPool| {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let log_cb = Arc::clone(&log);
+            *p.inner
+                .post_restore_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                Some(Arc::new(move |qos| log_cb.lock().unwrap_or_else(|e| e.into_inner()).push(qos)));
+            log
+        };
+
+        // 1. Normal completion (dispatch_overlapped under Utility), NO follow-up foreground dispatch.
+        let post_ov = install_hook(&pool);
+        let b_ov = Barrier::new(3);
+        let worker_obs = Mutex::new(Vec::new());
+        let mut caller_obs = None;
+        {
+            let _bg = scoped_thread_qos(ThreadQosClass::Utility);
+            let res: Option<Result<(), &'static str>> = pool.dispatch_overlapped(
+                2,
+                &|_| {
+                    worker_obs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(current_thread_qos());
+                    b_ov.wait();
+                },
+                &|| false,
+                || {
+                    caller_obs = Some(current_thread_qos());
+                    b_ov.wait();
+                    Ok(())
+                },
+            );
+            assert_eq!(res, Some(Ok(())));
+        }
+        assert_eq!(caller_obs, Some(ThreadQosClass::Utility));
+        assert_eq!(
+            worker_obs.into_inner().unwrap_or_else(|e| e.into_inner()),
+            vec![ThreadQosClass::Utility; 2]
+        );
+        assert_eq!(
+            post_ov.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            vec![ThreadQosClass::Foreground; 2]
+        );
+
+        // 2. Normal completion (plain dispatch under Utility), NO follow-up foreground dispatch.
+        let post_d = install_hook(&pool);
+        let b_d = Barrier::new(3);
+        let obs_d = Mutex::new(Vec::new());
+        {
+            let _bg = scoped_thread_qos(ThreadQosClass::Utility);
+            pool.dispatch(3, &|_| {
+                obs_d
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(current_thread_qos());
+                b_d.wait();
+            });
+        }
+        assert_eq!(
+            obs_d.into_inner().unwrap_or_else(|e| e.into_inner()),
+            vec![ThreadQosClass::Utility; 3]
+        );
+        assert_eq!(
+            post_d.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            vec![ThreadQosClass::Foreground; 2]
+        );
+
+        // 3. Cancellation / early-exit path (caller returns Err -> aborted = true).
+        //    Only items 0..2 synchronize on the 3-party barrier so a fast worker grabbing
+        //    items 2..4 before observing `aborted` can never re-enter `b_cancel`.
+        let post_cancel = install_hook(&pool);
+        let b_cancel = Barrier::new(3);
+        let cancel_obs = Mutex::new(Vec::new());
+        {
+            let _bg = scoped_thread_qos(ThreadQosClass::Utility);
+            let res: Option<Result<(), &'static str>> = pool.dispatch_overlapped(
+                4,
+                &|idx| {
+                    if idx < 2 {
+                        cancel_obs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(current_thread_qos());
+                        b_cancel.wait();
+                    }
+                },
+                &|| false,
+                || {
+                    b_cancel.wait();
+                    Err("cancelled")
+                },
+            );
+            assert_eq!(res, Some(Err("cancelled")));
+        }
+        assert_eq!(
+            cancel_obs.into_inner().unwrap_or_else(|e| e.into_inner()),
+            vec![ThreadQosClass::Utility; 2]
+        );
+        assert_eq!(
+            post_cancel.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            vec![ThreadQosClass::Foreground; 2]
+        );
+
+        // 4. Panic inside worker task: both workers restore Foreground before ActiveGuard drops.
+        let post_panic = install_hook(&pool);
+        let b_panic = Barrier::new(3);
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            let _bg = scoped_thread_qos(ThreadQosClass::Utility);
+            let _: Option<Result<(), &'static str>> = pool.dispatch_overlapped(
+                2,
+                &|idx| {
+                    b_panic.wait();
+                    if idx == 0 {
+                        panic!("qos overlapped worker boom");
+                    }
+                },
+                &|| false,
+                || {
+                    b_panic.wait();
+                    Ok(())
+                },
+            );
+        }));
+        assert!(caught.is_err());
+        assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
+        assert_eq!(
+            post_panic.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            vec![ThreadQosClass::Foreground; 2]
+        );
+    }
+
+    #[test]
+    fn overlapped_pool_baseline_query_failure_skips_native_mutation_and_restores_tls() {
+        use crate::runtime::thread_pool::ScopedQosBaselineFailGuard;
+        use std::sync::Barrier;
+
+        let pool = OverlappedWorkerPool::new("hal-qos-fail-test", 2);
+        assert_eq!(pool.num_extra_workers(), 2);
+
+        #[cfg(target_vendor = "apple")]
+        let orig_native = {
+            use crate::runtime::thread_pool::{qos_test_normal_guard, query_apple_thread_qos};
+            use std::collections::HashMap;
+            let _normal = qos_test_normal_guard();
+            let mu = Mutex::new(HashMap::new());
+            let b = Barrier::new(3);
+            let _ = pool.dispatch_overlapped(
+                2,
+                &|_| {
+                    mu.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(std::thread::current().id(), query_apple_thread_qos());
+                    b.wait();
+                },
+                &|| false,
+                || -> Result<(), ()> {
+                    b.wait();
+                    Ok(())
+                },
+            );
+            let map = mu.into_inner().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(map.len(), 2);
+            map
+        };
+
+        let fail = ScopedQosBaselineFailGuard::inject_failure();
+        let post_tls = Arc::new(Mutex::new(Vec::new()));
+        let post_tls_cb = Arc::clone(&post_tls);
+        #[cfg(target_vendor = "apple")]
+        let post_native = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        #[cfg(target_vendor = "apple")]
+        let post_native_cb = Arc::clone(&post_native);
+        *pool
+            .inner
+            .post_restore_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move |qos| {
+            post_tls_cb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(qos);
+            #[cfg(target_vendor = "apple")]
+            post_native_cb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    std::thread::current().id(),
+                    crate::runtime::thread_pool::query_apple_thread_qos(),
+                );
+        }));
+
+        let in_task_tls = Mutex::new(Vec::new());
+        let in_task_writes = Mutex::new(Vec::new());
+        #[cfg(target_vendor = "apple")]
+        let in_task_native = Mutex::new(std::collections::HashMap::new());
+        let b = Barrier::new(3);
+        {
+            let _bg = scoped_thread_qos(ThreadQosClass::Utility);
+            let res: Option<Result<(), ()>> = pool.dispatch_overlapped(
+                2,
+                &|_| {
+                    in_task_tls
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(current_thread_qos());
+                    in_task_writes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(fail.native_writes());
+                    #[cfg(target_vendor = "apple")]
+                    in_task_native
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(
+                            std::thread::current().id(),
+                            crate::runtime::thread_pool::query_apple_thread_qos(),
+                        );
+                    b.wait();
+                },
+                &|| false,
+                || {
+                    b.wait();
+                    Ok(())
+                },
+            );
+            assert_eq!(res, Some(Ok(())));
+        }
+
+        assert_eq!(fail.native_writes(), 0);
+        assert_eq!(current_thread_qos(), ThreadQosClass::Foreground);
+        assert_eq!(
+            in_task_tls.into_inner().unwrap_or_else(|e| e.into_inner()),
+            vec![ThreadQosClass::Utility; 2]
+        );
+        assert_eq!(
+            in_task_writes
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner()),
+            vec![0usize; 2]
+        );
+        assert_eq!(
+            post_tls.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            vec![ThreadQosClass::Foreground; 2]
+        );
+
+        #[cfg(target_vendor = "apple")]
+        {
+            let in_map = in_task_native
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner());
+            let post_map = post_native.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            assert_eq!(in_map.len(), 2);
+            assert_eq!(post_map.len(), 2);
+            for (tid, orig_opt) in &orig_native {
+                let (oq, orel) = orig_opt.expect("orig worker native qos ok");
+                let (iq, irel) = in_map[tid].expect("in-task worker native qos ok");
+                assert_eq!(iq as u32, oq as u32);
+                assert_eq!(irel, orel);
+                let (rq, rrel) = post_map[tid].expect("post-restore worker native qos ok");
+                assert_eq!(rq as u32, oq as u32);
+                assert_eq!(rrel, orel);
+            }
+        }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn apple_overlapped_worker_restores_own_baseline_before_completion() {
+        use crate::runtime::thread_pool::{qos_test_normal_guard, query_apple_thread_qos};
+        use std::collections::HashMap;
+        use std::sync::Barrier;
+
+        type QosMap = HashMap<std::thread::ThreadId, Option<(libc::qos_class_t, libc::c_int)>>;
+
+        let _normal = qos_test_normal_guard();
+        let pool = OverlappedWorkerPool::new("hal-apple-qos-test", 2);
+        assert_eq!(pool.num_extra_workers(), 2);
+
+        let install_native_hook = |p: &OverlappedWorkerPool| {
+            let map: Arc<Mutex<QosMap>> = Arc::new(Mutex::new(HashMap::new()));
+            let map_cb = Arc::clone(&map);
+            *p.inner
+                .post_restore_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move |_| {
+                map_cb
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(std::thread::current().id(), query_apple_thread_qos());
+            }));
+            map
+        };
+
+        let assert_switched_and_restored =
+            |label: &str, orig_map: &QosMap, util_map: &QosMap, restored_map: &QosMap| {
+                assert_eq!(util_map.len(), 2, "{label}: util_map len");
+                assert_eq!(restored_map.len(), 2, "{label}: restored_map len");
+                for (tid, orig_opt) in orig_map {
+                    let (orig_q, orig_rel) =
+                        orig_opt.expect("orig pthread_get_qos_class_np ok");
+                    let (util_q, util_rel) = util_map
+                        .get(tid)
+                        .copied()
+                        .flatten()
+                        .expect("util pthread_get_qos_class_np ok");
+                    assert_eq!(
+                        util_q as u32,
+                        libc::qos_class_t::QOS_CLASS_UTILITY as u32,
+                        "{label}: worker must switch to UTILITY"
+                    );
+                    assert_eq!(util_rel, 0, "{label}: UTILITY rel_prio");
+                    let (rest_q, rest_rel) = restored_map
+                        .get(tid)
+                        .copied()
+                        .flatten()
+                        .expect("restored pthread_get_qos_class_np ok");
+                    assert_eq!(
+                        rest_q as u32, orig_q as u32,
+                        "{label}: worker must restore own baseline class"
+                    );
+                    assert_eq!(
+                        rest_rel, orig_rel,
+                        "{label}: worker must restore own baseline rel_prio"
+                    );
+                }
+            };
+
+        // Capture each worker's initial native baseline before any Utility dispatch.
+        let orig_mu: Mutex<QosMap> = Mutex::new(HashMap::new());
+        let b1 = Barrier::new(3);
+        let _ = pool.dispatch_overlapped(
+            2,
+            &|_| {
+                orig_mu
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(std::thread::current().id(), query_apple_thread_qos());
+                b1.wait();
+            },
+            &|| false,
+            || -> Result<(), ()> {
+                b1.wait();
+                Ok(())
+            },
+        );
+        let orig_map = orig_mu.into_inner().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(orig_map.len(), 2);
+
+        // 1. Normal completion under Utility, NO subsequent foreground dispatch.
+        let restored_normal = install_native_hook(&pool);
+        let util_normal: Mutex<QosMap> = Mutex::new(HashMap::new());
+        let b2 = Barrier::new(3);
+        {
+            let _u = scoped_thread_qos(ThreadQosClass::Utility);
+            let _ = pool.dispatch_overlapped(
+                2,
+                &|_| {
+                    util_normal
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(std::thread::current().id(), query_apple_thread_qos());
+                    b2.wait();
+                },
+                &|| false,
+                || -> Result<(), ()> {
+                    b2.wait();
+                    Ok(())
+                },
+            );
+        }
+        assert_switched_and_restored(
+            "normal",
+            &orig_map,
+            &util_normal.into_inner().unwrap_or_else(|e| e.into_inner()),
+            &restored_normal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        );
+
+        // 2. Cancellation / early-exit path (caller returns Err -> aborted = true).
+        let restored_cancel = install_native_hook(&pool);
+        let util_cancel: Mutex<QosMap> = Mutex::new(HashMap::new());
+        let b_cancel = Barrier::new(3);
+        {
+            let _u = scoped_thread_qos(ThreadQosClass::Utility);
+            let res: Option<Result<(), &'static str>> = pool.dispatch_overlapped(
+                4,
+                &|idx| {
+                    if idx < 2 {
+                        util_cancel
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(std::thread::current().id(), query_apple_thread_qos());
+                        b_cancel.wait();
+                    }
+                },
+                &|| false,
+                || {
+                    b_cancel.wait();
+                    Err("cancelled")
+                },
+            );
+            assert_eq!(res, Some(Err("cancelled")));
+        }
+        assert_switched_and_restored(
+            "cancel",
+            &orig_map,
+            &util_cancel.into_inner().unwrap_or_else(|e| e.into_inner()),
+            &restored_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        );
+
+        // 3. Panic inside worker task: panicking worker switches to UTILITY(0), then restores own baseline.
+        let restored_panic = install_native_hook(&pool);
+        let util_panic: Mutex<QosMap> = Mutex::new(HashMap::new());
+        let b_panic = Barrier::new(3);
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            let _u = scoped_thread_qos(ThreadQosClass::Utility);
+            let _: Option<Result<(), &'static str>> = pool.dispatch_overlapped(
+                2,
+                &|idx| {
+                    util_panic
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(std::thread::current().id(), query_apple_thread_qos());
+                    b_panic.wait();
+                    if idx == 0 {
+                        panic!("apple overlapped qos worker boom");
+                    }
+                },
+                &|| false,
+                || {
+                    b_panic.wait();
+                    Ok(())
+                },
+            );
+        }));
+        assert!(caught.is_err());
+        assert_switched_and_restored(
+            "panic",
+            &orig_map,
+            &util_panic.into_inner().unwrap_or_else(|e| e.into_inner()),
+            &restored_panic
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        );
     }
 }

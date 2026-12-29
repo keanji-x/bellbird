@@ -63,7 +63,10 @@ impl<'scope, 'a> GpuDrainBridge<'scope, 'a> {
         let worker_mode_flag = Arc::clone(&mode_flag);
         let worker_cancel = cancel.clone();
         let local_cancel = CancelToken::new();
+        let caller_qos = voice_hal::thread_pool::current_thread_qos();
         let gpu_handle = scope.spawn(move || -> f64 {
+            let _helper_qos = (caller_qos != voice_hal::thread_pool::ThreadQosClass::Foreground)
+                .then(|| voice_hal::thread_pool::scoped_thread_qos(caller_qos));
             run_gpu_decode_worker(
                 lat_rx,
                 pcm_tx,
@@ -591,6 +594,11 @@ impl AceMusicPipeline {
                 None => &mut noop_align,
             };
         let _reentrant = PipelineReentrantGuard::enter(self)?;
+        let _bg_qos = req.is_background.then(|| {
+            voice_hal::thread_pool::scoped_thread_qos(
+                voice_hal::thread_pool::ThreadQosClass::Utility,
+            )
+        });
         let mut npu_guard = Some(self.npu_gate.acquire(cancel)?);
         let gpu_ticket = self.gpu_gate.allocate_ticket();
         let (t_total, cfg) = (Instant::now(), self.effective_config(req)?);

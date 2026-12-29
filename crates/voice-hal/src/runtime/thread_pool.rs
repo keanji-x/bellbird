@@ -18,15 +18,205 @@
 use std::cell::{Cell, UnsafeCell};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::topology::DeviceProfile;
 
+/// Platform-neutral thread quality-of-service class for cooperative core/power scheduling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum ThreadQosClass {
+    #[default]
+    Foreground = 0,
+    Utility = 1,
+    Background = 2,
+}
+
+impl ThreadQosClass {
+    #[inline]
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Utility,
+            2 => Self::Background,
+            _ => Self::Foreground,
+        }
+    }
+}
+
 thread_local! {
     // Identity only. The pointer is never dereferenced.
     static ACTIVE_POOL: Cell<*const SharedPool> = const { Cell::new(std::ptr::null()) };
+    static CURRENT_THREAD_QOS: Cell<ThreadQosClass> = const { Cell::new(ThreadQosClass::Foreground) };
+}
+
+/// Return the calling thread's current logical [`ThreadQosClass`].
+#[inline]
+pub fn current_thread_qos() -> ThreadQosClass {
+    CURRENT_THREAD_QOS.get()
+}
+
+#[cfg(test)]
+static QOS_FAULT_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+#[cfg(test)]
+static FAIL_QOS_BASELINE_QUERY: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static SCOPED_QOS_NATIVE_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) struct ScopedQosNormalGuard {
+    _lock: std::sync::RwLockReadGuard<'static, ()>,
+}
+
+#[cfg(test)]
+pub(crate) fn qos_test_normal_guard() -> ScopedQosNormalGuard {
+    ScopedQosNormalGuard {
+        _lock: QOS_FAULT_LOCK.read().unwrap_or_else(|e| e.into_inner()),
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct ScopedQosBaselineFailGuard {
+    _lock: std::sync::RwLockWriteGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl ScopedQosBaselineFailGuard {
+    pub(crate) fn inject_failure() -> Self {
+        let lock = QOS_FAULT_LOCK.write().unwrap_or_else(|e| e.into_inner());
+        SCOPED_QOS_NATIVE_WRITES.store(0, Ordering::SeqCst);
+        FAIL_QOS_BASELINE_QUERY.store(true, Ordering::SeqCst);
+        Self { _lock: lock }
+    }
+
+    pub(crate) fn native_writes(&self) -> usize {
+        SCOPED_QOS_NATIVE_WRITES.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedQosBaselineFailGuard {
+    fn drop(&mut self) {
+        FAIL_QOS_BASELINE_QUERY.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+pub(crate) fn query_apple_thread_qos() -> Option<(libc::qos_class_t, libc::c_int)> {
+    let mut cur_qos = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+    let mut cur_rel: libc::c_int = 0;
+    // SAFETY: `pthread_self()` is always valid for the calling thread, and both out-pointers
+    // refer to live stack variables for the duration of the call.
+    let rc =
+        unsafe { libc::pthread_get_qos_class_np(libc::pthread_self(), &mut cur_qos, &mut cur_rel) };
+    (rc == 0).then_some((cur_qos, cur_rel))
+}
+
+#[cfg(target_vendor = "apple")]
+fn restore_apple_thread_qos(qos: libc::qos_class_t, rel_prio: libc::c_int) -> bool {
+    // SAFETY: restores a previously queried XNU QoS class and relative priority on self.
+    unsafe { libc::pthread_set_qos_class_self_np(qos, rel_prio) == 0 }
+}
+
+/// Core save/mutate helper shared by `scoped_thread_qos` and unit tests.
+/// Never calls `set_native` when `query_native` fails to capture a baseline snapshot.
+#[inline]
+#[cfg(any(target_vendor = "apple", test))]
+fn enter_scoped_qos<Q: Copy>(
+    qos: ThreadQosClass,
+    query_native: impl FnOnce() -> Option<Q>,
+    set_native: impl FnOnce(ThreadQosClass) -> bool,
+) -> (ThreadQosClass, Option<Q>) {
+    let prev_qos = CURRENT_THREAD_QOS.replace(qos);
+    let prev_native = query_native().and_then(|orig| set_native(qos).then_some(orig));
+    (prev_qos, prev_native)
+}
+
+/// Core restore helper matching [`enter_scoped_qos`].
+#[inline]
+#[cfg(any(target_vendor = "apple", test))]
+fn exit_scoped_qos<Q: Copy>(
+    prev_qos: ThreadQosClass,
+    prev_native: Option<Q>,
+    restore_native: impl FnOnce(Q),
+) {
+    CURRENT_THREAD_QOS.set(prev_qos);
+    if let Some(orig) = prev_native {
+        restore_native(orig);
+    }
+}
+
+/// RAII guard restoring the calling thread's logical (and on Apple, native XNU) QoS class on drop.
+pub struct ScopedThreadQosGuard {
+    prev_qos: ThreadQosClass,
+    #[cfg(target_vendor = "apple")]
+    prev_native: Option<(libc::qos_class_t, libc::c_int)>,
+    #[cfg(all(test, not(target_vendor = "apple")))]
+    prev_native: Option<()>,
+    // Bound to the creating thread because thread-local and pthread QoS state are per-thread.
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for ScopedThreadQosGuard {
+    fn drop(&mut self) {
+        #[cfg(target_vendor = "apple")]
+        exit_scoped_qos(self.prev_qos, self.prev_native, |(prev_qos, prev_rel)| {
+            #[cfg(test)]
+            SCOPED_QOS_NATIVE_WRITES.fetch_add(1, Ordering::SeqCst);
+            let _ = restore_apple_thread_qos(prev_qos, prev_rel);
+        });
+        #[cfg(all(test, not(target_vendor = "apple")))]
+        exit_scoped_qos(self.prev_qos, self.prev_native, |()| {
+            SCOPED_QOS_NATIVE_WRITES.fetch_add(1, Ordering::SeqCst);
+        });
+        #[cfg(all(not(test), not(target_vendor = "apple")))]
+        CURRENT_THREAD_QOS.set(self.prev_qos);
+    }
+}
+
+/// Temporarily set the calling thread's logical QoS class (and native XNU QoS on Apple)
+/// until the returned [`ScopedThreadQosGuard`] is dropped.
+pub fn scoped_thread_qos(qos: ThreadQosClass) -> ScopedThreadQosGuard {
+    #[cfg(target_vendor = "apple")]
+    let (prev_qos, prev_native) = enter_scoped_qos(
+        qos,
+        || {
+            #[cfg(test)]
+            if FAIL_QOS_BASELINE_QUERY.load(Ordering::SeqCst) {
+                return None;
+            }
+            query_apple_thread_qos()
+        },
+        |target_qos| {
+            #[cfg(test)]
+            SCOPED_QOS_NATIVE_WRITES.fetch_add(1, Ordering::SeqCst);
+            let target = match target_qos {
+                ThreadQosClass::Foreground => libc::qos_class_t::QOS_CLASS_USER_INITIATED,
+                ThreadQosClass::Utility => libc::qos_class_t::QOS_CLASS_UTILITY,
+                ThreadQosClass::Background => libc::qos_class_t::QOS_CLASS_BACKGROUND,
+            };
+            // SAFETY: `pthread_set_qos_class_self_np` applies a scheduling hint to self.
+            unsafe { libc::pthread_set_qos_class_self_np(target, 0) == 0 }
+        },
+    );
+    #[cfg(all(test, not(target_vendor = "apple")))]
+    let (prev_qos, prev_native) = enter_scoped_qos(
+        qos,
+        || (!FAIL_QOS_BASELINE_QUERY.load(Ordering::SeqCst)).then_some(()),
+        |_| {
+            SCOPED_QOS_NATIVE_WRITES.fetch_add(1, Ordering::SeqCst);
+            true
+        },
+    );
+    #[cfg(all(not(test), not(target_vendor = "apple")))]
+    let prev_qos = CURRENT_THREAD_QOS.replace(qos);
+    ScopedThreadQosGuard {
+        prev_qos,
+        #[cfg(any(target_vendor = "apple", test))]
+        prev_native,
+        _not_send: std::marker::PhantomData,
+    }
 }
 
 fn in_callback(pool: &SharedPool, f: impl FnOnce()) {
@@ -155,6 +345,8 @@ pub fn current_thread_affinity() -> Vec<usize> {
 }
 
 type JobFn = unsafe fn(*const (), usize, usize);
+#[cfg(test)]
+type PostRestoreHook = dyn Fn(usize, ThreadQosClass) + Send + Sync;
 
 #[repr(align(64))]
 struct CachePadded<T>(T);
@@ -194,6 +386,10 @@ struct SharedPool {
     wake_cv: Condvar,
     /// Dynamic spin-loop pause iterations before parking (`0` for Eco zero-spin sleep).
     spin_iters: AtomicUsize,
+    /// Active caller QoS class (`ThreadQosClass as u8`) propagated to background workers per epoch.
+    active_qos: AtomicU8,
+    #[cfg(test)]
+    post_restore_hook: Mutex<Option<Arc<PostRestoreHook>>>,
     /// Dynamic cap on active workers per `parallel_for` (0 or >= total = uncapped).
     max_active_workers: AtomicUsize,
     /// Number of physical CPUs in the current cooperative `affinity_mask`.
@@ -263,6 +459,27 @@ impl Drop for WorkerDoneGuard<'_> {
     #[inline]
     fn drop(&mut self) {
         self.0.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+struct PostRestoreProbe<'a> {
+    shared: &'a SharedPool,
+    worker_id: usize,
+}
+
+#[cfg(test)]
+impl Drop for PostRestoreProbe<'_> {
+    fn drop(&mut self) {
+        let hook = self
+            .shared
+            .post_restore_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(f) = hook {
+            f(self.worker_id, current_thread_qos());
+        }
     }
 }
 
@@ -430,6 +647,9 @@ impl ClusterThreadPool {
             park_lock: Mutex::new(()),
             wake_cv: Condvar::new(),
             spin_iters: AtomicUsize::new(spin_iters),
+            active_qos: AtomicU8::new(ThreadQosClass::Foreground as u8),
+            #[cfg(test)]
+            post_restore_hook: Mutex::new(None),
             max_active_workers: AtomicUsize::new(core_ids.len()),
             mask_core_count: AtomicUsize::new(mask_len),
             affinity_mask: Mutex::new(affinity_mask),
@@ -630,6 +850,10 @@ impl ClusterThreadPool {
             return;
         };
         self.check_health(); // another caller may have failed while we waited
+        let caller_qos = current_thread_qos();
+        self.shared
+            .active_qos
+            .store(caller_qos as u8, Ordering::Release);
         let active_threads = worker_cap.min(total_tiles);
 
         unsafe fn trampoline<F: Fn(usize, usize) + Sync>(ctx: *const (), start: usize, end: usize) {
@@ -837,7 +1061,7 @@ fn compute_slice(
 
 #[cfg(target_vendor = "apple")]
 fn apply_apple_worker_qos(role: ClusterRole) {
-    let qos = match role {
+    let target = match role {
         ClusterRole::PrimeBurst | ClusterRole::AllNonLittle => {
             libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE
         }
@@ -846,10 +1070,8 @@ fn apply_apple_worker_qos(role: ClusterRole) {
         }
     };
     // SAFETY: `pthread_set_qos_class_self_np` applies a scheduling hint to the calling thread.
-    let rc = unsafe { libc::pthread_set_qos_class_self_np(qos, 0) };
-    if rc != 0 {
-        eprintln!("[voice-hal] pthread_set_qos_class_self_np failed for role={role:?} rc={rc}");
-    }
+    // Never log or panic here because callers run on persistent worker loops.
+    let _ = unsafe { libc::pthread_set_qos_class_self_np(target, 0) };
 }
 
 fn worker_loop(worker_id: usize, _core_id: usize, shared: Arc<SharedPool>) {
@@ -876,6 +1098,15 @@ fn worker_loop(worker_id: usize, _core_id: usize, shared: Arc<SharedPool>) {
         let mut need_work = obs_epoch != seen_epoch && worker_id < obs_active;
 
         if !need_work && obs_epoch == seen_epoch {
+            #[cfg(target_vendor = "apple")]
+            let max_spins = if ThreadQosClass::from_u8(shared.active_qos.load(Ordering::Relaxed))
+                == ThreadQosClass::Foreground
+            {
+                shared.spin_iters.load(Ordering::Relaxed)
+            } else {
+                0
+            };
+            #[cfg(not(target_vendor = "apple"))]
             let max_spins = shared.spin_iters.load(Ordering::Relaxed);
             for _ in 0..max_spins {
                 std::hint::spin_loop();
@@ -944,6 +1175,16 @@ fn worker_loop(worker_id: usize, _core_id: usize, shared: Arc<SharedPool>) {
 
         seen_epoch = obs_epoch;
         let _done_guard = WorkerDoneGuard(&shared.done_count.0);
+        // Drop order (reverse): `_qos_guard` restores TLS + Apple native QoS first,
+        // `_post_restore_probe` observes the restored state, and `_done_guard` publishes completion.
+        #[cfg(test)]
+        let _post_restore_probe = PostRestoreProbe {
+            shared: &shared,
+            worker_id,
+        };
+        let desired_qos = ThreadQosClass::from_u8(shared.active_qos.load(Ordering::Acquire));
+        let _qos_guard =
+            (desired_qos != ThreadQosClass::Foreground).then(|| scoped_thread_qos(desired_qos));
 
         // Safety: `dispatch_state` Acquire/SeqCst load synchronizes-with caller's SeqCst store after writing `job`.
         // Caller stays blocked in `EpochWaitGuard` until all `obs_active - 1` active workers drop `_done_guard`.
