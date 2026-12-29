@@ -286,12 +286,17 @@ impl MusicStreamHandle {
                     }
                 };
                 let mut on_lyric_alignment =
-                    |timeline: &voice_align::lyric_align::LyricAlignmentTimeline| {
-                        if worker_cancel.is_cancelled() || timeline.lines.is_empty() {
+                    |timeline: Option<&voice_align::lyric_align::LyricAlignmentTimeline>| {
+                        if worker_cancel.is_cancelled() {
                             return;
                         }
-                        let Some(json) = serialize_lyric_alignment_json(timeline, &lyrics_sha256)
+                        let Some(tl) = timeline.filter(|t| !t.lines.is_empty()) else {
+                            clear_lyric_alignment(&worker_progress_state);
+                            return;
+                        };
+                        let Some(json) = serialize_lyric_alignment_json(tl, &lyrics_sha256)
                         else {
+                            clear_lyric_alignment(&worker_progress_state);
                             return;
                         };
                         #[cfg(test)]
@@ -355,6 +360,13 @@ impl MusicStreamHandle {
 
     pub(crate) fn set_active_stream_guard(&mut self, guard: ActiveStreamGuard) {
         self._active_guard = Some(guard);
+    }
+
+    #[cfg(test)]
+    pub(super) fn join_worker(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            worker.join().expect("music worker panicked");
+        }
     }
 
     pub fn progress(&self) -> BellbirdMusicProgress {

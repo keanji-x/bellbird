@@ -587,8 +587,8 @@ impl AceMusicPipeline {
                 Some(f) => f,
                 None => &mut noop_mode,
             };
-        let mut noop_align = |_: &voice_align::lyric_align::LyricAlignmentTimeline| {};
-        let on_lyric_alignment: &mut dyn FnMut(&voice_align::lyric_align::LyricAlignmentTimeline) =
+        let mut noop_align = |_: Option<&voice_align::lyric_align::LyricAlignmentTimeline>| {};
+        let on_lyric_alignment: &mut dyn FnMut(Option<&voice_align::lyric_align::LyricAlignmentTimeline>) =
             match hooks.on_lyric_alignment.as_deref_mut() {
                 Some(f) => f,
                 None => &mut noop_align,
@@ -931,14 +931,17 @@ impl AceMusicPipeline {
                     let mut lm_done = lm_session.is_finished();
                     let mut lyric_alignment: Option<voice_align::lyric_align::LyricAlignmentTimeline> = None;
                     let mut last_snapshot_frames: usize = 0;
+                    let mut emitted_snapshot = false;
+                    #[allow(clippy::too_many_arguments)]
                     fn emit_align_snapshot(
                         sess: &crate::dspark::DsparkSession,
                         lyric_alignment: &Option<voice_align::lyric_align::LyricAlignmentTimeline>,
                         last_snapshot_frames: &mut usize,
+                        emitted_snapshot: &mut bool,
                         prepared_la: Option<&crate::frontend::PreparedLyricsAlignment>,
                         align_meta: Option<&crate::config::AlignAttnMeta>,
                         cancel: &CancelToken,
-                        on_lyric_alignment: &mut dyn FnMut(&voice_align::lyric_align::LyricAlignmentTimeline),
+                        on_lyric_alignment: &mut dyn FnMut(Option<&voice_align::lyric_align::LyricAlignmentTimeline>),
                     ) -> Result<(), TtsError> {
                         if lyric_alignment.is_some() {
                             return Ok(());
@@ -963,17 +966,19 @@ impl AceMusicPipeline {
                         }
                         *last_snapshot_frames = frames;
                         if let Some(ref tl) = snap {
-                            on_lyric_alignment(tl);
+                            *emitted_snapshot = true;
+                            on_lyric_alignment(Some(tl));
                         }
                         Ok(())
                     }
                     fn emit_align_if_done(
                         sess: &mut crate::dspark::DsparkSession,
                         lyric_alignment: &mut Option<voice_align::lyric_align::LyricAlignmentTimeline>,
+                        emitted_snapshot: bool,
                         prepared_la: Option<&crate::frontend::PreparedLyricsAlignment>,
                         align_meta: Option<&crate::config::AlignAttnMeta>,
                         cancel: &CancelToken,
-                        on_lyric_alignment: &mut dyn FnMut(&voice_align::lyric_align::LyricAlignmentTimeline),
+                        on_lyric_alignment: &mut dyn FnMut(Option<&voice_align::lyric_align::LyricAlignmentTimeline>),
                     ) -> Result<(), TtsError> {
                         if lyric_alignment.is_none() {
                             if let (Some(col), Some(la), Some(meta)) = (
@@ -989,7 +994,9 @@ impl AceMusicPipeline {
                                     return Err(TtsError::Cancelled);
                                 }
                                 if let Some(ref tl) = *lyric_alignment {
-                                    on_lyric_alignment(tl);
+                                    on_lyric_alignment(Some(tl));
+                                } else if emitted_snapshot {
+                                    on_lyric_alignment(None);
                                 }
                             }
                         }
@@ -1065,6 +1072,7 @@ impl AceMusicPipeline {
                                 if let Err(err) = emit_align_if_done(
                                     &mut lm_session,
                                     &mut lyric_alignment,
+                                    emitted_snapshot,
                                     prepared.lyric_align.as_ref(),
                                     cfg.align_attn.as_ref(),
                                     cancel,
@@ -1078,6 +1086,7 @@ impl AceMusicPipeline {
                                 &lm_session,
                                 &lyric_alignment,
                                 &mut last_snapshot_frames,
+                                &mut emitted_snapshot,
                                 prepared.lyric_align.as_ref(),
                                 cfg.align_attn.as_ref(),
                                 cancel,
@@ -1091,6 +1100,7 @@ impl AceMusicPipeline {
                             if let Err(err) = emit_align_if_done(
                                 &mut lm_session,
                                 &mut lyric_alignment,
+                                emitted_snapshot,
                                 prepared.lyric_align.as_ref(),
                                 cfg.align_attn.as_ref(),
                                 cancel,
@@ -1134,6 +1144,7 @@ impl AceMusicPipeline {
                                 &lm_session,
                                 &lyric_alignment,
                                 &mut last_snapshot_frames,
+                                &mut emitted_snapshot,
                                 prepared.lyric_align.as_ref(),
                                 cfg.align_attn.as_ref(),
                                 cancel,
@@ -1371,7 +1382,7 @@ impl AceMusicPipeline {
                 let tl = col.finish(la, meta);
                 if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
                 if let Some(ref timeline) = tl {
-                    on_lyric_alignment(timeline);
+                    on_lyric_alignment(Some(timeline));
                 }
                 tl
             }

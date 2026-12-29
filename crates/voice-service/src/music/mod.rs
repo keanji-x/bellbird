@@ -341,7 +341,7 @@ pub fn f32_stereo_to_pcm16_le(samples: &[f32], out: &mut Vec<u8>) {
 pub(crate) type SliceCallback<'a> = &'a mut dyn FnMut(&[f32]);
 
 pub(crate) type LyricAlignCallback<'a> =
-    &'a mut dyn FnMut(&voice_align::lyric_align::LyricAlignmentTimeline);
+    &'a mut dyn FnMut(Option<&voice_align::lyric_align::LyricAlignmentTimeline>);
 
 /// Streaming callbacks passed to [`MusicRunner::run_streaming`].
 #[cfg_attr(not(any(feature = "ace", test)), allow(dead_code))]
