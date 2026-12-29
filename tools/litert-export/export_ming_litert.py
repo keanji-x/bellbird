@@ -9,6 +9,8 @@ Design principles:
   `Constant`, and static shape/position subgraphs via deterministic numpy constant folding.
 - Preserves exact signature input/output names and float32 tensor shapes required by
   `crates/voice-ming/`.
+- For litert:npu, ming.dit accepts only the discrete Euler times from voice-ming
+  (step / flow_steps for 1 to 16 steps). Other targets retain continuous time.
 - Verifies every emitted `.tflite` against ONNX Runtime reference (`max_abs_err`, `rel_l2`,
   `snr_db >= 25 dB` default gate, builtin-only opcode audit).
 - Emits `accel_bundle_manifest.json` compatible with Bellbird ABI v3 (`runtime_abi = 3`).
@@ -337,6 +339,7 @@ class TflGraphBuilder:
         self.outputs: List[int] = []
         self.input_names: List[str] = []
         self.output_names: List[str] = []
+        self.metadata: List[Tuple[str, int]] = []
         self._dequant_cache: Dict[int, int] = {}
         self._name_counter = 0
 
@@ -351,6 +354,12 @@ class TflGraphBuilder:
         idx = len(self.buffers)
         self.buffers.append(data)
         return idx
+
+    def add_metadata(self, name: str, data: bytes) -> None:
+        if any(existing == name for existing, _ in self.metadata):
+            raise ValueError(f"Duplicate TFLite metadata key: {name!r}")
+        buf_idx = self.add_buffer(bytes(data))
+        self.metadata.append((name, buf_idx))
 
     def add_tensor(
         self,
@@ -632,6 +641,20 @@ class TflGraphBuilder:
         builder.PrependUOffsetTRelative(sig_off)
         sigs_vec = builder.EndVector()
 
+        metadata_vec = 0
+        if self.metadata:
+            md_offs: List[int] = []
+            for mname, mbuf in self.metadata:
+                mk_off = builder.CreateString(mname)
+                tfl_schema.MetadataStart(builder)
+                tfl_schema.MetadataAddName(builder, mk_off)
+                tfl_schema.MetadataAddBuffer(builder, mbuf)
+                md_offs.append(tfl_schema.MetadataEnd(builder))
+            tfl_schema.ModelStartMetadataVector(builder, len(md_offs))
+            for off in reversed(md_offs):
+                builder.PrependUOffsetTRelative(off)
+            metadata_vec = builder.EndVector()
+
         # 7. Root Model ("TFL3").
         desc_off = builder.CreateString(self.description)
         tfl_schema.ModelStart(builder)
@@ -640,6 +663,8 @@ class TflGraphBuilder:
         tfl_schema.ModelAddSubgraphs(builder, sgs_vec)
         tfl_schema.ModelAddDescription(builder, desc_off)
         tfl_schema.ModelAddBuffers(builder, buffers_vec)
+        if metadata_vec:
+            tfl_schema.ModelAddMetadata(builder, metadata_vec)
         tfl_schema.ModelAddSignatureDefs(builder, sigs_vec)
         model_off = tfl_schema.ModelEnd(builder)
         builder.Finish(model_off, file_identifier=b"TFL3")
@@ -653,9 +678,9 @@ def _opt_add(b: flatbuffers.Builder) -> int:
     return tfl_schema.AddOptionsEnd(b)
 
 
-def _opt_sub(b: flatbuffers.Builder) -> int:
+def _opt_sub(b: flatbuffers.Builder, activation: int = tfl_schema.ActivationFunctionType.NONE) -> int:
     tfl_schema.SubOptionsStart(b)
-    tfl_schema.SubOptionsAddFusedActivationFunction(b, tfl_schema.ActivationFunctionType.NONE)
+    tfl_schema.SubOptionsAddFusedActivationFunction(b, activation)
     return tfl_schema.SubOptionsEnd(b)
 
 
@@ -735,6 +760,153 @@ def _opt_batch_matmul(adj_x: bool = False, adj_y: bool = False) -> Callable[[fla
     return _build
 
 
+MING_DIT_TIME_FREQS_METADATA_KEY = "bellbird.ming.dit.time_freqs"
+
+# Mirrors the Euler loop in crates/voice-ming/src/lib.rs.
+_MAX_FLOW_STEPS = 16
+_MING_TIMES = np.array(
+    sorted({j / n for n in range(1, _MAX_FLOW_STEPS + 1) for j in range(n)}), dtype=np.float32,
+)
+
+
+def _ming_time_table(
+    nodes: Sequence[onnx.NodeProto], consts: Mapping[str, np.ndarray],
+) -> Tuple[set[int], str, np.ndarray, np.ndarray]:
+    """Fold only the time -> Concat(Sin, Cos) branch, using the source graph's frequencies."""
+    branch: Dict[str, int] = {}
+    for i, node in enumerate(nodes):
+        if not any(x == "time" or x in branch for x in node.input):
+            continue
+        if any(x and x != "time" and x not in branch and x not in consts for x in node.input):
+            raise ValueError("Ming DiT time embedding depends on a second input")
+        branch[node.output[0]] = i
+        if node.op_type == "Concat" and len(node.input) == 2 and all(x in branch for x in node.input):
+            if {nodes[branch[x]].op_type for x in node.input} == {"Sin", "Cos"}:
+                output = node.output[0]
+                break
+    else:
+        raise ValueError("Expected Ming DiT sinusoidal time embedding")
+
+    if [nodes[branch[x]].op_type for x in node.input] != ["Sin", "Cos"]:
+        raise ValueError("Expected Ming DiT time Concat inputs in exact [Sin, Cos] order")
+    sin_node = nodes[branch[node.input[0]]]
+    cos_node = nodes[branch[node.input[1]]]
+    if (
+        len(sin_node.input) != 1
+        or len(cos_node.input) != 1
+        or sin_node.input[0] != cos_node.input[0]
+    ):
+        raise ValueError("Expected Ming DiT Sin and Cos nodes to share the same phase tensor")
+    phase_name = sin_node.input[0]
+
+    internal = (set(branch) | {"time"}) - {output}
+    if any(internal.intersection(n.input) for n in nodes[i + 1:]):
+        raise ValueError("Ming DiT time embedding has shared intermediate tensors")
+
+    ancestor_indices: set[int] = set()
+    pending: List[str] = [phase_name]
+    while pending:
+        tensor_name = pending.pop()
+        src_idx = branch.get(tensor_name)
+        if src_idx is None or src_idx in ancestor_indices:
+            continue
+        ancestor_indices.add(src_idx)
+        pending.extend(nodes[src_idx].input)
+
+    freq_candidates: List[np.ndarray] = []
+    for idx in sorted(ancestor_indices):
+        op = nodes[idx]
+        if op.op_type != "Mul":
+            continue
+        for inp in op.input:
+            if inp not in consts:
+                continue
+            arr = np.asarray(consts[inp])
+            if arr.shape != (1, 128):
+                continue
+            if arr.dtype != np.float32:
+                raise ValueError(
+                    f"Ming DiT time_freqs Mul constant must be float32, got {arr.dtype}"
+                )
+            if not np.isfinite(arr).all():
+                raise ValueError("Ming DiT time_freqs Mul constant contains non-finite values")
+            freq_candidates.append(np.ascontiguousarray(arr, dtype=np.float32))
+    if len(freq_candidates) != 1:
+        raise ValueError(
+            f"Expected exactly 1 (1, 128) time_freqs Mul constant on Ming DiT shared phase "
+            f"ancestor path, got {len(freq_candidates)}"
+        )
+    time_freqs = freq_candidates[0]
+
+    rows = []
+    for t in _MING_TIMES:
+        values = dict(consts, time=np.array([t], dtype=np.float32))
+        for name, idx in branch.items():
+            op = nodes[idx]
+            value = _fold_const_node(op, op.input, values)
+            if value is None:
+                raise ValueError(f"Cannot fold Ming DiT time op {op.op_type}")
+            values[name] = value
+        pair = values[output]
+        if pair.shape != (2, 256) or not np.isfinite(pair).all() or not np.array_equal(pair[0], pair[1]):
+            raise ValueError("Expected two identical Ming DiT time embeddings")
+        rows.append(pair[0])
+    rows_arr = np.asarray(rows, dtype=np.float32)
+    expected_rows = np.asarray(
+        [
+            np.concatenate(
+                [np.sin(t * 1000.0 * time_freqs), np.cos(t * 1000.0 * time_freqs)],
+                axis=1,
+            ).reshape(256)
+            for t in _MING_TIMES
+        ],
+        dtype=np.float32,
+    )
+    if not np.allclose(rows_arr, expected_rows, rtol=1e-5, atol=1e-5):
+        raise ValueError(
+            "Ming DiT time embedding does not match sin/cos(t * 1000.0 * time_freqs)"
+        )
+    return set(branch.values()), output, rows_arr, time_freqs
+
+
+def _emit_ming_time(fb: TflGraphBuilder, time: int, table: np.ndarray, name: str) -> int:
+    """Neuron rejects the scalar RESHAPE and does not delegate SIN/COS (#47)."""
+    op, opt = tfl_schema.BuiltinOperator, tfl_schema.BuiltinOptions
+    shape = [1, len(_MING_TIMES)]
+
+    def binary(label, code, left, right, options, build):
+        out = fb.add_tensor(label, shape, tfl_schema.TensorType.FLOAT32)
+        fb.add_op(code, [left, right], [out], options_type=options, options_builder=build)
+        return out
+
+    # The two fused ReLUs form a one-hot selector. Adjacent times are >= 1/240
+    # apart, so q >= (128/240)^2 > 1/8 off the selected row. The plateau
+    # at q <= 1/16 tolerates FP16 rounding on the selected row.
+    times = fb.add_const("time_grid", _MING_TIMES[None, :])
+    delta = binary("delta", op.SUB, time, times, opt.SubOptions, _opt_sub)
+    scale = fb.add_const("scale", np.array([128], np.float32))
+    x = binary("scaled", op.MUL, delta, scale, opt.MulOptions, _opt_mul)
+    q = binary("square", op.MUL, x, x, opt.MulOptions, _opt_mul)
+
+    def ramp(height):
+        h = fb.add_const("height", np.array([height], np.float32))
+        return binary("ramp", op.SUB, h, q, opt.SubOptions,
+                      lambda b: _opt_sub(b, tfl_schema.ActivationFunctionType.RELU))
+
+    w = binary("selected", op.SUB, ramp(0.125), ramp(0.0625), opt.SubOptions, _opt_sub)
+    norm = fb.add_const("norm", np.array([16], np.float32))
+    hot = binary("one_hot", op.MUL, w, norm, opt.MulOptions, _opt_mul)
+    weights = fb.add_const("time_table", table.T)
+    bias = fb.add_const("time_bias", np.zeros(256, np.float32))
+    row = fb.add_tensor("time_row", [1, 256], tfl_schema.TensorType.FLOAT32)
+    fb.add_op(op.FULLY_CONNECTED, [hot, weights, bias], [row], options_type=opt.FullyConnectedOptions,
+              options_builder=_opt_fully_connected(), version=9)
+    out = fb.add_tensor(name, [2, 256], tfl_schema.TensorType.FLOAT32)
+    fb.add_op(op.CONCATENATION, [row, row], [out], options_type=opt.ConcatenationOptions,
+              options_builder=_opt_concat(0))
+    return out
+
+
 def convert_onnx_to_tflite(
     onnx_model: onnx.ModelProto,
     *,
@@ -744,6 +916,7 @@ def convert_onnx_to_tflite(
     expected_output_shapes: Optional[Dict[str, Sequence[int]]] = None,
     weight_dtype: str = "fp16",
     description: str = "Bellbird Ming LiteRT v1",
+    ming_dit_time_lut: bool = False,
 ) -> Tuple[bytes, Dict[str, Any]]:
     """Convert an ONNX model to a pure-builtin TFLite FlatBuffer.
 
@@ -951,6 +1124,15 @@ def convert_onnx_to_tflite(
 
     resolved_outputs = {resolve(o) for o in graph_outputs}
     skip_indices: set[int] = set()
+    if ming_dit_time_lut:
+        skip_indices, name, table, time_freqs = _ming_time_table(runtime_nodes, consts)
+        tensor_ids[name] = _emit_ming_time(fb, tensor_ids["time"], table, name)
+        tensor_shapes[name] = [2, 256]
+        fb.add_metadata(
+            MING_DIT_TIME_FREQS_METADATA_KEY,
+            np.ascontiguousarray(time_freqs, dtype="<f4").tobytes(),
+        )
+
     for idx, node in enumerate(runtime_nodes):
         if idx in skip_indices:
             continue
@@ -1395,6 +1577,7 @@ def verify_tflite_against_onnx(
     sg_name: str,
     samples: int = 2,
     min_snr_db: float = 25.0,
+    ming_dit_time_lut: bool = False,
 ) -> Dict[str, Any]:
     if samples < 1:
         raise ValueError(f"samples must be >= 1, got {samples}")
@@ -1422,7 +1605,10 @@ def verify_tflite_against_onnx(
         for inp in in_meta:
             shape = [int(d) for d in inp.shape]
             if inp.name == "time":
-                feeds[inp.name] = np.array([s_idx / max(samples, 1)], dtype=np.float32)
+                t = s_idx / samples
+                if ming_dit_time_lut and samples > _MAX_FLOW_STEPS:
+                    t = _MING_TIMES[s_idx * len(_MING_TIMES) // samples]
+                feeds[inp.name] = np.array([t], dtype=np.float32)
             elif inp.name == "guidance":
                 feeds[inp.name] = np.array([1.0], dtype=np.float32)
             elif inp.name == "mask":
@@ -1577,6 +1763,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         exp_in_shapes, exp_out_shapes = EXPECTED_SHAPES.get(sg, (None, None))
         print(f"==> Converting {sg} ({onnx_path.stat().st_size / (1024**2):.1f} MiB ONNX, weights={args.weight_dtype})...", flush=True)
         model = onnx.load(str(onnx_path))
+        use_time_lut = sg == "ming.dit" and args.target_tag == "litert:npu"
         tfl_bytes, meta = convert_onnx_to_tflite(
             model,
             expected_inputs=exp_in,
@@ -1585,6 +1772,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             expected_output_shapes=exp_out_shapes,
             weight_dtype=args.weight_dtype,
             description=f"Bellbird {sg} ({args.weight_dtype})",
+            ming_dit_time_lut=use_time_lut,
         )
         out_path = args.out_dir / f"{sg}.tflite"
         out_path.write_bytes(tfl_bytes)
@@ -1602,6 +1790,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 sg_name=sg,
                 samples=args.verify_samples,
                 min_snr_db=args.min_snr_db,
+                ming_dit_time_lut=use_time_lut,
             )
             entry["verify"] = v
             print(
