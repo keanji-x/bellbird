@@ -264,6 +264,18 @@ def lint_mil_ops(ops: Sequence[str | Mapping[str, Any]]) -> list[str]:
                     f"{label}: banned rank-{int(rank)} `{kind}` (causes ANE/E5RT memory blowup; rewrite in pure 4D)"
                 )
 
+        # Apple ANE Bug #10: M1 (H13G) mis-fuses rank-3 equal-dim transpose(0, 1)
+        # (e.g. [8, 8, 256] or [16, 16, 128]) with downstream ops (-11.68 dB in LM Layer 3).
+        if kind == "transpose" and isinstance(entry, Mapping):
+            shape = entry.get("shape")
+            perm = entry.get("perm")
+            if is_bug10_equal_dim_3d_transpose(shape, perm):
+                issues.append(
+                    f"{label}: banned Bug #10 rank-3 equal-dim `transpose` "
+                    f"(shape={list(_normalize_int_tuple(shape) or ())}, perm={list(_normalize_int_tuple(perm) or ())}); "
+                    f"rewrite with pure-4D slice + distinct-dim transpose(1, 2)"
+                )
+
         # Iron Rule #3c: unbounded clip overflows FLT_MAX to +Inf in FP16 MIL lowering.
         if kind in ("clip", "clamp"):
             if isinstance(entry, Mapping):
@@ -294,12 +306,90 @@ def lint_mil_ops(ops: Sequence[str | Mapping[str, Any]]) -> list[str]:
     return issues
 
 
+def _normalize_int_tuple(raw: Any) -> tuple[int, ...] | None:
+    if raw is None or isinstance(raw, (str, bytes, bool)):
+        return None
+    if isinstance(raw, np.ndarray):
+        if raw.ndim != 1:
+            return None
+        raw = raw.tolist()
+    elif hasattr(raw, "tolist") and not isinstance(raw, (list, tuple)):
+        try:
+            raw = raw.tolist()
+        except Exception:
+            return None
+        if not isinstance(raw, (list, tuple)):
+            return None
+    if not isinstance(raw, (list, tuple)):
+        return None
+    out: list[int] = []
+    for item in raw:
+        if isinstance(item, bool):
+            return None
+        if isinstance(item, (int, np.integer)):
+            out.append(int(item))
+        else:
+            return None
+    return tuple(out)
+
+
+def normalize_3d_perm(perm: Any) -> tuple[int, int, int] | None:
+    """Normalize a rank-3 permutation tuple (handling negative axes `-3..=2`).
+
+    Returns `None` if `perm` is not a 3-element integer sequence or has
+    out-of-range or duplicate axes.
+    """
+    raw = _normalize_int_tuple(perm)
+    if raw is None or len(raw) != 3:
+        return None
+    if not all(-3 <= p < 3 for p in raw):
+        return None
+    norm = (raw[0] % 3, raw[1] % 3, raw[2] % 3)
+    if len(set(norm)) != 3:
+        return None
+    return norm
+
+
+def is_bug10_equal_dim_3d_transpose(
+    shape: Sequence[Any] | None,
+    perm: Sequence[Any] | None,
+) -> bool:
+    """Return True if `(shape, perm)` triggers Apple ANE Bug #10 (M1 H13G equal-dim 3D transpose(0, 1))."""
+    norm_shape = _normalize_int_tuple(shape)
+    norm_perm = normalize_3d_perm(perm)
+    if norm_shape is None or len(norm_shape) != 3 or norm_perm is None:
+        return False
+    return norm_perm == (1, 0, 2) and norm_shape[0] == norm_shape[1] > 1
+
+
 def _extract_var_val(var: Any) -> Any:
     if var is None:
         return None
     if isinstance(var, Mapping):
         return var.get("val")
     return getattr(var, "val", None)
+
+
+def _extract_perm(raw: Any) -> tuple[int, ...] | None:
+    val = _extract_var_val(raw)
+    return _normalize_int_tuple(val if val is not None else raw)
+
+
+def _extract_var_shape(var: Any) -> tuple[int, ...] | None:
+    if var is None:
+        return None
+    shape = var.get("shape") if isinstance(var, Mapping) else getattr(var, "shape", None)
+    return _normalize_int_tuple(shape)
+
+
+def _extract_first_output_shape(outputs: Any) -> tuple[int, ...] | None:
+    if isinstance(outputs, (list, tuple)):
+        for out_var in outputs:
+            s = _extract_var_shape(out_var)
+            if s is not None:
+                return s
+        return None
+    return _extract_var_shape(outputs)
 
 
 def _extract_var_rank(var: Any) -> int | None:
@@ -393,6 +483,20 @@ def extract_mil_ops(
                         inferred = _extract_var_rank(op)
                     if inferred is not None:
                         entry["rank"] = inferred
+                if op_type == "transpose":
+                    shape = (
+                        _normalize_int_tuple(op["shape"])
+                        if "shape" in op
+                        else _extract_first_output_shape(op.get("outputs"))
+                    )
+                    if shape is not None:
+                        entry["shape"] = shape
+                    raw_perm = op.get("perm")
+                    if raw_perm is None and isinstance(op.get("inputs"), Mapping):
+                        raw_perm = op["inputs"].get("perm")
+                    perm = _extract_perm(raw_perm)
+                    if perm is not None:
+                        entry["perm"] = perm
                 if "alpha" in op or "min" in op:
                     entry["alpha"] = op.get("alpha", op.get("min"))
                 if "beta" in op or "max" in op:
@@ -414,6 +518,14 @@ def extract_mil_ops(
                 rank = _extract_max_rank_from_op(op)
                 if rank is not None:
                     entry["rank"] = rank
+                if op_type == "transpose":
+                    shape = _extract_first_output_shape(getattr(op, "outputs", None))
+                    if shape is not None:
+                        entry["shape"] = shape
+                    if isinstance(inputs, Mapping):
+                        perm = _extract_perm(inputs.get("perm"))
+                        if perm is not None:
+                            entry["perm"] = perm
                 if op_type in ("clip", "clamp") and isinstance(inputs, Mapping):
                     entry["alpha"] = _extract_var_val(inputs.get("alpha", inputs.get("min")))
                     entry["beta"] = _extract_var_val(inputs.get("beta", inputs.get("max")))

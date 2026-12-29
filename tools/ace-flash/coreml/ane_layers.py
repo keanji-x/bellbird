@@ -443,10 +443,11 @@ def build_lm_shard_module(
                     win = torch.cat([cs[gi], m_4d], dim=3)
                     nc.append(win[:, :, :, -3:])
                     mixed = silu_fast(blk.conv(win))
-                    m_seq = mixed.squeeze(0).squeeze(1).transpose(0, 1)
-                    q0 = m_seq[:, 0:2048].reshape(seq_n, 16, 128).transpose(0, 1)
-                    k0 = m_seq[:, 2048:4096].reshape(seq_n, 16, 128).transpose(0, 1)
-                    v = m_seq[:, 4096:6144].reshape(seq_n, 16, 128).transpose(0, 1)
+                    # Pure-4D slice + distinct-dim transpose(1, 2) avoids Bug #10 equal-dim
+                    # 3D [16, 16, 128] transpose(0, 1) on prefill_16 (M1 H13G).
+                    q0 = mixed[:, 0:2048, 0, :].reshape(16, 128, seq_n).transpose(1, 2)
+                    k0 = mixed[:, 2048:4096, 0, :].reshape(16, 128, seq_n).transpose(1, 2)
+                    v = mixed[:, 4096:6144, 0, :].reshape(16, 128, seq_n).transpose(1, 2)
                     q = q0 / torch.sqrt(torch.clamp((q0 * q0).sum(-1, keepdim=True), min=1e-4, max=65000.0))
                     k = k0 / torch.sqrt(torch.clamp((k0 * k0).sum(-1, keepdim=True), min=1e-4, max=65000.0))
                     b_seq = sigmoid_fast(blk.in_proj_b(y)).squeeze(0).squeeze(1).unsqueeze(-1)
@@ -477,9 +478,11 @@ def build_lm_shard_module(
                     x = x + blk.out_proj(out_g * z)
                     gi += 1
                 else:
-                    qg = blk.q_proj(y).squeeze(0).squeeze(1).transpose(0, 1).reshape(seq_n, 8, 512)
-                    q = rms_norm_ane(qg[:, :, :256].transpose(0, 1), blk.q_norm, dim=-1)
-                    gate = qg[:, :, 256:].transpose(0, 1)
+                    # Pure-4D Fix 1 (Bug #10): avoid equal-dim 3D [8, 8, 256] transpose(0, 1)
+                    # and 3D att * sigmoid_fast(gate) mis-fusion on M1 H13G (15.21 -> 26.89 dB).
+                    qg_split = blk.q_proj(y).reshape(1, 8, 512, seq_n)
+                    q = rms_norm_ane(qg_split[:, :, :256, :].squeeze(0).transpose(1, 2), blk.q_norm, dim=-1)
+                    gate_4d = qg_split[:, :, 256:, :].reshape(1, 2048, 1, seq_n)
                     q = torch.cat(
                         [
                             q[:, :, :32] * rope_cos - q[:, :, 32:64] * rope_sin,
@@ -515,11 +518,13 @@ def build_lm_shard_module(
                         h = self.emit_align_attn_head
                         align_out = probs_4d[h // 4 : h // 4 + 1, h % 4 : h % 4 + 1, :, : self.align_prefix_cap]
                     probs = probs_4d.reshape(2, 4 * seq_n, -1)
-                    att = (
-                        torch.matmul(probs[:, :, : self.cap], v_in) + torch.matmul(probs[:, :, self.cap :], v)
-                    ).reshape(8, seq_n, 256)
-                    gated = att * sigmoid_fast(gate)
-                    x = x + blk.o_proj(gated.permute(0, 2, 1).reshape(1, 2048, 1, seq_n))
+                    att_4d = (
+                        (torch.matmul(probs[:, :, : self.cap], v_in) + torch.matmul(probs[:, :, self.cap :], v))
+                        .reshape(1, 8, seq_n, 256)
+                        .permute(0, 1, 3, 2)
+                        .reshape(1, 2048, 1, seq_n)
+                    )
+                    x = x + blk.o_proj(att_4d * sigmoid_fast(gate_4d))
                     k_new, v_new = k, v
                 y2 = rms_norm_ane(x, blk.post_norm, dim=1)
                 x = x + blk.down_proj(silu_fast(blk.gate_proj(y2)) * blk.up_proj(y2))
@@ -597,8 +602,10 @@ def build_dspark_draft_module(npz: Mapping[str, np.ndarray]):
             x, n = hidden_in, 8
             for i, layer in enumerate(self.layers):
                 xn = rms_norm_ane(x, layer.in_norm, dim=1)
+                # Pure-4D slice + distinct-dim transpose(1, 2) avoids Bug #10 equal-dim
+                # 3D [8, 8, 256] transpose(0, 1) on M1 H13G.
                 q = rms_norm_ane(
-                    layer.q(xn).squeeze(0).squeeze(1).transpose(0, 1).reshape(n, 8, 256).transpose(0, 1),
+                    layer.q(xn).reshape(1, 8, 256, n).squeeze(0).transpose(1, 2),
                     layer.q_norm,
                     dim=-1,
                 )
