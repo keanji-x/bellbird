@@ -2638,7 +2638,9 @@ def test_pack_shards_slim_v2_roundtrip_and_descending_peak(
 
 
 def test_verify_shards_fail_closed_security_invariants(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ):
     import shutil
 
@@ -2966,3 +2968,59 @@ def test_verify_shards_fail_closed_security_invariants(
     _resign(m_wu, s_wu, obj_wu)
     with pytest.raises(bbpack.BbpackError, match="warmupTransientBytes"):
         bbpack.verify_bbpack_shards(m_wu, public_key_hex=pub)
+
+    # 21. R2 regressions: strict pubkey (no trailing newline), FIFO non-blocking reject,
+    # KeyboardInterrupt staging cleanup, and post-ZIP concurrent inode mutation detection.
+    with pytest.raises(bbpack.BbpackError, match="Invalid Ed25519 public key"):
+        bbpack.verify_bbpack_shards(base_out / "ace_sec.shards.json", public_key_hex=pub + "\n")
+
+    if hasattr(os, "mkfifo"):
+        fifo_path = tmp_path / "hang.shards.json"
+        os.mkfifo(fifo_path)
+        with pytest.raises(bbpack.BbpackError, match="Expected regular file"):
+            bbpack.verify_bbpack_shards(fifo_path, public_key_hex=pub)
+
+    # Simulate KeyboardInterrupt during publish -> staging dir cleaned up & target not created.
+    kb_parent = tmp_path / "kb_parent"
+    kb_parent.mkdir()
+    kb_out = kb_parent / "v_interrupt"
+    with monkeypatch.context() as mp:
+        mp.setattr(bbpack, "_sign_manifest_bytes", lambda *_a, **_kw: (_ for _ in ()).throw(KeyboardInterrupt()))
+        with pytest.raises(KeyboardInterrupt):
+            bbpack.main([
+                "pack-shards",
+                "--output-dir", str(kb_out),
+                "--pack-id", "ace_kb",
+                "--model-id", "music_gen",
+                "--pack-version", "2.0.0",
+                "--target-arch", "ane",
+                "--accel-backend", "coreml",
+                "--model", str(qtts),
+                "--accel-dir", str(accel_dir),
+                "--signing-key", str(priv),
+            ])
+    assert not kb_out.exists()
+    assert list(kb_parent.iterdir()) == []
+
+    # Simulate in-place shard mutation during ZIP verification -> post-parse FD check rejects.
+    d_race, m_race, _ = _clone("inplace_race")
+    race_shard = d_race / first_fname
+    orig_verify_entry = bbpack._verify_zip_entry_payload
+    mutated_once = False
+
+    def _mutate_during_zip(*args, **kwargs):
+        nonlocal mutated_once
+        res = orig_verify_entry(*args, **kwargs)
+        if not mutated_once:
+            mutated_once = True
+            raw_b = bytearray(race_shard.read_bytes())
+            raw_b[-1] ^= 0xFF
+            with race_shard.open("r+b") as wf:
+                wf.write(raw_b)
+                wf.flush()
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bbpack, "_verify_zip_entry_payload", _mutate_during_zip)
+        with pytest.raises(bbpack.BbpackError, match="modified concurrently"):
+            bbpack.verify_bbpack_shards(m_race, public_key_hex=pub)

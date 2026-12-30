@@ -271,9 +271,9 @@ def _strict_parse_manifest_bytes(raw: bytes) -> dict[str, Any]:
 def _open_regular_file_no_symlink(
     path: Path, *, boundary: Path | None = None
 ) -> tuple[Any, os.stat_result]:
-    """Safely open a regular non-symlink file once (O_NOFOLLOW) to prevent TOCTOU races."""
+    """Safely open a regular non-symlink file once (O_NOFOLLOW | O_NONBLOCK) to prevent TOCTOU/FIFO hangs."""
     _assert_no_symlink_ancestors(path.parent, boundary=boundary)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except OSError as exc:
@@ -954,7 +954,7 @@ def _validate_coreml_render_profiles(rp: Any) -> None:
             raise BbpackError(f"{ACCEL_BUNDLE_MANIFEST_NAME} invalid {ctx}.cache")
 
 
-_ANYCASE_FP_HEX_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+_ANYCASE_FP_HEX_RE = re.compile(r"^[0-9a-fA-F]{32}\Z")
 
 
 def _validate_cpu_stages_meta_bytes(raw_meta: bytes, expected_fp: str, label: str) -> None:
@@ -1943,6 +1943,7 @@ def _write_zip_archive_atomic(
     fd, tmp_name = tempfile.mkstemp(prefix=".bbpack_out_", suffix=".tmp", dir=out_path.parent)
     os.close(fd)
     tmp_path = Path(tmp_name)
+    committed = False
     try:
         if mode is not None:
             os.chmod(tmp_path, mode)
@@ -1969,9 +1970,10 @@ def _write_zip_archive_atomic(
         with tmp_path.open("rb") as f:
             os.fsync(f.fileno())
         os.replace(tmp_path, out_path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+        committed = True
+    finally:
+        if not committed:
+            tmp_path.unlink(missing_ok=True)
 
 
 def cmd_keygen(args: argparse.Namespace) -> int:
@@ -2030,6 +2032,7 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     _assert_no_symlink_ancestors(path.parent)
     fd, tmp_name = tempfile.mkstemp(prefix=".bbpack_out_", suffix=".tmp", dir=path.parent)
     tmp_path = Path(tmp_name)
+    committed = False
     try:
         os.fchmod(fd, 0o644)
         with os.fdopen(fd, "wb") as f:
@@ -2037,9 +2040,10 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+        committed = True
+    finally:
+        if not committed:
+            tmp_path.unlink(missing_ok=True)
 
 
 def _collect_and_validate_pack_inputs(
@@ -2271,7 +2275,7 @@ def _plan_logical_shards(
     accel_backend: str,
     max_shard_bytes: int = DEFAULT_SHARD_MAX_BYTES,
     tail_max_bytes: int = DEFAULT_SHARD_TAIL_MAX_BYTES,
-) -> list[tuple[str, list[tuple[str, Path, int, bool]]]]:
+) -> list[tuple[str, bool, bool, list[tuple[str, Path, int, bool]]]]:
     """Group pack entries into deterministic descending-peak logical shards.
 
     Each `.qtts` payload gets its own shard; each `.mlmodelc` directory stays atomic;
@@ -2486,6 +2490,7 @@ def cmd_pack_shards(args: argparse.Namespace) -> int:
     )
 
     stage_dir = Path(tempfile.mkdtemp(prefix=".bbpack_shards_stage_", dir=out_dir.parent))
+    committed = False
     try:
         os.chmod(stage_dir, 0o755)
         built_bins: list[dict[str, Any]] = []
@@ -2574,11 +2579,23 @@ def cmd_pack_shards(args: argparse.Namespace) -> int:
         _atomic_write_bytes(stage_sig_path, sig_bytes)
         manifest_sha = _sha256_file(stage_manifest_path)
 
+        # End-to-end self-verification of staged artifacts BEFORE atomic directory publish:
+        # closes any pre-check -> digest TOCTOU window on source files before publication.
+        pub_hex = public_key_hex_from_private_key(Path(signing_key_arg))
+        verify_bbpack_shards(
+            stage_manifest_path,
+            signature_path=stage_sig_path,
+            shards_dir=stage_dir,
+            public_key_hex=pub_hex,
+            require_signature=True,
+        )
+
         # Atomic directory publish (works both when out_dir is absent and when out_dir is empty).
         os.replace(stage_dir, out_dir)
-    except Exception:
-        shutil.rmtree(stage_dir, ignore_errors=True)
-        raise
+        committed = True
+    finally:
+        if not committed:
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
     manifest_path = out_dir / f"{manifest_stem}{SHARD_MANIFEST_SUFFIX}"
     sig_path = out_dir / f"{manifest_stem}{SHARD_SIGNATURE_SUFFIX}"
@@ -2631,9 +2648,13 @@ def _verify_signature_policy(
     pubkey_hex: str | None,
     must_verify_sig: bool,
     sig_label: str,
+    strict_pubkey: bool = False,
 ) -> tuple[bool, bool]:
     """Shared Ed25519 signature policy gate for both single `.bbpack` and signed shards."""
-    pubkey_clean = (pubkey_hex or "").strip()
+    if strict_pubkey:
+        pubkey_clean = pubkey_hex if isinstance(pubkey_hex, str) else ""
+    else:
+        pubkey_clean = (pubkey_hex or "").strip()
     has_signature = sig_bytes is not None
     sig_verified = False
     if must_verify_sig and not has_signature:
@@ -2943,6 +2964,7 @@ def verify_bbpack_shards(
         pubkey_hex=public_key_hex,
         must_verify_sig=True,
         sig_label=f"shard signature file: {sig_path}",
+        strict_pubkey=True,
     )
 
     manifest = validate_shard_manifest(_strict_parse_manifest_bytes(manifest_bytes))
@@ -3064,6 +3086,31 @@ def verify_bbpack_shards(
                     raise BbpackError(
                         f"Shard {sid!r} unpackedBytes mismatch: expected {shard['unpackedBytes']}, got {shard_unpacked_actual}"
                     )
+
+            # Post-parse integrity check on the same FD: detects concurrent in-place inode mutation
+            # between the pre-parse SHA-256 check and ZIP extraction.
+            st_after = os.fstat(shard_fh.fileno())
+            if (
+                st_after.st_dev != st_shard.st_dev
+                or st_after.st_ino != st_shard.st_ino
+                or st_after.st_size != shard["downloadBytes"]
+                or st_after.st_mtime_ns != st_shard.st_mtime_ns
+                or st_after.st_ctime_ns != st_shard.st_ctime_ns
+            ):
+                raise BbpackError(f"Shard {sid!r} modified concurrently during verification")
+            shard_fh.seek(0)
+            h_post = hashlib.sha256()
+            post_bytes = 0
+            while True:
+                chunk = shard_fh.read(HASH_CHUNK_BYTES)
+                if not chunk:
+                    break
+                post_bytes += len(chunk)
+                if post_bytes > shard["downloadBytes"]:
+                    raise BbpackError(f"Shard {sid!r} modified concurrently during verification")
+                h_post.update(chunk)
+            if post_bytes != shard["downloadBytes"] or h_post.hexdigest() != shard["sha256"]:
+                raise BbpackError(f"Shard {sid!r} modified concurrently during verification")
 
     _check_case_insensitive_path_conflicts(global_files_map.keys(), "shards union")
     if total_bytes_read != manifest["totalUnpackedBytes"]:
