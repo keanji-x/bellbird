@@ -2905,12 +2905,39 @@ def test_verify_shards_fail_closed_security_invariants(
     with pytest.raises(bbpack.BbpackError, match="Shards union missing modelFile"):
         bbpack.verify_bbpack_shards(m_nomodel, public_key_hex=pub)
 
-    # 14b. Non-0/8 ZIP compression methods (BZIP2 / LZMA) rejected even when re-signed (AppleModelStore parity).
+    # 14b. Non-0/8 ZIP compression methods (BZIP2 / LZMA) rejected even when re-signed
+    # (ZIP STORED/DEFLATED (0/8) contract).
     for cname, ctype in (("bzip2", zipfile.ZIP_BZIP2), ("lzma", zipfile.ZIP_LZMA)):
         d_cm, m_cm, s_cm = _clone(f"shard_bad_comp_{cname}")
         _rewrite_shard_and_resign(d_cm, m_cm, s_cm, ace_idx, [], compression=ctype)
         with pytest.raises(bbpack.BbpackError, match="Unsupported ZIP compression method"):
             bbpack.verify_bbpack_shards(m_cm, public_key_hex=pub)
+
+    # 14c. Local File Header tampering (central dir=8, local header method=12 or encrypted flag=1)
+    # with valid shard SHA-256 and re-signed manifest MUST be rejected.
+    import struct as _struct
+
+    for label, field_off, patch_u16, err_pat in (
+        ("lfh_bad_method", 8, zipfile.ZIP_BZIP2, "local/central compression method mismatch"),
+        ("lfh_encrypted_flag", 6, 0x0001, "Encrypted ZIP local file header"),
+    ):
+        d_lfh, m_lfh, s_lfh = _clone(f"shard_{label}")
+        obj_lfh = json.loads(m_lfh.read_text(encoding="utf-8"))
+        shard_p = d_lfh / obj_lfh["shards"][ace_idx]["fileName"]
+        with zipfile.ZipFile(shard_p, "r") as zf_in:
+            hdr_off = zf_in.infolist()[0].header_offset
+        raw_zip = bytearray(shard_p.read_bytes())
+        assert raw_zip[hdr_off : hdr_off + 4] == b"PK\x03\x04"
+        if field_off == 6:
+            orig_val = _struct.unpack_from("<H", raw_zip, hdr_off + 6)[0]
+            _struct.pack_into("<H", raw_zip, hdr_off + 6, orig_val | patch_u16)
+        else:
+            _struct.pack_into("<H", raw_zip, hdr_off + 8, patch_u16)
+        shard_p.write_bytes(bytes(raw_zip))
+        obj_lfh["shards"][ace_idx]["sha256"] = bbpack._sha256_file(shard_p)
+        _resign(m_lfh, s_lfh, obj_lfh)
+        with pytest.raises(bbpack.BbpackError, match=err_pat):
+            bbpack.verify_bbpack_shards(m_lfh, public_key_hex=pub)
 
     # 15. P0 regression: Downgrade attack (rewrite accelBackend="none", delete .sig)
     # MUST fail signature check BEFORE parsing untrusted JSON.

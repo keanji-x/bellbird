@@ -2283,8 +2283,8 @@ def _plan_logical_shards(
     accel_backend: str,
     max_shard_bytes: int = DEFAULT_SHARD_MAX_BYTES,
     tail_max_bytes: int = DEFAULT_SHARD_TAIL_MAX_BYTES,
-) -> list[tuple[str, bool, list[tuple[str, Path, int, bool]]]]:
-    """Group pack entries into deterministic descending-peak logical shards.
+) -> list[tuple[str, list[tuple[str, Path, int, bool]]]]:
+    """Group pack entries into deterministic `(family, sorted_entries)` shard bins.
 
     Each `.qtts` payload gets its own shard; each `.mlmodelc` directory stays atomic;
     small models + metadata/audits group into `core_meta`; `cmd_pack_shards` then sorts ALL
@@ -2300,7 +2300,7 @@ def _plan_logical_shards(
         f"accel/coreml/{COREML_CPU_STAGES_FILENAME}" if accel_backend == "coreml" else None
     )
     mlc_prefix = "accel/coreml/"
-    qtts_bins: list[tuple[str, int, int, list[tuple[str, Path, int, bool]]]] = []
+    groups: list[tuple[str, list[tuple[str, Path, int, bool]]]] = []
     mlc_units: dict[str, list[tuple[str, Path, int, bool]]] = {}
     meta_entries: list[tuple[str, Path, int, bool]] = []
 
@@ -2308,9 +2308,9 @@ def _plan_logical_shards(
         arc_path = entry[0]
         if arc_path == model_file:
             stem = model_file[: -len(".qtts")] if model_file.lower().endswith(".qtts") else model_file
-            qtts_bins.append((_slugify_shard_label(stem, "model"), file_sizes[arc_path], 0, [entry]))
+            groups.append((_slugify_shard_label(stem, "model"), [entry]))
         elif cpu_stages_rel is not None and arc_path == cpu_stages_rel:
-            qtts_bins.append(("cpu_stages", file_sizes[arc_path], 0, [entry]))
+            groups.append(("cpu_stages", [entry]))
         elif accel_backend == "coreml" and arc_path.startswith(mlc_prefix):
             sub = arc_path[len(mlc_prefix) :]
             if "/" in sub and sub.split("/", 1)[0].endswith(".mlmodelc"):
@@ -2332,7 +2332,6 @@ def _plan_logical_shards(
 
     small_threshold = min(tail_max_bytes // 2, max_shard_bytes // 2)
     tail_cap = min(tail_max_bytes, max_shard_bytes)
-    regular_bins: list[tuple[str, int, int, list[tuple[str, Path, int, bool]]]] = list(qtts_bins)
     tail_candidates: list[tuple[str, int, list[tuple[str, Path, int, bool]]]] = []
 
     for fam, units in sorted(family_units.items()):
@@ -2340,22 +2339,17 @@ def _plan_logical_shards(
         if len(units) == 1 and fam_total <= small_threshold:
             tail_candidates.append(units[0])
             continue
-        bins: list[tuple[int, list[tuple[str, Path, int, bool]]]] = []
         cur_entries: list[tuple[str, Path, int, bool]] = []
         cur_bytes = 0
         for _, u_bytes, u_entries in units:
             if cur_entries and cur_bytes + u_bytes > max_shard_bytes:
-                bins.append((cur_bytes, cur_entries))
+                groups.append((fam, cur_entries))
                 cur_entries = []
                 cur_bytes = 0
             cur_entries.extend(u_entries)
             cur_bytes += u_bytes
         if cur_entries:
-            bins.append((cur_bytes, cur_entries))
-        fam_max = max(b[0] for b in bins)
-        for idx, (b_bytes, b_entries) in enumerate(bins):
-            label = fam if len(bins) == 1 else f"{fam}_{_alpha_suffix(idx)}"
-            regular_bins.append((label, fam_max if len(bins) > 1 else b_bytes, idx, b_entries))
+            groups.append((fam, cur_entries))
 
     # Pack small `.mlmodelc` units with metadata into `core_meta` while respecting `tail_cap`;
     # fail closed if loose CoreML metadata itself exceeds `tail_cap` (or peel non-manifest files on non-CoreML).
@@ -2368,23 +2362,19 @@ def _plan_logical_shards(
     tail_bytes = meta_bytes
     overflow_entries: list[tuple[str, Path, int, bool]] = []
     overflow_bytes = 0
-    overflow_bins: list[tuple[int, list[tuple[str, Path, int, bool]]]] = []
     for _, u_bytes, u_entries in sorted(tail_candidates, key=lambda u: (u[1], u[0])):
         if tail_bytes + u_bytes <= tail_cap:
             tail_entries.extend(u_entries)
             tail_bytes += u_bytes
         else:
             if overflow_entries and overflow_bytes + u_bytes > max_shard_bytes:
-                overflow_bins.append((overflow_bytes, overflow_entries))
+                groups.append(("core_aux", overflow_entries))
                 overflow_entries = []
                 overflow_bytes = 0
             overflow_entries.extend(u_entries)
             overflow_bytes += u_bytes
     if overflow_entries:
-        overflow_bins.append((overflow_bytes, overflow_entries))
-    for idx, (ob_bytes, ob_entries) in enumerate(overflow_bins):
-        label = "core_aux" if len(overflow_bins) == 1 else f"core_aux_{_alpha_suffix(idx)}"
-        regular_bins.append((label, ob_bytes, idx, ob_entries))
+        groups.append(("core_aux", overflow_entries))
 
     # If non-CoreML meta_entries alone exceed tail_cap, keep accel_bundle_manifest.json in
     # `core_meta` and peel larger non-manifest files into separate bins.
@@ -2400,20 +2390,16 @@ def _plan_logical_shards(
         peeled.sort(key=lambda e: (-file_sizes[e[0]], e[0]))
         cur_p: list[tuple[str, Path, int, bool]] = []
         cur_pb = 0
-        p_bins: list[tuple[int, list[tuple[str, Path, int, bool]]]] = []
         for entry in peeled:
             eb = file_sizes[entry[0]]
             if cur_p and cur_pb + eb > max_shard_bytes:
-                p_bins.append((cur_pb, cur_p))
+                groups.append(("assets", cur_p))
                 cur_p = []
                 cur_pb = 0
             cur_p.append(entry)
             cur_pb += eb
         if cur_p:
-            p_bins.append((cur_pb, cur_p))
-        for idx, (pb, pe) in enumerate(p_bins):
-            label = "assets" if len(p_bins) == 1 else f"assets_{_alpha_suffix(idx)}"
-            regular_bins.append((label, pb, idx, pe))
+            groups.append(("assets", cur_p))
         tail_entries = kept
         tail_bytes = sum(file_sizes[e[0]] for e in tail_entries)
     if tail_entries and tail_bytes > tail_cap:
@@ -2421,24 +2407,10 @@ def _plan_logical_shards(
             f"Metadata entries ({tail_bytes} bytes) exceed tail shard budget ({tail_cap} bytes)"
         )
 
-    # Return unnumbered `(base_family, is_multi_bin, sorted_entries)` groups;
-    # `cmd_pack_shards` builds every shard ZIP in a staging dir, measures actual `downloadBytes`,
-    # sorts ALL shards globally descending by `downloadBytes` (provably minimal peak), and
-    # then assigns deterministic `01_..NN_` IDs and `_a/_b` family suffixes.
-    raw_groups: list[tuple[str, bool, list[tuple[str, Path, int, bool]]]] = []
-    label_counts: dict[str, int] = {}
-    for label, _, _, b_entries in regular_bins:
-        base_fam = label.rsplit("_", 1)[0] if re.search(r"_[a-z]{1,2}\Z", label) and any(
-            other[0].startswith(label.rsplit("_", 1)[0] + "_") and other[0] != label
-            for other in regular_bins
-        ) else label
-        label_counts[base_fam] = label_counts.get(base_fam, 0) + 1
-    for label, _, _, b_entries in regular_bins:
-        base_fam = label.rsplit("_", 1)[0] if re.search(r"_[a-z]{1,2}\Z", label) and label_counts.get(label.rsplit("_", 1)[0], 0) > 1 else label
-        raw_groups.append((base_fam, label_counts.get(base_fam, 0) > 1, sorted(b_entries, key=lambda e: e[0])))
     if tail_entries:
-        raw_groups.append(("core_meta", False, sorted(tail_entries, key=lambda e: e[0])))
+        groups.append(("core_meta", tail_entries))
 
+    raw_groups = [(fam, sorted(g_entries, key=lambda e: e[0])) for fam, g_entries in groups]
     if len(raw_groups) > MAX_SHARDS_COUNT:
         raise BbpackError(
             f"Planned shard count ({len(raw_groups)}) exceeds MAX_SHARDS_COUNT ({MAX_SHARDS_COUNT})"
@@ -2512,7 +2484,7 @@ def cmd_pack_shards(args: argparse.Namespace) -> int:
     try:
         os.chmod(stage_dir, 0o755)
         built_bins: list[dict[str, Any]] = []
-        for idx, (base_fam, is_multi, shard_entries) in enumerate(raw_groups):
+        for idx, (family, shard_entries) in enumerate(raw_groups):
             tmp_shard = stage_dir / f".bin_{idx:03d}{SHARD_FILE_SUFFIX}"
             _write_zip_archive_atomic(
                 tmp_shard,
@@ -2525,8 +2497,7 @@ def cmd_pack_shards(args: argparse.Namespace) -> int:
             )
             built_bins.append(
                 {
-                    "base_fam": base_fam,
-                    "is_multi": is_multi,
+                    "family": family,
                     "tmp_path": tmp_shard,
                     "sha256": _sha256_file(tmp_shard),
                     "downloadBytes": tmp_shard.stat().st_size,
@@ -2540,20 +2511,23 @@ def cmd_pack_shards(args: argparse.Namespace) -> int:
         # `downloadBytes` (exchange argument: minimizes `max_i (sum_{j<=i} unpacked[j] + download[i])`).
         ordered_bins = sorted(
             built_bins,
-            key=lambda b: (-b["downloadBytes"], -b["unpackedBytes"], b["base_fam"], b["tie_key"]),
+            key=lambda b: (-b["downloadBytes"], -b["unpackedBytes"], b["family"], b["tie_key"]),
         )
 
         width = 2 if len(ordered_bins) < 100 else 3
+        fam_totals: dict[str, int] = {}
+        for b in ordered_bins:
+            fam_totals[b["family"]] = fam_totals.get(b["family"], 0) + 1
         fam_seen: dict[str, int] = {}
         shard_items: list[dict[str, Any]] = []
         for pos, b in enumerate(ordered_bins, start=1):
-            base_fam = b["base_fam"]
-            if b["is_multi"]:
-                f_idx = fam_seen.get(base_fam, 0)
-                fam_seen[base_fam] = f_idx + 1
-                label = f"{base_fam}_{_alpha_suffix(f_idx)}"
+            fam = b["family"]
+            if fam_totals[fam] > 1:
+                f_idx = fam_seen.get(fam, 0)
+                fam_seen[fam] = f_idx + 1
+                label = f"{fam}_{_alpha_suffix(f_idx)}"
             else:
-                label = base_fam
+                label = fam
             sid = f"{pos:0{width}d}_{_slugify_shard_label(label)}"
             if not SAFE_SHARD_ID_RE.match(sid):
                 raise BbpackError(f"Generated unsafe shard id: {sid!r}")
@@ -2938,6 +2912,48 @@ def _default_shard_sig_path(manifest_path: Path) -> Path:
     return manifest_path.with_suffix(".sig")
 
 
+def _verify_shard_entry_headers(
+    shard_fh: Any,
+    shard_size: int,
+    info: zipfile.ZipInfo,
+    rel: str,
+    sid: str,
+) -> None:
+    """Verify Central Directory and Local File Header both declare unencrypted STORED(0)/DEFLATED(8)."""
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise BbpackError(
+            f"Unsupported ZIP compression method {info.compress_type} for {rel!r} in shard {sid!r} "
+            "(only ZIP_STORED=0 and ZIP_DEFLATED=8 are supported)"
+        )
+    if (info.flag_bits & 0x1) != 0:
+        raise BbpackError(f"Encrypted ZIP entry rejected in shard {sid!r}: {rel!r}")
+    offset = info.header_offset
+    if offset < 0 or offset + 30 > shard_size:
+        raise BbpackError(
+            f"Invalid ZIP local file header offset ({offset}) for {rel!r} in shard {sid!r}"
+        )
+    prev_pos = shard_fh.tell()
+    try:
+        shard_fh.seek(offset)
+        lfh = shard_fh.read(30)
+    finally:
+        shard_fh.seek(prev_pos)
+    if len(lfh) != 30 or lfh[:4] != b"PK\x03\x04":
+        raise BbpackError(
+            f"Invalid ZIP local file header signature for {rel!r} in shard {sid!r}"
+        )
+    local_flags, local_method = struct.unpack_from("<HH", lfh, 6)
+    if (local_flags & 0x1) != 0:
+        raise BbpackError(
+            f"Encrypted ZIP local file header rejected for {rel!r} in shard {sid!r}"
+        )
+    if local_method != info.compress_type:
+        raise BbpackError(
+            f"ZIP local/central compression method mismatch for {rel!r} in shard {sid!r}: "
+            f"local={local_method}, central={info.compress_type}"
+        )
+
+
 def _hash_open_file_exact(
     fh: Any, expected_size: int, expected_sha256: str, *, err_prefix: str
 ) -> None:
@@ -3065,11 +3081,7 @@ def verify_bbpack_shards(
                 shard_unpacked_actual = 0
                 for info in infos:
                     rel = _check_zip_entry_safety(info, shard_seen)
-                    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-                        raise BbpackError(
-                            f"Unsupported ZIP compression method {info.compress_type} for {rel!r} in shard {sid!r} "
-                            "(only ZIP_STORED=0 and ZIP_DEFLATED=8 are supported)"
-                        )
+                    _verify_shard_entry_headers(shard_fh, shard["downloadBytes"], info, rel, sid)
                     if rel in (MANIFEST_NAME, SIGNATURE_NAME):
                         raise BbpackError(
                             f"Reserved manifest/sig entry not allowed inside shard {sid!r}: {rel!r}"
