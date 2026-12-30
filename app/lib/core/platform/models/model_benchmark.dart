@@ -177,8 +177,8 @@ class ModelBenchmarkRecord {
     };
     final rtfText = rtf.toStringAsFixed(3);
     return isZh
-        ? 'Bellbird 跑分 | $modelName | $chipLabel | RTF $rtfText（$tierLabel）| TTFA $ttfaLabel | $backendLabel'
-        : 'Bellbird Benchmark | $modelName | $chipLabel | RTF $rtfText ($tierLabel) | TTFA $ttfaLabel | $backendLabel';
+        ? 'bellbird 跑分 | $modelName | $chipLabel | RTF $rtfText（$tierLabel）| TTFA $ttfaLabel | $backendLabel'
+        : 'bellbird Benchmark | $modelName | $chipLabel | RTF $rtfText ($tierLabel) | TTFA $ttfaLabel | $backendLabel';
   }
 }
 

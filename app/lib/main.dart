@@ -41,7 +41,7 @@ class _BellbirdAppState extends State<BellbirdApp> {
         listenable: _languageController,
         builder: (context, _) {
           return MaterialApp(
-            title: 'Bellbird',
+            title: 'bellbird',
             debugShowCheckedModeBanner: false,
             locale: _languageController.localeOverride,
             supportedLocales: AppStrings.supportedLocales,

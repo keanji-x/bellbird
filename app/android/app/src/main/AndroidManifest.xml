@@ -16,7 +16,7 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <application
-        android:label="Bellbird"
+        android:label="bellbird"
         android:name=".engine.BellbirdApplication"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="true"
@@ -176,7 +176,7 @@
         <!-- Pure-native Android System TTS Service (zero FlutterEngine overhead, zero network I/O) -->
         <service
             android:name=".BellbirdTtsService"
-            android:label="Bellbird"
+            android:label="bellbird"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.TTS_SERVICE" />

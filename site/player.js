@@ -987,9 +987,9 @@ const tracks = en ? englishTracks : chineseTracks;
 if (en) {
   $("#lines").lang = "en";
   document.documentElement.lang = "en";
-  document.title = "Bellbird · Give every book a voice.";
+  document.title = "bellbird · Give every book a voice.";
   $("meta[name=description]").content =
-    "Free, open-source offline text to speech for Android. Listen to real-device VoxCPM2 2.0B (48 kHz) samples from Bellbird.";
+    "Free, open-source offline text to speech for Android. Listen to real-device VoxCPM2 2.0B (48 kHz) samples from bellbird.";
   const switcher = $("#locale");
   switcher.textContent = "简体中文";
   switcher.lang = switcher.hreflang = "zh-CN";
@@ -1018,9 +1018,9 @@ if (en) {
     "Android · ARM64 · Qualcomm Snapdragon NPU (W4A16: v73 / v75 / v79 / v81 / v85)";
   $("#download ol").replaceChildren(
     ...[
-      "Download and install 1 Bellbird Core APK.",
-      "Open Bellbird and download .bbpack in-app (ModelScope CN / Hugging Face Global / Local Folder).",
-      "Set Bellbird as your preferred Android TTS engine and choose system TTS in your reader.",
+      "Download and install 1 bellbird Core APK.",
+      "Open bellbird and download .bbpack in-app (ModelScope CN / Hugging Face Global / Local Folder).",
+      "Set bellbird as your preferred Android TTS engine and choose system TTS in your reader.",
     ].map((text) => Object.assign(document.createElement("li"), { textContent: text })),
   );
   $("#sample-origin").textContent =

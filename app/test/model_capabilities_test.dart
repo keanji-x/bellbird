@@ -752,7 +752,7 @@ void main() {
         expect(find.byKey(const Key('settings_models_row')), findsOneWidget);
         expect(find.byKey(const Key('settings_benchmark_row')), findsOneWidget);
         expect(find.text(AppStrings.en.diagnostics), findsOneWidget);
-        expect(find.text('Bellbird $kBellbirdDisplayVersion'), findsOneWidget);
+        expect(find.text('bellbird $kBellbirdDisplayVersion'), findsOneWidget);
 
         expect(find.text(AppStrings.en.systemTtsEngineTitle), findsNothing);
         expect(find.text(AppStrings.en.viewSetupSteps), findsNothing);

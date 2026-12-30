@@ -32,7 +32,7 @@ export function setupWaitlist(isEnglish) {
     mail.reset();
     mail.hidden = false;
     mail.querySelector("button").disabled = false;
-    $("#platformName").textContent = "Bellbird for " + name;
+    $("#platformName").textContent = "bellbird for " + name;
     $("#desc").textContent = isEnglish()
       ? "Leave your email for updates on the " + name + " release."
       : "留下邮箱，" + name + " 版开放时通知你。";

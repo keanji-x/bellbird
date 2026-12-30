@@ -634,7 +634,7 @@ internal class DiagnosticsChannelHandler(
                     "com.miui.powerkeeper.ui.HiddenAppsConfigActivity",
                 )
                 putExtra("package_name", activity.packageName)
-                putExtra("package_label", "Bellbird")
+                putExtra("package_label", "bellbird")
             },
             Intent("miui.intent.action.POWER_HIDE_MODE_APP_LIST"),
             Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),

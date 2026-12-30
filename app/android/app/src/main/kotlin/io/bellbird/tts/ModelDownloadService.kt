@@ -568,7 +568,7 @@ class ModelDownloadService : Service() {
             }
             return builder
                 .setSmallIcon(android.R.drawable.stat_sys_download)
-                .setContentTitle(if (fileName.isNotEmpty()) fileName else "Bellbird")
+                .setContentTitle(if (fileName.isNotEmpty()) fileName else "bellbird")
                 .build()
         }
 

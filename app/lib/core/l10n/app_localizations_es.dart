@@ -257,11 +257,11 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get modelUpdateRequiredNotice =>
-      'Actualiza Bellbird para usar este modelo';
+      'Actualiza bellbird para usar este modelo';
 
   @override
   String get modelVersionUnknownNotice =>
-      'No se pudo verificar la versión de la app. Vuelve a comprobar o actualiza Bellbird.';
+      'No se pudo verificar la versión de la app. Vuelve a comprobar o actualiza bellbird.';
 
   @override
   String get modelVersionRecheckBtn => 'Comprobar versión';
@@ -380,7 +380,7 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String chipUnsupportedGeneric(String chip) {
-    return 'Bellbird actualmente solo admite NPUs Qualcomm Snapdragon con aceleración W4A16 nativa, no $chip. La descarga está desactivada para evitar gastar 1.6 GB.';
+    return 'bellbird actualmente solo admite NPUs Qualcomm Snapdragon con aceleración W4A16 nativa, no $chip. La descarga está desactivada para evitar gastar 1.6 GB.';
   }
 
   @override
@@ -731,7 +731,7 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get systemTtsEnabledSemantics =>
-      'Bellbird es el motor TTS del sistema';
+      'bellbird es el motor TTS del sistema';
 
   @override
   String get setupPromptEnable => 'Usar como TTS del sistema';
@@ -793,7 +793,7 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get openAppInfoFallbackSnack =>
-      'No se pudo abrir. Busca Bellbird en Información de la app.';
+      'No se pudo abrir. Busca bellbird en Información de la app.';
 
   @override
   String get systemTtsEngineTitle => 'Motor TTS del sistema';
@@ -805,11 +805,11 @@ class AppLocalizationsEs extends AppLocalizations {
   String get systemTtsRecheckAction => 'Comprobar';
 
   @override
-  String get systemTtsSubtitleEnabled => 'Usando Bellbird actualmente';
+  String get systemTtsSubtitleEnabled => 'Usando bellbird actualmente';
 
   @override
   String get systemTtsSubtitleDisabled =>
-      'Elige Bellbird para escuchar en apps de lectura';
+      'Elige bellbird para escuchar en apps de lectura';
 
   @override
   String get systemTtsSubtitleUnknown =>
@@ -833,7 +833,7 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get autoStartSubtitle =>
-      'Permite que las apps de lectura activen Bellbird';
+      'Permite que las apps de lectura activen bellbird';
 
   @override
   String get languageSectionTitle => 'Idioma';
@@ -848,7 +848,7 @@ class AppLocalizationsEs extends AppLocalizations {
   String get guideTitleManual => 'Buscar ajustes de TTS';
 
   @override
-  String get guideTitleDefault => 'Usar Bellbird como TTS';
+  String get guideTitleDefault => 'Usar bellbird como TTS';
 
   @override
   String get guideSubtitleFailed =>
@@ -876,7 +876,7 @@ class AppLocalizationsEs extends AppLocalizations {
       'En los ajustes de Texto a voz del teléfono';
 
   @override
-  String get guideStepSelectTitle => 'Selecciona Bellbird';
+  String get guideStepSelectTitle => 'Selecciona bellbird';
 
   @override
   String get guideStepSelectDesc => 'Confirma el aviso y vuelve aquí';
@@ -1661,7 +1661,7 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get radioShareDecoderHint =>
-      'Quien reciba la imagen puede abrirla en Bellbird para recrear la receta offline en NPU.';
+      'Quien reciba la imagen puede abrirla en bellbird para recrear la receta offline en NPU.';
 
   @override
   String get radioShareOverCapacityTitle =>
@@ -1720,7 +1720,7 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get radioImportFailedSnack =>
-      'No se encontró una rejilla válida de Bellbird';
+      'No se encontró una rejilla válida de bellbird';
 
   @override
   String get radioImportQueueBusySnack =>

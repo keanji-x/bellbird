@@ -231,8 +231,8 @@ class VoiceItem {
   /// selectable as a real voice.
   static const VoiceItem placeholder = VoiceItem(
     voiceId: '',
-    rawDisplayName: 'Bellbird',
-    title: 'Bellbird',
+    rawDisplayName: 'bellbird',
+    title: 'bellbird',
     genre: '',
     languageTag: 'zh-CN',
     previewText: '',

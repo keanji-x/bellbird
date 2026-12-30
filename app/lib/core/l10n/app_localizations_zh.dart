@@ -252,10 +252,10 @@ class AppLocalizationsZh extends AppLocalizations {
   String get modelImportFailedSnack => '导入模型失败，请确认文件完整后重试';
 
   @override
-  String get modelUpdateRequiredNotice => '需更新 Bellbird 主程序后使用';
+  String get modelUpdateRequiredNotice => '需更新 bellbird 主程序后使用';
 
   @override
-  String get modelVersionUnknownNotice => '无法确认当前应用版本，请重新检测或升级 Bellbird 主程序';
+  String get modelVersionUnknownNotice => '无法确认当前应用版本，请重新检测或升级 bellbird 主程序';
 
   @override
   String get modelVersionRecheckBtn => '重新检测版本';
@@ -361,7 +361,7 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String chipUnsupportedGeneric(String chip) {
-    return 'Bellbird 当前仅支持具备原生 W4A16 加速的高通骁龙 NPU，暂不支持 $chip。已禁用下载，避免白耗 1.6 GB 流量与空间。';
+    return 'bellbird 当前仅支持具备原生 W4A16 加速的高通骁龙 NPU，暂不支持 $chip。已禁用下载，避免白耗 1.6 GB 流量与空间。';
   }
 
   @override
@@ -695,7 +695,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get systemTtsEnabledShort => '已设置';
 
   @override
-  String get systemTtsEnabledSemantics => '已将 Bellbird 设为手机朗读引擎';
+  String get systemTtsEnabledSemantics => '已将 bellbird 设为手机朗读引擎';
 
   @override
   String get setupPromptEnable => '设为手机朗读引擎';
@@ -755,7 +755,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get settingsGeneralSectionTitle => '通用与支持';
 
   @override
-  String get openAppInfoFallbackSnack => '无法打开，请在系统设置中查找 Bellbird 的应用信息';
+  String get openAppInfoFallbackSnack => '无法打开，请在系统设置中查找 bellbird 的应用信息';
 
   @override
   String get systemTtsEngineTitle => '手机朗读引擎';
@@ -767,10 +767,10 @@ class AppLocalizationsZh extends AppLocalizations {
   String get systemTtsRecheckAction => '重新检测';
 
   @override
-  String get systemTtsSubtitleEnabled => '当前使用 Bellbird';
+  String get systemTtsSubtitleEnabled => '当前使用 bellbird';
 
   @override
-  String get systemTtsSubtitleDisabled => '选择 Bellbird，在阅读应用中听书';
+  String get systemTtsSubtitleDisabled => '选择 bellbird，在阅读应用中听书';
 
   @override
   String get systemTtsSubtitleUnknown => '暂时无法确认系统使用的朗读引擎';
@@ -785,13 +785,13 @@ class AppLocalizationsZh extends AppLocalizations {
   String get batterySettingsTitle => '电池设置';
 
   @override
-  String get batterySettingsSubtitle => '检查 Bellbird 的后台耗电限制';
+  String get batterySettingsSubtitle => '检查 bellbird 的后台耗电限制';
 
   @override
   String get autoStartTitle => '后台自启动';
 
   @override
-  String get autoStartSubtitle => '允许阅读应用唤醒 Bellbird';
+  String get autoStartSubtitle => '允许阅读应用唤醒 bellbird';
 
   @override
   String get languageSectionTitle => '界面语言';
@@ -806,7 +806,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get guideTitleManual => '手动查找朗读设置';
 
   @override
-  String get guideTitleDefault => '让手机用 Bellbird 朗读';
+  String get guideTitleDefault => '让手机用 bellbird 朗读';
 
   @override
   String get guideSubtitleFailed => '可以按以下步骤手动设置，或重新尝试。';
@@ -830,7 +830,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get guideStepPreferredDesc => '在手机的「文字转语音」设置中查找';
 
   @override
-  String get guideStepSelectTitle => '选择 Bellbird';
+  String get guideStepSelectTitle => '选择 bellbird';
 
   @override
   String get guideStepSelectDesc => '按系统提示确认，返回这里查看结果';
@@ -1585,7 +1585,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioShareActionWav => '分享 .wav';
 
   @override
-  String get radioShareDecoderHint => '对方用 Bellbird 识图，即可在本机 NPU 离线还原此电台并重唱';
+  String get radioShareDecoderHint => '对方用 bellbird 识图，即可在本机 NPU 离线还原此电台并重唱';
 
   @override
   String get radioShareOverCapacityTitle => '词稿超出穿孔网罩容量';
@@ -1638,7 +1638,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioShareWavFailedSnack => '分享 .wav 音频失败';
 
   @override
-  String get radioImportFailedSnack => '未在该图片中识别到有效的 Bellbird 穿孔配方';
+  String get radioImportFailedSnack => '未在该图片中识别到有效的 bellbird 穿孔配方';
 
   @override
   String get radioImportQueueBusySnack => '导入队列繁忙，请稍后再试';

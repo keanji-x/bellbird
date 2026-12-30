@@ -451,7 +451,7 @@ void main() {
       bridge.destination = SettingsDestination.manual;
       await tester.tap(find.byKey(const Key('open_tts_settings_btn')));
       await tester.pumpAndSettle();
-      expect(find.text('Use Bellbird for system TTS'), findsOneWidget);
+      expect(find.text('Use bellbird for system TTS'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
       final launchBtn = find.byKey(const Key('launch_reading_settings'));
@@ -476,7 +476,7 @@ void main() {
       expect(find.text('Voice Settings'), findsOneWidget);
       expect(find.byKey(const Key('language_switcher')), findsOneWidget);
       expect(find.text('Expressive Prosody'), findsNothing);
-      expect(find.text('Bellbird $kBellbirdDisplayVersion'), findsOneWidget);
+      expect(find.text('bellbird $kBellbirdDisplayVersion'), findsOneWidget);
       expect(
         tester.getTopLeft(find.byKey(const Key('settings_models_row'))).dy,
         lessThan(tester.getTopLeft(find.text('System TTS Engine')).dy),
@@ -851,7 +851,7 @@ void main() {
       bridge.destination = SettingsDestination.manual;
       await tester.tap(find.byKey(const Key('open_tts_settings_btn')));
       await tester.pumpAndSettle();
-      expect(find.text('Usar Bellbird como TTS'), findsOneWidget);
+      expect(find.text('Usar bellbird como TTS'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
       final launchBtn = find.byKey(const Key('launch_reading_settings'));

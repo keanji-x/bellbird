@@ -215,8 +215,8 @@ function showGuidance(reason, chipInfo = null) {
       "No matching supported chipset",
     );
     bodyEl.textContent = tr(
-      "Bellbird 目前仅支持具备原生 W4A16 的高通骁龙 NPU，暂不提供 v69 或纯 CPU 通用包。可运行零权限检测工具导出硬件报告，帮助我们评估适配。",
-      "Bellbird currently supports Qualcomm Snapdragon NPUs with native W4A16 only (no v69 or pure-CPU build). Run the zero-permission detector to share a hardware report.",
+      "bellbird 目前仅支持具备原生 W4A16 的高通骁龙 NPU，暂不提供 v69 或纯 CPU 通用包。可运行零权限检测工具导出硬件报告，帮助我们评估适配。",
+      "bellbird currently supports Qualcomm Snapdragon NPUs with native W4A16 only (no v69 or pure-CPU build). Run the zero-permission detector to share a hardware report.",
     );
     scopeEl.textContent = supportedSummary();
     actionsEl.append(
@@ -238,7 +238,7 @@ function showGuidance(reason, chipInfo = null) {
 
 if (en) {
   document.documentElement.lang = "en";
-  document.title = "Bellbird · Installation guide";
+  document.title = "bellbird · Installation guide";
   toggle.lang = "zh-CN";
   toggle.setAttribute("aria-label", "切换到中文");
   toggle.querySelector(".nav-label").textContent = "简体中文";
@@ -247,16 +247,16 @@ if (en) {
   get("nav-listen").setAttribute("aria-label", "Listen");
   get("nav-listen").querySelector("span").textContent = "Listen";
   get("brand-link").href = "./index.html?lang=en";
-  document.querySelector("h1").textContent = "Install Bellbird";
+  document.querySelector("h1").textContent = "Install bellbird";
   document.querySelector("meta[name=description]").content =
-    "Download the single Android ARM64 Bellbird Core APK, check supported chipsets, and download .bbpack models in-app.";
+    "Download the single Android ARM64 bellbird Core APK, check supported chipsets, and download .bbpack models in-app.";
   get("step1-title").textContent = "Download Core APK";
-  get("step2-title").textContent = "Open Bellbird & download a model";
+  get("step2-title").textContent = "Open bellbird & download a model";
   get("step3-title").textContent = "Get started";
-  get("coreLabel").textContent = "Bellbird Android Core (1 APK)";
+  get("coreLabel").textContent = "bellbird Android Core (1 APK)";
   get("upgrade").querySelector("summary").textContent = "Before upgrading";
   get("warning").textContent =
-    "In-place downgrade may be unavailable. Open Bellbird after installing to download a matching model. ";
+    "In-place downgrade may be unavailable. Open bellbird after installing to download a matching model. ";
   get("notes").textContent = "Release notes ↗";
   get("boundary-note").textContent =
     "Supports Qualcomm Snapdragon flagships with native W4A16 (Snapdragon 8 Elite Gen 6 / 8 Elite Gen 5 / 8 Elite / 8 Gen 3 / 8 Gen 2). v69 (8+/8 Gen 1 and earlier) and pure-CPU builds are unsupported; Ming 3.0 has experimental LiteRT support on Dimensity and Tensor.";
@@ -266,7 +266,7 @@ if (en) {
   const bbpackDesc = get("bbpackDesc");
   bbpackDesc.replaceChildren(
     document.createTextNode(
-      "Bellbird detects your chipset automatically. On the full-screen model page, choose ",
+      "bellbird detects your chipset automatically. On the full-screen model page, choose ",
     ),
     Object.assign(document.createElement("strong"), {
       textContent: "ModelScope (CN)",
@@ -287,10 +287,10 @@ if (en) {
   const steps = document.querySelectorAll(".steps");
   steps[0].replaceChildren(
     Object.assign(document.createElement("strong"), {
-      textContent: "In Bellbird",
+      textContent: "In bellbird",
     }),
     document.createTextNode(
-      ", download a matching model. Open Infinity FM on supported devices for music. For reading, set Bellbird as your preferred Android TTS engine.",
+      ", download a matching model. Open Infinity FM on supported devices for music. For reading, set bellbird as your preferred Android TTS engine.",
     ),
   );
   steps[1].replaceChildren(

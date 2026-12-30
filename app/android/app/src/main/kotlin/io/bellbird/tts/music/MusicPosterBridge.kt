@@ -169,7 +169,7 @@ internal class MusicPosterBridge(
             val sendIntent = Intent(Intent.ACTION_SEND).apply {
                 type = "image/png"
                 putExtra(Intent.EXTRA_STREAM, uri)
-                clipData = ClipData.newUri(appContext.contentResolver, "Bellbird Radio Poster", uri)
+                clipData = ClipData.newUri(appContext.contentResolver, "bellbird Radio Poster", uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             val chooser = Intent.createChooser(sendIntent, null).apply {

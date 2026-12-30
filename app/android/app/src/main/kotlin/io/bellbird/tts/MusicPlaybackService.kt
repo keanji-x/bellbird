@@ -266,7 +266,7 @@ class MusicPlaybackService : Service() {
             promoteMinimal = {
                 val notification = Notification.Builder(this, CHANNEL_ID)
                     .setSmallIcon(R.drawable.ic_launcher_monochrome)
-                    .setContentTitle("Bellbird")
+                    .setContentTitle("bellbird")
                     .setOnlyAlertOnce(true)
                     .setVisibility(Notification.VISIBILITY_PUBLIC)
                     .build()
@@ -294,7 +294,7 @@ class MusicPlaybackService : Service() {
         val nm = getSystemService(NotificationManager::class.java) ?: return
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Bellbird Infinity FM",
+            "bellbird Infinity FM",
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
             setShowBadge(false)
