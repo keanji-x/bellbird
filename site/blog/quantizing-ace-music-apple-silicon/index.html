@@ -237,29 +237,58 @@
             class="table-wrap"
             tabindex="0"
             role="region"
-            aria-label="Per-module quantization recipe for ACE Music v1 Flash Slim v2 on Apple Silicon"
+            aria-label="Per-module quantization recipe and speed/energy impact for ACE Music v1 Flash Slim v2 on Apple Silicon"
           >
-            <table class="compare-table">
+            <table class="compare-table compare-table--3data">
               <thead>
                 <tr>
                   <th scope="col">Module (execution target)</th>
                   <th scope="col">Slim v2 format</th>
+                  <th scope="col">Speed / energy impact</th>
                   <th scope="col">Measured rationale</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
                   <th scope="row" class="change-cell">
-                    <code>music0..5</code> (6×4L LM) &amp;
+                    <code>music0..5</code> (6×4L LM) · ANE
+                  </th>
+                  <td data-label="Slim v2 format">
+                    <span class="metric-val"><code>LUT6_g32</code></span>
+                  </td>
+                  <td data-label="Speed / energy impact">
+                    <span class="metric-val"
+                      ><code>−22%</code> energy vs <code>group=16</code></span
+                    >
+                    <span class="metric-sub"
+                      >keeps <code>avg_commit</code> = <code>2.73</code> (vs
+                      <code>LUT4</code> <code>−15%</code> commit,
+                      <code>int4_block32</code> <code>391 ms</code> /
+                      <code>37.6 s</code> load)</span
+                    >
+                  </td>
+                  <td data-label="Measured rationale">
+                    Holds <code>cos</code> <code>0.991–0.997</code> across the
+                    LM/draft pair; avoids <code>LUT4</code> early cutoffs and
+                    low-frequency collapse
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row" class="change-cell">
                     <code>dspark_draft</code> (5L) · ANE
                   </th>
                   <td data-label="Slim v2 format">
                     <span class="metric-val"><code>LUT6_g32</code></span>
                   </td>
+                  <td data-label="Speed / energy impact">
+                    <span class="metric-val"><code>72.0 mJ</code></span>
+                    <span class="metric-sub"
+                      >beats <code>LUT4</code> (<code>80.0 mJ</code>)</span
+                    >
+                  </td>
                   <td data-label="Measured rationale">
-                    <code>group=32</code> cuts energy <code>22%</code> vs
-                    <code>group=16</code>; <code>cos 0.991–0.997</code>,
-                    preserves DSpark <code>avg_commit = 2.73</code>
+                    Avoids <code>LUT4</code> drop to <code>cos</code>
+                    <code>0.888</code> so speculative acceptance stays intact
                   </td>
                 </tr>
                 <tr>
@@ -268,6 +297,9 @@
                   </th>
                   <td data-label="Slim v2 format">
                     <span class="metric-val"><code>FP16</code></span>
+                  </td>
+                  <td data-label="Speed / energy impact">
+                    <span class="metric-val">Unchanged (<code>FP16</code>)</span>
                   </td>
                   <td data-label="Measured rationale">
                     Small KV-projection graph; kept in <code>FP16</code> where
@@ -279,8 +311,13 @@
                     <code>head_raw</code> · ANE
                   </th>
                   <td data-label="Slim v2 format">
-                    <span class="metric-val"><code>W8</code> (<code>INT8</code>)</span>
+                    <span class="metric-val"
+                      ><code>W8</code> (<code>INT8</code>)</span
+                    >
                     <span class="metric-sub"><code>67.18 MB</code></span>
+                  </td>
+                  <td data-label="Speed / energy impact">
+                    <span class="metric-val">Unchanged (<code>W8</code>)</span>
                   </td>
                   <td data-label="Measured rationale">
                     Compact 8-bit vocabulary projection paired with the
@@ -292,21 +329,40 @@
                     <code>dit0_a..dit2_b</code> (6×4L DiT) · ANE
                   </th>
                   <td data-label="Slim v2 format">
-                    <span class="metric-val"><code>BF16 → LUT6_g32</code></span>
+                    <span class="metric-val"
+                      ><code>BF16 → LUT6_g32</code></span
+                    >
                     <span class="metric-sub">Gen-1: <code>INT8_ch</code></span>
+                  </td>
+                  <td data-label="Speed / energy impact">
+                    <span class="metric-val"
+                      ><code>+84 ms</code> (<code>+1.3%</code>) isolated
+                      <code>25 s</code> warm flow vs <code>INT8_ch</code></span
+                    >
+                    <span class="metric-sub"
+                      >warm load <code>92.2</code> vs <code>109.0 ms</code>
+                      (<code>96.10%–96.22%</code> ANE)</span
+                    >
                   </td>
                   <td data-label="Measured rationale">
                     Palettized directly from BF16 source; holds
-                    <code>28.23 dB</code> latents
+                    <code>28.23 dB</code> latents (<code>cos</code>
+                    <code>0.9992</code>)
                   </td>
                 </tr>
                 <tr>
                   <th scope="row" class="change-cell">
-                    24L text towers (<code>prompt</code> / <code>lyrics</code>) ·
-                    Rust CPU
+                    24L text towers (<code>prompt</code> / <code>lyrics</code>)
+                    · Rust CPU
                   </th>
                   <td data-label="Slim v2 format">
                     <span class="metric-val"><code>Q4_0G32</code></span>
+                  </td>
+                  <td data-label="Speed / energy impact">
+                    <span class="metric-val"
+                      ><code>+0.39 s</code> once-per-track encoding</span
+                    >
+                    <span class="metric-sub"><code>−476.00 MiB</code></span>
                   </td>
                   <td data-label="Measured rationale">
                     Run once per track; holds <code>32.47 dB</code> latents and
@@ -320,6 +376,10 @@
                   <td data-label="Slim v2 format">
                     <span class="metric-val"><code>Q4_0G32</code></span>
                   </td>
+                  <td data-label="Speed / energy impact">
+                    <span class="metric-val">Zero-copy lookup</span>
+                    <span class="metric-sub"><code>−484.76 MiB</code></span>
+                  </td>
                   <td data-label="Measured rationale">
                     CPU lookup tables; <code>84/84</code> greedy LM steps exact
                     match
@@ -331,6 +391,14 @@
                   </th>
                   <td data-label="Slim v2 format">
                     <span class="metric-val">Pure <code>FP16</code></span>
+                  </td>
+                  <td data-label="Speed / energy impact">
+                    <span class="metric-val"
+                      ><code>+6.4%</code> faster than monolithic on M3 Pro</span
+                    >
+                    <span class="metric-sub"
+                      ><code>1.75 GiB</code> warm peak on 8 GB M1</span
+                    >
                   </td>
                   <td data-label="Measured rationale">
                     8 GB OOM was activation-bound, not weight-bound; two-shard
@@ -344,7 +412,8 @@
           <figcaption>
             Slim v2 (<code>ace-coreml-v2</code>) mixed-precision recipe: 4-bit
             on CPU text stages, 6-bit/8-bit on ANE backbones, and pure
-            <code>FP16</code> on the activation-bound vocoder.
+            <code>FP16</code> on the activation-bound vocoder, paired with each
+            module’s measured latency or energy impact.
           </figcaption>
         </figure>
 
