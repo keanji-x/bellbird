@@ -152,13 +152,14 @@ impl SynthesisWindow {
     };
 
     /// Compact linguistic window (e.g. Ming 0.5B): Chunk 0 target `14`, packs `18..=34` units,
-    /// max `48` units and `72` raw chars.
+    /// max `48` units and `180` raw chars (CJK stays capped at `48` chars via `max_units`, while
+    /// English/Latin gets full `~26–30`-word sentence headroom without mid-phrase cuts).
     pub const COMPACT: Self = Self {
         first_target: 14,
         pack_min: 18,
         pack_soft_max: 34,
         max_units: 48,
-        max_chars: 72,
+        max_chars: 180,
         weight: WeightMode::Linguistic,
     };
 }

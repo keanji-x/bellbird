@@ -574,13 +574,28 @@ fn compact_window_preserves_whole_sentences_balanced_splits_and_no_synthetic_cla
     assert_eq!(enum_parts[0].spoken, format!("{}、", "甲".repeat(28)));
     assert_eq!(enum_parts[0].break_after, BreakKind::Clause);
 
-    // 4. English sentences stay intact under linguistic weighting (instead of chopping every 4-5 words).
+    // 4. English sentences stay intact under linguistic weighting up to 48 units / 180 raw chars
+    //    (avoiding mid-phrase chops on normal 14-25 word sentences), while genuinely long
+    //    multi-clause sentences split cleanly at comma boundaries and raw chars remain capped <= 180.
     let en_sentence = "The quiet river curved slowly past the old stone bridge in the morning light.";
     assert!(en_sentence.len() > 72);
-    let en_long_split = split_with_ranges_budget(en_sentence, compact);
+    let en_intact = split_with_ranges_budget(en_sentence, compact);
+    assert_eq!(en_intact.len(), 1);
+    assert_eq!(en_intact[0].spoken, en_sentence);
+    assert!(plan_alignment_for_spoken_with_budget(en_sentence, 0, false, compact).reliable);
+
+    let en_long_clause = "Right now, every single layer of this transformer language model, its flow matching diffusion network, and the 44 kilohertz audio decoder is executing directly on the Apple Neural Engine, with zero cloud calls and zero GPU usage.";
+    assert!(en_long_clause.len() > 180);
+    let en_long_split = split_with_ranges_budget(en_long_clause, compact);
     assert_eq!(en_long_split.len(), 2);
     assert_eq!(en_long_split[0].break_after, BreakKind::Clause);
-    assert!(plan_alignment_for_spoken_with_budget(en_sentence, 0, false, compact).reliable);
+    assert!(
+        en_long_split[0].spoken.ends_with(','),
+        "long English sentence should split on a comma, got {:?}",
+        en_long_split[0].spoken
+    );
+    assert!(en_long_split.iter().all(|c| c.spoken.chars().count() <= 180));
+    assert!(plan_alignment_for_spoken_with_budget(en_long_clause, 0, false, compact).reliable);
 
     let en_fit = "She walked slowly through the quiet garden after the rain.";
     let en_fit_parts = split_with_ranges_budget(en_fit, compact);
@@ -634,7 +649,7 @@ fn compact_window_preserves_whole_sentences_balanced_splits_and_no_synthetic_cla
     let w = SynthesisWindow::COMPACT;
     assert_eq!(
         (w.first_target(), w.pack_min(), w.pack_soft_max(), w.max_units(), w.max_chars(), w.weight()),
-        (14, 18, 34, 48, 72, WeightMode::Linguistic)
+        (14, 18, 34, 48, 180, WeightMode::Linguistic)
     );
 }
 

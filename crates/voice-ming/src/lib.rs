@@ -187,8 +187,9 @@ impl AcousticStep {
 }
 
 /// Compact linguistic reading budget for Ming 0.5B dense acoustic recurrence:
-/// preserves whole natural sentences up to 48 linguistic units (72 raw chars for NPU prefill
-/// `S=128`), packing short sentences only when the entire next sentence fits `<= 34` units.
+/// preserves whole natural sentences up to 48 linguistic units (180 raw chars, keeping CJK
+/// capped at 48 chars while giving English full sentence headroom within decode KV capacity),
+/// packing short sentences only when the entire next sentence fits `<= 34` units.
 pub const READING_BUDGET: voice_models::text_frontend::ChunkBudget =
     voice_models::text_frontend::ChunkBudget::Window(
         voice_models::text_frontend::SynthesisWindow::COMPACT,
