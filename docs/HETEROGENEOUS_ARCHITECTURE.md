@@ -1,60 +1,60 @@
-# Bellbird 端侧异构推理架构设计文档（ABI v3）
+# Bellbird On-Device Heterogeneous Inference Architecture (ABI v3) <a name="bellbird-&#x7AEF;&#x4FA7;&#x5F02;&#x6784;&#x63A8;&#x7406;&#x67B6;&#x6784;&#x8BBE;&#x8BA1;&#x6587;&#x6863;abi-v3"></a>
 
-> **当前主线基线**：`main`（已落地 `voice_accel_plugin.h` ABI v3、封闭式 `ExecutionProfile::{CpuOnly, HybridAccel, FullAccel}`、`PatchDiffusionSolver` / `PatchEncoder` / `LmBackboneAccel` / `LmBackboneSession` Stage Trait、Rust 侧统一 CFM 扩散循环，以及可选 INT8 `Code2Wav` / `AudioVAE` 回退）
-> **实证基础**：红米 K60（`SM8475` / Hexagon `v69`）与小米 15（`SM8750` / Hexagon `v79`）真机 CPU / Vulkan / QNN HTP 实测（见 Track Report 第 24、32、33、36、38–41、61–67、76–84 节）
-> **设计目标**：在不破坏 `~1.7 MB` 极简纯 CPU 核心与冻结 `voice-contract` 6-API 的前提下，以**最小复杂度**打开 **CPU + NPU（5×–10× 速度、超低功耗息屏听书）** 演进空间。
-
----
-
-## 1. 一句话看懂：为什么这套异构架构「其实不复杂」
-
-很多端侧异构框架（如把 ORT、GGML、MNN、QNN 硬揉进一个壳）之所以失控，是因为试图做**通用图编译器**或**算子级（Op-by-Op）自动切图**。
-
-Bellbird 的业务极其聚焦——离线长听 TTS。我们在 `main` 里其实已经写出了最正确的种子：[decoder.rs](../crates/voice-runtime/src/decoder.rs) 的 `StreamingDecoder<I>` 工厂模式。
-
-本设计只是把这一种模式干净地往前推一步，**整个异构底座只有 3 个小构件**：
-
-1. **粗粒度 Stage Trait**：已有的 `StreamingDecoder<I>` + `crates/voice-runtime/src/accel/`（`CompiledSubgraph` / `AccelBackend`）以及模型侧 `PatchDiffusionSolver` / `PatchEncoder` / `LmBackboneAccel` / `LmBackboneSession`（代表整块扩散求解、特征编码或 LM 分片，而不是单个矩阵乘；Sway / CFG-Zero* / Euler 扩散数学统一由 Rust 持有，插件只做纯单步静态张量图执行）；
-2. **加载前封闭式档位决议 `ExecutionProfile`**：在 `Engine::load` 之前决定每个 Stage 跑 CPU 还是外置加速器（`CpuOnly` | `HybridAccel(AccelTarget)` | `FullAccel(AccelTarget)`），并让 CPU **跳过**已划归加速器子图的权重绑定（仅保留轻量词表嵌入 `base_lm.embed_tokens` 与标量胶水层，避免重复常驻大权重页）；
-3. **6 函数纯 C-ABI 动态插件接口（`crates/voice-hal/include/voice_accel_plugin.h` ABI v3）**：通过 `dlopen` 按需加载独立 `.so`（如 `libvoice_plugin_qnn.so`），核心 `libvoice_engine.so` 永远保持零厂商 SDK 依赖、100% 纯 CPU 兜底。
+> **Current mainline baseline**: `main` (`voice_accel_plugin.h` ABI v3, closed `ExecutionProfile::{CpuOnly, HybridAccel, FullAccel}`, `PatchDiffusionSolver` / `PatchEncoder` / `LmBackboneAccel` / `LmBackboneSession` stage traits, Rust-owned unified CFM diffusion loop, and optional INT8 `Code2Wav` / `AudioVAE` fallback)
+> **Empirical basis**: Real-device CPU / Vulkan / QNN HTP measurements on Redmi K60 (`SM8475` / Hexagon `v69`) and Xiaomi 15 (`SM8750` / Hexagon `v79`) (see Track Report §§24, 32, 33, 36, 38–41, 61–67, 76–84)
+> **Design goal**: Unlock **CPU + NPU (`5×–10×` speedup, ultra-low-power screen-off audiobook listening)** with **minimum complexity**, without breaking the `~1.7 MB` minimal CPU-only core or the frozen 6-API `voice-contract`.
 
 ---
 
-## 2. 为什么必须走「Stage 级异构」（真实硅片证据）
+## 1. The Short Version: Why This Heterogeneous Architecture Isn't Actually Complicated <a name="1-&#x4E00;&#x53E5;&#x8BDD;&#x770B;&#x61C2;&#x4E3A;&#x4EC0;&#x4E48;&#x8FD9;&#x5957;&#x5F02;&#x6784;&#x67B6;&#x6784;&#x5176;&#x5B9E;&#x4E0D;&#x590D;&#x6742;"></a>
 
-在红米 K60（2022 年骁龙 8+ Gen 1 / Hexagon `v69`，拔电息屏）与小米 15（骁龙 8 Elite）上，我们用 `VoxCPM2`（2.0B，48 kHz）已经测出了决定架构边界的三条硬物理事实：
+Many on-device heterogeneous frameworks (jamming ORT, GGML, MNN, and QNN into one shell) spiral out of control because they try to build a **general-purpose graph compiler** or **op-by-op automatic partitioning**.
 
-| 事实 | 真机实测数据 | 架构推论 |
+Bellbird's workload is laser-focused—offline long-form TTS. We already planted the right seed on `main`: the `StreamingDecoder<I>` factory pattern in [decoder.rs](../crates/voice-runtime/src/decoder.rs).
+
+This design simply pushes that one pattern one clean step forward. **The entire heterogeneous foundation consists of just 3 small building blocks**:
+
+1. **Coarse-grained Stage traits**: Existing `StreamingDecoder<I>` + `crates/voice-runtime/src/accel/` (`CompiledSubgraph` / `AccelBackend`), plus model-side `PatchDiffusionSolver` / `PatchEncoder` / `LmBackboneAccel` / `LmBackboneSession` (representing an entire diffusion solve, feature encoder, or LM shard—never an individual matmul; Rust exclusively owns Sway / CFG-Zero* / Euler diffusion math, while plugins only execute pure single-step static tensor graphs);
+2. **Pre-load closed profile resolution `ExecutionProfile`**: Before `Engine::load`, decide whether each Stage runs on CPU or an external accelerator (`CpuOnly` | `HybridAccel(AccelTarget)` | `FullAccel(AccelTarget)`), and have the CPU **skip** binding weights assigned to accelerator subgraphs (retaining only the lightweight embedding table `base_lm.embed_tokens` and scalar glue layers so large weight pages are never duplicated in RAM);
+3. **6-function pure C-ABI dynamic plugin interface (`crates/voice-hal/include/voice_accel_plugin.h` ABI v3)**: Lazily `dlopen` standalone `.so` libraries (e.g., `libvoice_plugin_qnn.so`), keeping the core `libvoice_engine.so` forever free of vendor SDK dependencies with 100% pure-CPU fallback.
+
+---
+
+## 2. Why Stage-Level Heterogeneity Is Mandatory (Real Silicon Evidence) <a name="2-&#x4E3A;&#x4EC0;&#x4E48;&#x5FC5;&#x987B;&#x8D70;stage-&#x7EA7;&#x5F02;&#x6784;&#x771F;&#x5B9E;&#x7845;&#x7247;&#x8BC1;&#x636E;"></a>
+
+On Redmi K60 (2022 Snapdragon 8+ Gen 1 / Hexagon `v69`, unplugged screen-off) and Xiaomi 15 (Snapdragon 8 Elite), running `VoxCPM2` (2.0B, 48 kHz) revealed three hard physical facts that define the architecture boundary:
+
+| Fact | Real-device measurement | Architectural implication |
 | :--- | :--- | :--- |
-| **1. `LocDiT` 占绝对大头，且 100% 静态无状态** | 小米 15 占生成时间 `80.5%`（`156.4 ms/patch`）；红米 K60 占 `~77%`（`~305 ms/patch`）；输入永远固定 `[m, 1024]`、无动态 KV Cache | 它是 NPU 接管的**第一优先级 Stage**，不需要在 NPU 上折腾变长 KV Cache |
-| **2. 粗粒度跨界 I/O 极低，算子级跨界必死** | ABI v3 由 Rust 持有扩散循环、每步调用一次静态子图：`LocDiT B=1` 单步 float32 描述符 I/O 为 `x_in(1 KiB) + mu_in(8 KiB) + cond_in(1 KiB) + sin_t(4 KiB) + sin_dt(4 KiB) + vel_out(2 KiB) ≈ 20 KiB/步`（5 步整块约 `100 KiB`），相对单步 `200+ MB` 权重流可忽略；单次 FastRPC 延迟 ~0.5–1 ms | 必须以**整张子图单步前向**作为插件边界，绝不做逐层/逐算子跨界 |
-| **3. HTP 算力/带宽形态随代际与精度分化，`batch >= 1` 按代际按需释放吞吐乘数** | **代理外推 vs 真实权重实测需严格区分**：红米 K60 Hexagon `v69` 随机权重 `W8A8` 代理图单步 ×5 粗估（Report §39/§43）为 `B=1` `43–49 ms/patch`、`B=4` 均摊 `27.6–29.9 ms/patch`（总吞吐约 `1.64×`）；**真实权重保音质 `W8A16` 实测**（Report §47/§61）中，K60 `v69` 6 步 `B=1` `sustained` **`79.6 ms/patch`**、`balanced` **`114.7 ms/patch`**（端到端 `2.37–2.92 RTF`），且 `v69` `W8A16` 在 `B=1` 已撞算力墙（`B=4` 均摊 `81.0 ms/patch`，零摊薄）；而小米 15 `v79` 真实权重 `W8A16` 6 步实测 `B=1` `sustained` **`32.6 ms/patch`**、`balanced` **`47.4 ms/patch`**（端到端 `0.47 RTF`），`Hybrid B=4` 进一步降至 `22.4–25.6 ms/patch`（端到端 `0.35–0.38 RTF`，Report §62/§80） | 接口原生支持 **`batch >= 1`**，按代际与精度特性决定走 `B=1` 或 `Hybrid B=4` |
+| **1. `LocDiT` dominates runtime and is 100% static & stateless** | Xiaomi 15: `80.5%` of generation time (`156.4 ms/patch`); Redmi K60: `~77%` (`~305 ms/patch`); fixed `[m, 1024]` inputs, no dynamic KV cache | First-priority Stage for NPU offload—no variable-length KV cache wrestling on NPU |
+| **2. Coarse-grained boundary I/O is tiny; op-level crossing is fatal** | In ABI v3, Rust owns the diffusion loop and calls a static subgraph once per step: `LocDiT B=1` single-step float32 descriptor I/O is `x_in(1 KiB) + mu_in(8 KiB) + cond_in(1 KiB) + sin_t(4 KiB) + sin_dt(4 KiB) + vel_out(2 KiB) ≈ 20 KiB/step` (`~100 KiB` for a 5-step patch), negligible next to `200+ MB` weight streaming; single FastRPC round-trip is ~0.5–1 ms | Plugin boundary must be a **whole-subgraph single-step forward pass**, never per-layer or per-op |
+| **3. HTP compute/bandwidth profile diverges by generation & precision; `batch >= 1` unlocks throughput multipliers where applicable** | **Proxy extrapolation vs real weights must be strictly separated**: On Redmi K60 Hexagon `v69`, random-weight `W8A8` proxy single-step ×5 rough estimates (Report §39/§43) gave `B=1` `43–49 ms/patch` and `B=4` amortized `27.6–29.9 ms/patch` (`~1.64×` total throughput); in **real-weight audio-preserving `W8A16` measurements** (Report §47/§61), K60 `v69` 6-step `B=1` measured **`79.6 ms/patch`** `sustained` and **`114.7 ms/patch`** `balanced` (end-to-end `2.37–2.92 RTF`), and `v69` `W8A16` is already compute-bound at `B=1` (`B=4` amortized `81.0 ms/patch`, zero gain); whereas Xiaomi 15 `v79` real-weight `W8A16` 6-step measured `B=1` **`32.6 ms/patch`** `sustained` and **`47.4 ms/patch`** `balanced` (end-to-end `0.47 RTF`), and `Hybrid B=4` drops further to `22.4–25.6 ms/patch` (end-to-end `0.35–0.38 RTF`, Report §62/§80) | Interface natively supports **`batch >= 1`**, selecting `B=1` or `Hybrid B=4` based on silicon generation and precision traits |
 
 ---
 
-## 3. 总体分层与数据流
+## 3. Overall Layering & Data Flow <a name="3-&#x603B;&#x4F53;&#x5206;&#x5C42;&#x4E0E;&#x6570;&#x636E;&#x6D41;"></a>
 
 ```mermaid
 flowchart TB
     App["Android App / TextToSpeechService / CLI"]
-    Contract["crates/voice-contract (冻结 6-API C-ABI, 0 改动)"]
-    Service["crates/voice-service (单例 / 并发准入 / 温控 / 插件目录配置)"]
+    Contract["crates/voice-contract (frozen 6-API C-ABI, 0 changes)"]
+    Service["crates/voice-service (singleton / admission / thermals / plugin dir config)"]
 
-    subgraph Models["13-crate 分层 (见 crates/README.md)"]
+    subgraph Models["13-crate layering (see crates/README.md)"]
         Runtime["voice-runtime (ExecutionProfile / AccelBackend / observation)"]
         ModelCrates["voice-voxcpm · voice-ming · voice-ace"]
         Shared["voice-models · voice-tokenizer · voice-nn · voice-dsp"]
     end
 
-    subgraph HAL["crates/voice-hal (~1.7 MB 核心内置)"]
-        Topo["runtime/topology.rs (CPU 拓扑 + NpuCapability / soc_registry)"]
-        PAbi["abi/plugin_abi.rs (6 函数 C-ABI v3 + dlopen 懒加载器)"]
-        CPU["cpu/ (KleidiAI Q4/Q8 + W8A8 i8mm + RepackCache v3, 100% 内置兜底)"]
+    subgraph HAL["crates/voice-hal (~1.7 MB core built-in)"]
+        Topo["runtime/topology.rs (CPU topology + NpuCapability / soc_registry)"]
+        PAbi["abi/plugin_abi.rs (6-function C-ABI v3 + lazy dlopen loader)"]
+        CPU["cpu/ (KleidiAI Q4/Q8 + W8A8 i8mm + RepackCache v3, 100% built-in fallback)"]
     end
 
-    subgraph Plugins["可选独立插件 .so (不编进 libvoice_engine.so)"]
-        QNN["libvoice_plugin_qnn.so (高通 QNN HTP v69/v73/v75/v79/v81/v85 · src/ 4 模式执行器 + cache_identity.h)"]
-        LiteRT["libvoice_plugin_litert.so (plugins/voice-plugin-litert · litert:npu 试验性) / 未来可扩展: CoreML / Vulkan"]
+    subgraph Plugins["Optional standalone plugin .so (not linked into libvoice_engine.so)"]
+        QNN["libvoice_plugin_qnn.so (Qualcomm QNN HTP v69/v73/v75/v79/v81/v85 · src/ 4-mode executors + cache_identity.h)"]
+        LiteRT["libvoice_plugin_litert.so (plugins/voice-plugin-litert · litert:npu experimental) / Future: CoreML / Vulkan"]
     end
 
     App --> Contract --> Service --> ModelCrates
@@ -63,40 +63,40 @@ flowchart TB
     Runtime --> Topo
     Runtime --> PAbi
     Runtime --> CPU
-    Runtime -. "命中时走插件" .-> PAbi
+    Runtime -. "plugin hit" .-> PAbi
     PAbi -. "dlopen" .-> QNN
     PAbi -. "dlopen" .-> LiteRT
 ```
 
-### 运行时单块错峰时序（消灭 LPDDR5 总线争抢）
+### Runtime Per-Patch Staggered Timeline (Eliminating LPDDR5 Bus Contention) <a name="&#x8FD0;&#x884C;&#x65F6;&#x5355;&#x5757;&#x9519;&#x5CF0;&#x65F6;&#x5E8F;&#x6D88;&#x706D;-lpddr5-&#x603B;&#x7EBF;&#x4E89;&#x62A2;"></a>
 
 ```mermaid
 sequenceDiagram
-    participant CPU_AR as CPU 大核 (词表嵌入 / 标量胶水; Hybrid 模式另含 LM)
-    participant HTP as Hexagon HTP NPU (LocDiT / LocEnc / 可选 LM 静态图)
-    participant CPU_VAE as CPU 声码器线程 (AudioVAE INT8)
+    participant CPU_AR as CPU big cores (embed_tokens / scalar glue, plus LM in Hybrid mode)
+    participant HTP as Hexagon HTP NPU (LocDiT / LocEnc / optional LM static graphs)
+    participant CPU_VAE as CPU vocoder thread (AudioVAE INT8)
 
-    Note over CPU_AR,HTP: Patch i 开始（Rust 持有 Sway / CFG-Zero* / Euler 循环，插件仅执行单步静态张量图）
-    CPU_AR->>CPU_AR: base_lm + res_lm 生成 mu (8 KiB)（FullAccel 模式下 LM 分片同驻 HTP）
-    CPU_AR->>HTP: solve_patches -> 逐扩散步调用 voice_accel_run_v3 (~20 KiB/步 float32 描述符)
-    par HTP 执行 5 次有效 LocDiT 步（6 步整块求解合计 ~32ms XM15 v79 / ~79ms K60 v69）
-        HTP->>HTP: 纯单步静态图执行，返回 vel_out (2 KiB)
-    and CPU 轻量重叠解码上一块 (~25 MB 小权重)
-        CPU_VAE->>CPU_VAE: AudioVAE INT8 解码 Patch i-1 -> PCM
+    Note over CPU_AR,HTP: Patch i starts (Rust owns Sway / CFG-Zero* / Euler loop, plugin runs single-step static tensor graph only)
+    CPU_AR->>CPU_AR: base_lm + res_lm emit mu (8 KiB) (LM shards stay on HTP in FullAccel mode)
+    CPU_AR->>HTP: solve_patches -> per-step voice_accel_run_v3 (~20 KiB/step float32 descriptors)
+    par HTP runs 5 effective LocDiT steps (6-step solve ~32ms XM15 v79 / ~79ms K60 v69)
+        HTP->>HTP: Pure single-step static graph exec, returns vel_out (2 KiB)
+    and CPU lightly overlaps decoding the previous patch (~25 MB small weights)
+        CPU_VAE->>CPU_VAE: AudioVAE INT8 decodes Patch i-1 -> PCM
     end
-    HTP-->>CPU_AR: Rust 完成 CFG-Zero* Euler 更新得到 pred_feat (1 KiB)
-    CPU_AR->>CPU_AR: LocEnc (CPU 或 HTP) 编码 pred_feat -> 推进下一步
+    HTP-->>CPU_AR: Rust completes CFG-Zero* Euler update to yield pred_feat (1 KiB)
+    CPU_AR->>CPU_AR: LocEnc (CPU or HTP) encodes pred_feat -> advance to next step
 ```
 
 ---
 
-## 4. 精确接口设计（极简、可落地、留活口）
+## 4. Exact Interface Design (Minimal, Shippable, Extensible) <a name="4-&#x7CBE;&#x786E;&#x63A5;&#x53E3;&#x8BBE;&#x8BA1;&#x6781;&#x7B80;&#x53EF;&#x843D;&#x5730;&#x7559;&#x6D3B;&#x53E3;"></a>
 
-设计哲学：**对安全与资源做硬约束，对落点、步数、批大小、内存句柄与厂商 SDK 留活口。**
+Design philosophy: **Hard constraints on safety and resources; open hooks for placement, step count, batch size, memory handles, and vendor SDKs.**
 
-### 4.1 `crates/voice-hal/src/runtime/topology.rs`：只读硬件探针 `NpuCapability`
+### 4.1 `crates/voice-hal/src/runtime/topology.rs`: Read-Only Hardware Probe `NpuCapability` <a name="41-cratesvoice-halsrcruntimetopologyrs&#x53EA;&#x8BFB;&#x786C;&#x4EF6;&#x63A2;&#x9488;-npucapability"></a>
 
-不引入任何第三方库，仅用标准 Linux/Android 文件、`soc_registry.toml` 权威映射与系统属性只读探测：
+Introduces zero third-party dependencies, probing read-only using standard Linux/Android files, authoritative `soc_registry.toml` mappings, and system properties:
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -109,73 +109,73 @@ pub enum NpuVendor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NpuCapability {
     pub vendor: NpuVendor,
-    pub fast_rpc_accessible: bool, // /dev/adsprpc-smd 或 /dev/fastrpc-cdsp* 与 libcdsprpc.so 可读
+    pub fast_rpc_accessible: bool, // /dev/adsprpc-smd or /dev/fastrpc-cdsp* and libcdsprpc.so readable
     pub auth_policy: crate::soc_registry::AccelAuthPolicy, // Denied | Authoritative | AllowSelfProbe
 }
 ```
 
-### 4.2 `crates/voice-runtime/src/accel/mod.rs`：意图级 `PatchDiffusionSolver` Trait
+### 4.2 `crates/voice-runtime/src/accel/mod.rs`: Intent-Level `PatchDiffusionSolver` Trait <a name="42-cratesvoice-runtimesrcaccelmodrs&#x610F;&#x56FE;&#x7EA7;-patchdiffusionsolver-trait"></a>
 
-**关键设计点**：
-- 上层模型仅调用整块求解意图 `solve_patches`（支持 `batch >= 1`、`steps`、未来 1–2 步 MeanFlow/CFG 蒸馏零改动）；
-- 扩散调度数学（Sway 时间表、`CFG-Zero*` 缩放、Euler 积分）**全部由 Rust 持有**（见 `PluginLocDiTSolver`），C++ 插件仅作为纯单步静态张量图执行器，彻底杜绝 Rust/C++ 双写数学漂移；
-- 统一使用安全的宿主 `&[f32]` / `&mut [f32]` 切片传参（经 `TensorIn` / `TensorOut` 边界长度校验），不保留无调用方的空设备句柄枚举；
-- 暴露 `PerfHint`，由 `runtime/thermal.rs` 的 `ThermalLevel`（`Moderate+` 自动降为 `Eco`）与 `AccelOffloadConfig::initial_perf_hint`（搭配类型化 `AccelPolicy`，见 `docs/CONFIG_ARCHITECTURE.md`）驱动（不按播放缓冲水位动态切档）。
+**Key design points**:
+- Upper-level models call only the whole-patch solve intent `solve_patches` (supporting `batch >= 1`, `steps`, and future 1–2 step MeanFlow/CFG distillation with zero changes);
+- Diffusion schedule math (Sway schedule, `CFG-Zero*` scaling, Euler integration) is **owned exclusively by Rust** (see `PluginLocDiTSolver`); C++ plugins act strictly as pure single-step static tensor graph executors, eliminating Rust/C++ math drift;
+- Passes data exclusively via safe host `&[f32]` / `&mut [f32]` slices (length-validated at the `TensorIn` / `TensorOut` boundary), keeping no unused empty device-handle enums;
+- Exposes `PerfHint`, driven by `runtime/thermal.rs`'s `ThermalLevel` (`Moderate+` automatically drops to `Eco`) and `AccelOffloadConfig::initial_perf_hint` (paired with typed `AccelPolicy`; see `docs/CONFIG_ARCHITECTURE.md`)—never switching dynamically by playback buffer watermark.
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PerfHint {
-    Burst,      // 首包 TTFA 突发
+    Burst,      // First-packet TTFA burst
     #[default]
-    Sustained,  // 常规连续合成
-    Balanced,   // 息屏巡航（低抖动、低功耗）
-    Eco,        // 温控 Moderate+ 主动降功耗
+    Sustained,  // Steady continuous synthesis
+    Balanced,   // Screen-off cruise (low jitter, low power)
+    Eco,        // Active throttle on ThermalLevel Moderate+
 }
 
 pub struct PatchSolveInput<'a> {
-    pub batch_size: usize,         // 1 (首句秒开) 或 2..4 (听书跨句合批)
+    pub batch_size: usize,         // 1 (instant first sentence) or 2..4 (cross-sentence batching for audiobooks)
     pub patch_size: usize,
     pub feat_dim: usize,
     pub mu: &'a [f32],             // [B, mu_dim]
     pub prefix_cond: &'a [f32],    // [B, P, D]
-    pub init_noise: &'a [f32],     // [B, P, D] (由宿主按 seed 确定性生成，保证跨后端可复现)
-    pub steps: usize,              // e.g. 6 (未来蒸馏模型可为 1 或 2)
+    pub init_noise: &'a [f32],     // [B, P, D] (deterministically generated on host from seed for cross-backend reproducibility)
+    pub steps: usize,              // e.g. 6 (1 or 2 for future distilled models)
     pub cfg_scale: f32,
     pub use_cfg_zero_star: bool,
     pub perf_hint: PerfHint,
 }
 
-/// 与 StreamingDecoder<I> 完全对称的粗粒度静态子图契约。
+/// Coarse-grained static subgraph contract symmetric with StreamingDecoder<I>.
 pub trait PatchDiffusionSolver: Send + Sync {
     fn backend_name(&self) -> &str;        // "cpu" | "qnn-htp-v79" | ...
-    fn supported_batches(&self) -> &[usize]; // e.g. &[1] 或 &[1, 4]
+    fn supported_batches(&self) -> &[usize]; // e.g. &[1] or &[1, 4]
     fn solve_patches(
         &self,
         input: &PatchSolveInput<'_>,
-        out_patches: &mut [f32],   // [B, P, D]，返回前设备计算必须完结
-        pool: &ClusterThreadPool,  // 仅 CPU 实现使用；NPU 实现忽略
+        out_patches: &mut [f32],   // [B, P, D]; device compute must finish before returning
+        pool: &ClusterThreadPool,  // Used only by CPU impl; ignored by NPU impls
         cancel: &CancelToken,
     ) -> Result<(), TtsError>;
 }
 ```
 
-> **为什么把 `init_noise` 放在宿主生成？**
-> 这样 CPU 与 HTP 在同一 `seed` 下输入**完全一致的初始高斯噪声**，才能在真机做严格的 **CPU vs HTP 逐样本 `SNR` & 盲听对照**（避免噪声 RNG 差异掩盖量化误差，吸取 Report 第 33 节的经验！）。
+> **Why generate `init_noise` on the host?**
+> That way CPU and HTP receive the **exact same initial Gaussian noise** for a given `seed`, enabling strict **per-sample CPU vs HTP `SNR` and blind listening comparisons** on real devices (so RNG drift never masks quantization error—a lesson from Report §33!).
 
-### 4.3 `crates/voice-runtime/src/accel/mod.rs`：封闭式执行档位（消灭笛卡尔组合爆炸） & 单份权重驻留
+### 4.3 `crates/voice-runtime/src/accel/mod.rs`: Closed Execution Profiles (No Cartesian Explosion) & Single-Copy Weight Residency <a name="43-cratesvoice-runtimesrcaccelmodrs&#x5C01;&#x95ED;&#x5F0F;&#x6267;&#x884C;&#x6863;&#x4F4D;&#x6D88;&#x706D;&#x7B1B;&#x5361;&#x5C14;&#x7EC4;&#x5408;&#x7206;&#x70B8;--&#x5355;&#x4EFD;&#x6743;&#x91CD;&#x9A7B;&#x7559;"></a>
 
-> **反组合爆炸原则（用户评审拍板）**：绝不暴露 `LM × LocDiT × Vocoder` 的任意笛卡尔积开关（大多数跨后端组合在物理上毫无意义，只会造出测不完的矩阵与维护灾难）。系统只维护极少数**经过硅片验证的封闭式命名执行档位 `ExecutionProfile`**：
+> **Anti-combinatorial-explosion rule (approved in design review)**: Never expose arbitrary Cartesian switches across `LM × LocDiT × Vocoder` (most cross-backend combinations make zero physical sense and create an untestable maintenance matrix). The system maintains only a tiny set of **silicon-validated closed named profiles `ExecutionProfile`**:
 
 ```rust
-/// 封闭式厂商无关执行档位：只收录物理合理且经真机验证的组合，拒绝无意义的笛卡尔积。
+/// Closed vendor-agnostic execution profile: includes only physically sensible, device-validated combinations; rejects meaningless Cartesian products.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExecutionProfile {
-    /// 全平台 100% 内置兜底：全部阶段运行在 CPU KleidiAI (+ 可选 INT8 声码器)。
+    /// 100% built-in universal fallback: all stages run on CPU KleidiAI (+ optional INT8 vocoder).
     #[default]
     CpuOnly,
-    /// 混合异构档位：CPU(LM + AudioVAE INT8) + 外置加速器(LocDiT + 可选 LocEnc)。
+    /// Hybrid heterogeneous profile: CPU (LM + AudioVAE INT8) + external accelerator (LocDiT + optional LocEnc).
     HybridAccel(AccelTarget),
-    /// 全加速档位：外置加速器运行 base_lm + res_lm + LocDiT + LocEnc；CPU 仅跑轻量标量胶水与单核 INT8 AudioVAE。
+    /// Full-accelerator profile: external accelerator runs base_lm + res_lm + LocDiT + LocEnc; CPU runs only lightweight scalar glue and single-core INT8 AudioVAE.
     FullAccel(AccelTarget),
 }
 
@@ -190,20 +190,20 @@ impl ExecutionProfile {
 }
 ```
 
-**核心硬约束（避免双份大权重常驻）**：
-1. `VoxCpm15Pipeline::from_container_with_open_ms(...)` 先在 `.qtts` 全部 2D Q4 张量上打开或构建 `RepackCache`（只读 `mmap` 懒加载，后续不被 CPU 绑定的分片不会触发物理页常驻），随后调用 `resolve_voxcpm_accel_bundle(...)` 决策执行档位：
-   - 仅当 **同时满足** `NpuCapability` 授权通过 + 对应 `libvoice_plugin_<backend>.so` `dlopen` 成功 + `voice_accel_probe_v3` 通过 + 经 SHA-256 清单核验的 `LocDiT` 上下文图打开成功时，才选定 `HybridAccel(target)` 或 `FullAccel(target)`；
-   - **可选 LM 分片失败不拖垮 `HybridAccel`**：在支持原生 `W4A16` 的目标上，若 3 个可选 LM 分片（`base_lm.p0` / `base_lm.p1` / `res_lm`）缺失、未在清单声明或打开失败，决议保持在 **`ExecutionProfile::HybridAccel(target)`**（仅 `LocDiT` 或基础插件探测失败才降级至 `ExecutionProfile::CpuOnly`）。
-2. 紧接着绑定权重时：
-   - 若 `profile.uses_accel()` 为 `true`：**CPU 跳过 `feat_decoder.*` 权重绑定**（`LocEnc` 命中时同样跳过 `feat_encoder.*` 绑定）；
-   - 若 `profile.offloads_lm()` 为 `true`：**CPU 跳过 `base_lm.layers.*` 与 `residual_lm.layers.*` 权重绑定**，仅保留词表嵌入 `base_lm.embed_tokens.weight` 与轻量标量胶水（`FSQ` / `fusion_concat_proj` / `stop_head`），由插件独占持有设备端 LM 权重！
+**Core hard constraints (preventing double-resident large weights)**:
+1. `VoxCpm15Pipeline::from_container_with_open_ms(...)` first opens or builds `RepackCache` over all 2D Q4 tensors in `.qtts` (read-only lazy `mmap`; shards not subsequently bound by CPU never fault physical pages in), then calls `resolve_voxcpm_accel_bundle(...)` to pick the execution profile:
+   - Selects `HybridAccel(target)` or `FullAccel(target)` only when **all** hold: `NpuCapability` authorization passes + corresponding `libvoice_plugin_<backend>.so` `dlopen` succeeds + `voice_accel_probe_v3` passes + the SHA-256 manifest-verified `LocDiT` context graph opens cleanly;
+   - **Optional LM shard failure never drags down `HybridAccel`**: On targets supporting native `W4A16`, if the 3 optional LM shards (`base_lm.p0` / `base_lm.p1` / `res_lm`) are missing, unlisted in the manifest, or fail to open, resolution stays at **`ExecutionProfile::HybridAccel(target)`** (only a `LocDiT` or base plugin probe failure drops back to `ExecutionProfile::CpuOnly`).
+2. Immediately afterward, during weight binding:
+   - If `profile.uses_accel()` is `true`: **CPU skips binding `feat_decoder.*` weights** (and skips `feat_encoder.*` when `LocEnc` hits);
+   - If `profile.offloads_lm()` is `true`: **CPU skips binding `base_lm.layers.*` and `residual_lm.layers.*` weights**, retaining only `base_lm.embed_tokens.weight` and lightweight scalar glue (`FSQ` / `fusion_concat_proj` / `stop_head`), leaving device-side LM weights exclusively to the plugin!
 
-### 4.4 `crates/voice-hal/include/voice_accel_plugin.h`：6 函数纯 C-ABI 插件协议（ABI v3）
+### 4.4 `crates/voice-hal/include/voice_accel_plugin.h`: 6-Function Pure C-ABI Plugin Protocol (ABI v3) <a name="44-cratesvoice-halincludevoice_accel_pluginh6-&#x51FD;&#x6570;&#x7EAF;-c-abi-&#x63D2;&#x4EF6;&#x534F;&#x8BAE;abi-v3"></a>
 
-插件是独立动态库（如 `libvoice_plugin_qnn.so`），与核心引擎之间**不共享 Rust ABI、不共享 Allocator、不跨边界抛异常**，所有 6 个入口符号均显式带 `_v3` 后缀并由 `dladdr` 验证同 DSO 归属（防旧版符号静默混用）：
+Plugins are standalone dynamic libraries (e.g., `libvoice_plugin_qnn.so`) that share **no Rust ABI, no allocator, and no cross-boundary exceptions** with the core engine. All 6 entry symbols explicitly carry the `_v3` suffix and are verified via `dladdr` to belong to the same DSO (preventing silent mixing of older symbols):
 
 ```c
-// voice_accel_plugin.h (ABI v3, 内部协议，不对 App 暴露；详见 crates/voice-hal/include/voice_accel_plugin.h)
+// voice_accel_plugin.h (ABI v3, internal protocol, never exposed to App; see crates/voice-hal/include/voice_accel_plugin.h)
 #define VOICE_ACCEL_ABI_VERSION 3u
 
 /* Vendor-agnostic accelerator capability metadata (104 bytes, 4-byte aligned). */
@@ -226,7 +226,7 @@ typedef struct {
 
 typedef struct {
     const char* name;
-    float*      data;          /* 宿主预分配输出缓冲，函数返回前必须写完 */
+    float*      data;          /* host-preallocated output buffer; must be filled before return */
     uint32_t    rank;
     uint32_t    dims[4];
 } VoiceTensorOut;
@@ -251,14 +251,14 @@ typedef struct {
     uint32_t reserved[4];       /* must be 0 */
 } VoiceAccelRunParams;
 
-// 1. 查询协议版本与硬件能力（显式传 HAL requested_target_tag，无副作用、失败返回非 0）
+// 1. Query protocol version and hardware capability (explicit HAL requested_target_tag; side-effect-free, non-0 on failure)
 int32_t voice_accel_probe_v3(
     const char*     runtime_dir,
     const char*     requested_target_tag,
     VoiceAccelInfo* out_info
 );
 
-// 2. 打开已编译/缓存的静态子图会话（绑定模型 16B 指纹 + 子图 ID + 显式配置）
+// 2. Open a compiled/cached static subgraph session (binds 16B model fp + subgraph ID + explicit config)
 int32_t voice_accel_open_v3(
     const char*                 runtime_dir,
     const char*                 cache_dir,
@@ -268,7 +268,7 @@ int32_t voice_accel_open_v3(
     void**                      out_handle
 );
 
-// 3. 同步执行一次单步静态子图（返回前设备计算必须完结）
+// 3. Synchronously execute one single-step static subgraph (device compute must finish before return)
 int32_t voice_accel_run_v3(
     void*                      handle,
     const VoiceAccelRunParams* params,
@@ -276,13 +276,13 @@ int32_t voice_accel_run_v3(
     const VoiceTensorOut*      outputs,  uint32_t n_out
 );
 
-// 4. 释放会话与设备内存（允许传入 NULL）
+// 4. Release session and device memory (NULL allowed)
 void voice_accel_close_v3(void* handle);
 
-// 5. 获取最近一次错误详情（纯 ASCII 诊断）
+// 5. Retrieve last error detail (pure ASCII diagnostics)
 const char* voice_accel_last_error_v3(void* handle);
 
-// 6. 可选：从规范化校准/导出产物在设备端构建缓存（仅当设置 VOICE_ACCEL_FLAG_PREPARE 时必须导出）
+// 6. Optional: build cache on-device from canonical calibration/export artifacts (required only when VOICE_ACCEL_FLAG_PREPARE is set)
 int32_t voice_accel_prepare_cache_v3(
     const char* runtime_dir,
     const char* source_path,
@@ -291,88 +291,88 @@ int32_t voice_accel_prepare_cache_v3(
 );
 ```
 
-> **为什么只用这 6 个函数？**
-> - 今天用 `ORT-QNN` 写个 150 行验证插件能跑；
-> - 明天把插件内部换成**纯 QNN C API**（砍掉 24 MB ORT + ~400 MB ORT 内存，只留 `15.6 MB` HTP 运行时），核心 Rust **一行代码都不用改**；
-> - 后天做联发科 `NeuroPilot` 或苹果 `CoreML` 插件，还是这 6 个函数！
+> **Why only these 6 functions?**
+> - Today a 150-line validation plugin backed by `ORT-QNN` runs cleanly;
+> - Tomorrow swapping the plugin internals to **pure QNN C API** (cutting 24 MB ORT + ~400 MB ORT RAM down to just `15.6 MB` HTP runtime) requires **zero lines changed** in core Rust;
+> - Later adding a MediaTek `NeuroPilot` or Apple `CoreML` plugin reuses the exact same 6 functions!
 
 ---
 
-## 5. 资产与缓存体系：`.qtts` 单一真相源 + 零投毒
+## 5. Asset & Cache System: `.qtts` Single Source of Truth + Zero Poisoning <a name="5-&#x8D44;&#x4EA7;&#x4E0E;&#x7F13;&#x5B58;&#x4F53;&#x7CFB;qtts-&#x5355;&#x4E00;&#x771F;&#x76F8;&#x6E90;--&#x96F6;&#x6295;&#x6BD2;"></a>
 
-当前各派生缓存由对应模块各自管理（`crates/voice-hal/src/cpu/repack.rs` 的 `QRPK0003` 与 `plugins/common/cache_identity.h` 的 `accel_bundle_manifest.json` 校验）；QNN 插件自身已按 4 种执行器模式模块化拆至 `plugins/voice-plugin-qnn/src/`（`exec_stateless.cpp`、`exec_kv.cpp`、`exec_recurrent.cpp`、`exec_kv_pair.cpp`）：
+Each derived cache is managed by its owning module (`QRPK0003` in `crates/voice-hal/src/cpu/repack.rs` and `accel_bundle_manifest.json` verification in `plugins/common/cache_identity.h`); the QNN plugin itself is modularized across 4 executor modes under `plugins/voice-plugin-qnn/src/` (`exec_stateless.cpp`, `exec_kv.cpp`, `exec_recurrent.cpp`, `exec_kv_pair.cpp`):
 
 ```text
 <cache_dir>/
-  ├── <fp>_arm_i8mm_v3.repack                            # CPU KleidiAI 2D Q4 权重缓存（QRPK0003, <fp>_<isa>_v3.repack，只读 mmap 按需缺页）
-  └── accel/qnn/gen_<stamp>/                             # Android 预编译加速资产（fail-closed 隔离目录）
-        ├── accel_bundle_manifest.json                   # model_fp + target_tag + runtime_abi=3 + 全文件 SHA-256
-        ├── voxcpm2.*.ctx.onnx                           # 离线预编译 QNN Context 壳（ir_version <= 10）
-        └── voxcpm2.*.ctx_qnn.bin                        # 权重共享外部上下文二进制（若 embed_mode=0）
+  ├── <fp>_arm_i8mm_v3.repack                            # CPU KleidiAI 2D Q4 weight cache (QRPK0003, <fp>_<isa>_v3.repack, read-only mmap demand-paged)
+  └── accel/qnn/gen_<stamp>/                             # Android precompiled accel assets (fail-closed isolated directory)
+        ├── accel_bundle_manifest.json                   # model_fp + target_tag + runtime_abi=3 + SHA-256 of every file
+        ├── voxcpm2.*.ctx.onnx                           # Offline precompiled QNN Context shell (ir_version <= 10)
+        └── voxcpm2.*.ctx_qnn.bin                        # Weight-shared external context binary (when embed_mode=0)
 ```
 
-> 注：Android 端禁用在线 `.onnx` 编译与缓存重建，只加载经 `accel_bundle_manifest.json` 校验的预编译上下文；非 Android CLI 仅在显式设置 `VOICE_QNN_ALLOW_ONLINE_COMPILE=1` 时才允许从源 `.onnx` 构建 `<fp>_<sg>_v<arch>_<graph_id16>_v3.qnnctx`。
+> Note: Online `.onnx` compilation and cache rebuilds are disabled on Android, which loads only precompiled contexts verified by `accel_bundle_manifest.json`; non-Android CLIs build `<fp>_<sg>_v<arch>_<graph_id16>_v3.qnnctx` from source `.onnx` only when `VOICE_QNN_ALLOW_ONLINE_COMPILE=1` is explicitly set.
 
-**三条硬规则**：
-1. `.qtts` 永远不包含任何芯片专属二进制（保持跨设备便携）；
-2. 所有派生缓存均强绑定 `model_fingerprint (16B SHA-256 内容摘要)` + 目标架构 + schema 版本，且采用 **唯一临时名 + 原子 `rename`**，杜绝换权重投毒与多进程并发踩踏；
-3. **APK 包体控制**：
-   - 基础纯 CPU 核心 `libvoice_engine.so` 约 **`~1.7 MB`**（全机型通用，0 厂商 SDK 依赖）；
-   - 高通 HTP 插件（`libvoice_plugin_qnn.so` + `libQnnHtp.so` + `libQnnSystem.so` + 对应代际 `VxxStub/Skel`）作为**独立可选组件**按架构桶分发，不把 80 MB `libQnnHtpPrepare.so` 塞进普通用户安装包！
+**Three hard rules**:
+1. `.qtts` never embeds chipset-specific binaries (staying portable across devices);
+2. Every derived cache binds tightly to `model_fingerprint (16B SHA-256 content digest)` + target arch + schema version, written via **unique temp filename + atomic `rename`** to eliminate weight-swap poisoning and multi-process races;
+3. **APK size discipline**:
+   - The base CPU-only core `libvoice_engine.so` stays around **`~1.7 MB`** (universal across devices, 0 vendor SDK deps);
+   - The Qualcomm HTP plugin (`libvoice_plugin_qnn.so` + `libQnnHtp.so` + `libQnnSystem.so` + matching `VxxStub/Skel`) ships as a **standalone optional component** bucketed by arch, never bundling the 80 MB `libQnnHtpPrepare.so` into normal user APKs!
 
 ---
 
-## 6. 故障隔离、息屏功耗与验收门禁
+## 6. Fault Isolation, Screen-Off Power & Acceptance Gates <a name="6-&#x6545;&#x969C;&#x9694;&#x79BB;&#x606F;&#x5C4F;&#x529F;&#x8017;&#x4E0E;&#x9A8C;&#x6536;&#x95E8;&#x7981;"></a>
 
-### 6.1 确定性失败矩阵（绝不静默降质、绝不崩溃）
+### 6.1 Deterministic Failure Matrix (No Silent Quality Loss, No Crashes) <a name="61-&#x786E;&#x5B9A;&#x6027;&#x5931;&#x8D25;&#x77E9;&#x9635;&#x7EDD;&#x4E0D;&#x9759;&#x9ED8;&#x964D;&#x8D28;&#x7EDD;&#x4E0D;&#x5D29;&#x6E83;"></a>
 
-| 故障场景 | 处理策略 | 用户感知 |
+| Failure scenario | Handling policy | User experience |
 | :--- | :--- | :--- |
-| 非高通设备 / 缺插件 `.so` / SELinux 拒绝 / 未通过清单同步 | `resolve_voxcpm_accel_bundle` 启动期判为 `CpuOnly`，加载全量 CPU 权重 | 零感知，走纯 CPU 路径 |
-| 预编译图清单或 SHA-256 校验失败 / 截断 / 损坏 | Android 端 `EngineBridge.kt` **fail-closed 切至独立空 `cpu_fallback` 目录使原生层降级 `CpuOnly`**（若原生层仅可选 LM 分片打开失败则保持 `HybridAccel`；不在线重建缓存）；**若 `cpu_fallback` 隔离目录自身也无法安全创建/清理，则中止初始化（返回 `false` 并记录 `lastInitError`）而非带着脏目录冒险运行**；非 Android CLI 仅在 `VOICE_QNN_ALLOW_ONLINE_COMPILE=1` 时走源图缓存构建 | 零崩溃 / 绝不误用脏图 |
-| 推理中途 `CancelToken` 触发 | `LocDiT` 块边界或步边界检查取消，立即中止释放 | 毫秒级响应切章/暂停 |
-| NPU 返回错误 / 超时 / `NaN` 输出 | **当前流明确报错终止**（不在有状态流半途脏切换），同时毒化 `AccelBackendHealth`，下次请求自动重建回 CPU | 不出爆音、不卡死 |
-| 息屏长听与发热（`ThermalLevel >= Moderate`） | VoxCPM2 HTP 稳态默认采用 `PerfHint::Balanced`（可由 `AccelOffloadConfig::initial_perf_hint` 覆盖）；温控进入 `Moderate+` 时由 `PerfHint::from_thermal` 自动降至 `PerfHint::Eco` | K60 实测 `Balanced` 30/30 轮 **0 尖峰**、`+0.0°C` |
+| Non-Qualcomm device / missing plugin `.so` / SELinux denial / manifest mismatch | `resolve_voxcpm_accel_bundle` picks `CpuOnly` at startup and loads full CPU weights | Seamless; runs pure CPU path |
+| Precompiled graph manifest or SHA-256 check fails / truncated / corrupt | On Android, `EngineBridge.kt` **fails closed to an isolated empty `cpu_fallback` directory so native code drops to `CpuOnly`** (if only optional LM shards fail natively, it stays in `HybridAccel`; no online rebuilds); **if `cpu_fallback` itself cannot be safely created/cleaned, init aborts (`false` + `lastInitError`) rather than running on a dirty directory**; non-Android CLIs rebuild from source graphs only when `VOICE_QNN_ALLOW_ONLINE_COMPILE=1` | Zero crash / never runs a dirty graph |
+| `CancelToken` fires mid-inference | Checked at `LocDiT` patch or step boundaries; aborts and releases immediately | Millisecond response to skip/pause |
+| NPU returns error / timeout / `NaN` output | **Current stream explicitly errors and terminates** (no dirty mid-stream fallback on stateful streams), poisons `AccelBackendHealth`, and next request automatically rebuilds on CPU | No pops/glitches, no hangs |
+| Screen-off long listening & thermals (`ThermalLevel >= Moderate`) | VoxCPM2 HTP defaults to `PerfHint::Balanced` (overridable via `AccelOffloadConfig::initial_perf_hint`); when thermals reach `Moderate+`, `PerfHint::from_thermal` automatically drops to `PerfHint::Eco` | K60 measured `Balanced` 30/30 rounds **0 spikes**, `+0.0°C` |
 
-### 6.2 统一验收门禁（复用 `main` 的 `bench-stage`）
-* 新增 `voice-cli bench-stage --stage locdit --qtts <vox2.qtts> [--plugin-dir <dir>]`：固定输入、固定噪声 `seed`、输出与现有 `bench-stage` 完全一致的 JSON（`p50_ms`、`p95_ms`、`first_call_ms`、`checksum`、`peak_rss_mb`）；
-* **上线红线**（真权重实测）：
-  1. 端到端 CPU vs CPU+HTP 波形 **`SNR ≥ 22 dB`**（理想 `≥ 25 dB`）；
-  2. `tools/eval-bench` 32 条语料 **SenseVoice 零脑补盲听 `DEL` / `PINYIN_SER` 不劣化**；
-  3. 拔电息屏 30 分钟连续听书 **0 崩溃、0 内存增长、电池温升可控**。
-
----
-
-## 7. v1 坚决不做清单（Anti-Overengineering Non-Goals）
-
-为了确保架构始终像现在的 `main` 一样干净、易懂、好维护，**以下事项明确划出 v1 范围**：
-- ❌ **不做** 算子级（Op-by-Op）自动切图或通用 IR 编译器；
-- ❌ **不做** 多异构设备间（CPU/GPU/NPU）动态工作窃取调度器；
-- ❌ **不做** 运行时把 80 MB `libQnnHtpPrepare.so` 静态打进主 APK；
-- ❌ **不做** 异步非阻塞设备执行队列（v1 坚持 Stage 返回前同步完结，消灭异步悬垂指针与复杂生命周期）；
-- ❌ **不做** 多厂商插件同步开工（v1 只做 **Qualcomm QNN HTP** 一家并打穿真机实测，其余厂商等接口经真机验证后再按需扩展）。
+### 6.2 Unified Acceptance Gate (Reuses `main`'s `bench-stage`) <a name="62-&#x7EDF;&#x4E00;&#x9A8C;&#x6536;&#x95E8;&#x7981;&#x590D;&#x7528;-main-&#x7684;-bench-stage"></a>
+* Added `voice-cli bench-stage --stage locdit --qtts <vox2.qtts> [--plugin-dir <dir>]`: fixed inputs, fixed noise `seed`, outputs the exact same JSON schema as existing `bench-stage` (`p50_ms`, `p95_ms`, `first_call_ms`, `checksum`, `peak_rss_mb`);
+* **Ship-blocking red lines** (real weights):
+  1. End-to-end CPU vs CPU+HTP waveform **`SNR ≥ 22 dB`** (ideal `≥ 25 dB`);
+  2. `tools/eval-bench` 32-utterance **SenseVoice zero-hallucination blind eval shows zero regression in `DEL` / `PINYIN_SER`**;
+  3. 30 minutes of unplugged screen-off audiobook playback: **0 crashes, 0 memory growth, bounded battery temperature rise**.
 
 ---
 
-## 8. 历史演进路线与落地状态（源自 `a6ce84d` 规划）
+## 7. Explicit v1 Non-Goals (Anti-Overengineering) <a name="7-v1-&#x575A;&#x51B3;&#x4E0D;&#x505A;&#x6E05;&#x5355;anti-overengineering-non-goals"></a>
 
-| 阶段 | 核心交付 | 当前状态与说明 |
+To keep the architecture as clean, readable, and maintainable as `main`, **the following items are explicitly out of scope for v1**:
+- ❌ **No** op-by-op automatic graph partitioning or general-purpose IR compiler;
+- ❌ **No** dynamic work-stealing scheduler across CPU/GPU/NPU;
+- ❌ **No** statically bundling the 80 MB `libQnnHtpPrepare.so` into the main APK at runtime;
+- ❌ **No** async non-blocking device execution queues (v1 keeps Stages synchronous before return to eliminate dangling async pointers and lifetime complexity);
+- ❌ **No** parallel multi-vendor plugin bring-up (v1 drives **Qualcomm QNN HTP** end-to-end on real silicon first; other vendors follow only after the interface is proven on hardware).
+
+---
+
+## 8. Historical Evolution Roadmap & Landing Status (from `a6ce84d` Plan) <a name="8-&#x5386;&#x53F2;&#x6F14;&#x8FDB;&#x8DEF;&#x7EBF;&#x4E0E;&#x843D;&#x5730;&#x72B6;&#x6001;&#x6E90;&#x81EA;-a6ce84d-&#x89C4;&#x5212;"></a>
+
+| Phase | Core deliverable | Current status & notes |
 | :--- | :--- | :--- |
-| **Phase A · 最小抽象底座** | 建立 `crates/voice-runtime/src/accel/`（`ExecutionProfile` / `CompiledSubgraph` / `AccelBackend`）、模型侧 Stage Trait、`hal/abi/plugin_abi.rs`（ABI v3）+ `NpuCapability`，并合入干净版 `VoxCPM2` | **✅ 已落地主线**（抽象底座统一收口在 `crates/voice-runtime/src/accel/`） |
-| **Phase B · 真权重端到端与 Full-NPU** | 真权重校准导出 `LocDiT` / `LocEnc` / `LM` 分片，完成 K60（`v69` `HybridAccel`）与小米 15（`v79` `FullAccel` + 权重共享 `m=16` Prefill）端到端实听与 SenseVoice 盲测 | **✅ 已落地主线**（最终选定 `W8A16` 守住 `LocDiT` 音质、离线按架构桶预编译 + `accel_bundle_manifest.json` 校验交付） |
-| **Phase C · 去 ORT 纯 QNN C API（远期可选）** | 如需进一步压缩运行库体积与 RSS，可在不改 ABI v3 的前提下将插件内部由 ORT-QNN 切换为纯 QNN C API | **⏳ 留待后续按需评估** |
+| **Phase A · Minimal abstraction base** | Build `crates/voice-runtime/src/accel/` (`ExecutionProfile` / `CompiledSubgraph` / `AccelBackend`), model-side Stage traits, `hal/abi/plugin_abi.rs` (ABI v3) + `NpuCapability`, and land clean `VoxCPM2` | **✅ Landed on mainline** (abstractions consolidated under `crates/voice-runtime/src/accel/`) |
+| **Phase B · Real-weight E2E & Full-NPU** | Calibrate & export real-weight `LocDiT` / `LocEnc` / `LM` shards; complete K60 (`v69` `HybridAccel`) and Xiaomi 15 (`v79` `FullAccel` + weight-shared `m=16` Prefill) E2E listening and SenseVoice blind evals | **✅ Landed on mainline** (`W8A16` selected to preserve `LocDiT` quality; offline arch-bucketed precompilation + `accel_bundle_manifest.json` verification) |
+| **Phase C · ORT-free pure QNN C API (future optional)** | If further library size and RSS reductions are needed, swap plugin internals from ORT-QNN to pure QNN C API without changing ABI v3 | **⏳ Deferred for future evaluation** |
 
-### 当前多模型与多后端落地索引
+### Current Multi-Model & Multi-Backend Landing Index <a name="&#x5F53;&#x524D;&#x591A;&#x6A21;&#x578B;&#x4E0E;&#x591A;&#x540E;&#x7AEF;&#x843D;&#x5730;&#x7D22;&#x5F15;"></a>
 
-- **Ming 3.0 TTS（20 子图卸载）**：`crates/voice-ming/` 支持 QNN HTP 20 子图（`ming.dit`、`ming.feedback`、6 段 AudioVAE、6 段 prefill、6 段 decode，`build/profiles/_ming_qnn.toml`）与实验性 LiteRT 20 子图（`build/profiles/ming-litert-npu.toml`）。
-- **ACE Music Flash（双声码器后端）**：`crates/voice-ace/` 通过 18 子图 varlen HTP（`build/profiles/_ace_qnn.toml`）运行编曲/DiT，声码器同时支持 **V79 NPU FP16 声码器**（All-NPU 低功耗电台，`#235`/`#240`）与独立 16 KB 对齐 **Vulkan 256f 声码器**（`tools/ace-flash/npu/vk_decoder/`，`#234`，经 `voice_hal::plugin_abi::NativeLibrary` 加载）。
-- **LiteRT ABI v3 插件（实验性）**：`plugins/voice-plugin-litert/` 实现同一 ABI v3 6 函数契约，面向 MediaTek Dimensity / Google Tensor（`litert:npu`），与 QNN 共用 `plugins/common/cache_identity.h`。
+- **Ming 3.0 TTS (20-subgraph offload)**: `crates/voice-ming/` supports 20-subgraph QNN HTP (`ming.dit`, `ming.feedback`, 6 AudioVAE segments, 6 prefill segments, 6 decode segments; `build/profiles/_ming_qnn.toml`) and experimental 20-subgraph LiteRT (`build/profiles/ming-litert-npu.toml`).
+- **ACE Music Flash (dual vocoder backends)**: `crates/voice-ace/` runs arrangement/DiT on 18-subgraph varlen HTP (`build/profiles/_ace_qnn.toml`), while the vocoder supports both the **V79 NPU FP16 vocoder** (All-NPU low-power radio, `#235`/`#240`) and the standalone 16 KB-aligned **Vulkan 256f vocoder** (`tools/ace-flash/npu/vk_decoder/`, `#234`, loaded via `voice_hal::plugin_abi::NativeLibrary`).
+- **LiteRT ABI v3 plugin (experimental)**: `plugins/voice-plugin-litert/` implements the same 6-function ABI v3 contract targeting MediaTek Dimensity / Google Tensor (`litert:npu`), sharing `plugins/common/cache_identity.h` with QNN.
 
 ---
 
-## 9. 历史设计决策归档（已拍板）
+## 9. Archived Historical Design Decisions (Finalized) <a name="9-&#x5386;&#x53F2;&#x8BBE;&#x8BA1;&#x51B3;&#x7B56;&#x5F52;&#x6863;&#x5DF2;&#x62CD;&#x677F;"></a>
 
-以下为 Phase A 启动前的 3 项关键取舍，现已由真机实测闭环并固化进主线：
-1. **量化精度**：已实测选定 `LocDiT V2` 坚持 **`W8A16`**（`W8A8` 可闻高频量化沙哑底噪），`LocEnc` 与 `LM` 逐通道 `W4/W8A16`；
-2. **上下文二进制生成方式**：正式分发已选定**方案 A（x86_64 离线按 Hexagon 架构桶预编译 + SHA-256 清单随包交付，Android 禁用在线编图）**；非 Android CLI 保留 `VOICE_QNN_ALLOW_ONLINE_COMPILE=1` 开发入口；
-3. **演进主线**：Phase A / B 与 Full-NPU 已合入 `main` 并升级至 ABI v3。
+The 3 key pre-Phase-A trade-offs below are now closed by real-device testing and locked into mainline:
+1. **Quantization precision**: `LocDiT V2` locked to **`W8A16`** (`W8A8` produces audible high-frequency quantization hiss/sandiness); `LocEnc` and `LM` use per-channel `W4/W8A16`;
+2. **Context binary generation**: Official distribution locked to **Option A (x86_64 offline precompilation per Hexagon arch bucket + SHA-256 manifest delivery; online compile disabled on Android)**; non-Android CLIs keep `VOICE_QNN_ALLOW_ONLINE_COMPILE=1` as a dev hook;
+3. **Evolution mainline**: Phases A/B and Full-NPU have landed on `main` and upgraded to ABI v3.

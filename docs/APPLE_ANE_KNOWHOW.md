@@ -1,117 +1,117 @@
-# Bellbird Apple Silicon / CoreML ANE 工程 Know-How 与避坑录
+# Running Bellbird on the Apple Neural Engine with Core ML <a name="bellbird-apple-silicon--coreml-ane-&#x5DE5;&#x7A0B;-know-how-&#x4E0E;&#x907F;&#x5751;&#x5F55;"></a>
 
-> **文档定位**：沉淀 Bellbird ACE Music Flash（5.12B + 293M DSpark）在 **Apple M3 Pro (`h15g`) / M4 Pro (`h16s`) / Xcode 26.1.1 / macOS 27 / iOS 18 SDK** 上历经微探针证伪、硬件分轨功耗剖析、电音根治、跨代缓存破案与 5-PR（`#352` / `#353` / `#354` / `#359` / `#362`）落地验证的全部真实经验。
-> **写作纪律**：沿用 [ENGINEERING_KNOWHOW.md](ENGINEERING_KNOWHOW.md) 准则，严格区分 **反直觉系统架构规律（Part I）**、**Apple ANE 编译器静默 Bug 与数值铁律（Part II）** 与 **Rust / Xcode / iOS 工具链及运行态避坑清单（Part III）**，可直接复用于未来 VoxCPM2 / Ming 3.0 及任意生成式模型的 Apple Silicon 适配。
+> **Scope**: Field-tested lessons from bringing Bellbird ACE Music Flash (5.12B + 293M DSpark) up on **Apple M3 Pro (`h15g`) / M4 Pro (`h16s`) / Xcode 26.1.1 / macOS 27 / iOS 18 SDK**—covering testing assumptions with small, targeted probes, per-rail hardware power profiling, root-cause fixes for metallic artifacts, cross-generation cache forensics, and 5 validated PRs (`#352` / `#353` / `#354` / `#359` / `#362`).
+> **Structure**: Follows [ENGINEERING_KNOWHOW.md](ENGINEERING_KNOWHOW.md), separating **counter-intuitive Apple Silicon systems findings (Part I)**, **silent Apple ANE compiler bugs and numerical guardrails (Part II)**, and **Rust / Xcode / iOS toolchain and runtime pitfalls (Part III)**—written to carry over to future VoxCPM2 / Ming 3.0 ports and other generative models on Apple Silicon.
 
 ---
 
-## 核心成果总览（优化前后真实对比）
+## Headline Results (Measured Before vs. After) <a name="&#x6838;&#x5FC3;&#x6210;&#x679C;&#x603B;&#x89C8;&#x4F18;&#x5316;&#x524D;&#x540E;&#x771F;&#x5B9E;&#x5BF9;&#x6BD4;"></a>
 
-| 指标（28.16s 英文人声 · 48 kHz 立体声） | 初期基线（INT8 + GPU `v128` ‖ ANE · 29 片） | 终局架构（16 槽核心纯 ANE + 纯 Rust CPU · `v256` 顺序） | 净变化 |
+| Metric (28.16 s English vocals · 48 kHz stereo) | Initial baseline (INT8 + GPU `v128` ‖ ANE · 29 shards) | Final setup (16-slot core ANE + pure Rust CPU · `v256` sequential) | Net change |
 | :--- | :---: | :---: | :---: |
-| **M3 Pro 端到端 / RTF** | `38.9–45.4 s` (`1.38–1.61`) | **Fast `26.8 s`（`RTF 0.95`）** *(10s 16-slot 实测 `12.22 s`)* | **进入实时线** |
-| **M4 Pro 端到端 / RTF** | `163–338 s` *(跨代 E5RT 缓存失效)* | **Fast `19.2 s`（`RTF 0.70`） / Bal `22.3 s`（`RTF 0.87`）** | **快 `8.5×–15.2×`** |
-| **峰值 SoC 功耗 (`PHPC`)** | `41.7–43.8 W`（GPU `27.8 W`） | **M3 Pro `19.9 W` / M4 Pro `14.0 W`（GPU `0.00 W`）** | **`-52% ~ -68%`** |
-| **整歌 SoC 总耗能** | `610–709 J` | **M3 Pro `368 J` / M4 Pro `237 J`** | **省电 `-40% ~ -61%`** |
-| **峰值 `phys_footprint`（iOS Jetsam）** | `2.03–2.11 GiB`（M4 缓存失效 `2.66 GiB`） | **`0.50–0.94 GiB`**（`cpu_stages` 混合含 Q4 Text 仍 `< 1 GiB`） | **降 `55%–76%`** |
-| **活跃 ANE 槽位 / E5RT Bundle** | `28` 槽（`56` 条，M4 撞 52 墙） | **`16` 槽（`32` 个 `.bundle`，零淘汰）** | **跨代安全腹地** |
-| **听感与音频质量** | 严重金属电音（DiT `< 9 dB` / Prompt `-1.8 dB`） | **录音室洁净 · 零电音**（Prompt `+22.2 dB` / DiT `+26.5 dB`） | **彻底根治** |
+| **M3 Pro end-to-end / RTF** | `38.9–45.4 s` (`1.38–1.61`) | **Fast `26.8 s` (`RTF 0.95`)** *(10s 16-slot measured `12.22 s`)* | **Faster than real time** |
+| **M4 Pro end-to-end / RTF** | `163–338 s` *(cross-gen E5RT cache thrashing)* | **Fast `19.2 s` (`RTF 0.70`) / Bal `22.3 s` (`RTF 0.87`)** | **`8.5×–15.2×` faster** |
+| **Peak SoC power (`PHPC`)** | `41.7–43.8 W` (GPU `27.8 W`) | **M3 Pro `19.9 W` / M4 Pro `14.0 W` (GPU `0.00 W`)** | **`-52% ~ -68%`** |
+| **Full-track SoC energy** | `610–709 J` | **M3 Pro `368 J` / M4 Pro `237 J`** | **`-40% ~ -61%` energy** |
+| **Peak `phys_footprint` (iOS Jetsam)** | `2.03–2.11 GiB` (M4 cache miss `2.66 GiB`) | **`0.50–0.94 GiB`** (`cpu_stages` hybrid incl. Q4 Text still `< 1 GiB`) | **`-55%–76%`** |
+| **Active ANE slots / E5RT bundles** | `28` slots (`56` entries; M4 hits the 52 limit) | **`16` slots (`32` `.bundle` entries; 0 evictions)** | **Within M3/M4 headroom** |
+| **Listening quality & audio fidelity** | Severe metallic artifacts (DiT `< 9 dB` / Prompt `-1.8 dB`) | **Studio-clean · zero metallic artifacts** (Prompt `+22.2 dB` / DiT `+26.5 dB`) | **Resolved** |
 
 ---
 
-## Part I · 打破 Android / CUDA 惯性的 4 条 Apple Silicon 系统规律
+## Part I · 4 Apple Silicon Findings That Upend Android / CUDA Assumptions <a name="part-i--&#x6253;&#x7834;-android--cuda-&#x60EF;&#x6027;&#x7684;-4-&#x6761;-apple-silicon-&#x7CFB;&#x7EDF;&#x89C4;&#x5F8B;"></a>
 
-### 1. 统一内存（UMA）下「全 ANE 顺序执行」全面击败「ANE ‖ GPU 异构并发」
+### 1. On Unified Memory (UMA), Sequential ANE-Only Execution Outperformed Concurrent ANE ‖ GPU <a name="1-&#x7EDF;&#x4E00;&#x5185;&#x5B58;uma&#x4E0B;&#x5168;-ane-&#x987A;&#x5E8F;&#x6267;&#x884C;&#x5168;&#x9762;&#x51FB;&#x8D25;ane--gpu-&#x5F02;&#x6784;&#x5E76;&#x53D1;"></a>
 
-- **惯性直觉**（来自 Android SM8750 Hexagon HTP ‖ Adreno 830 经验）：把声码器放到 GPU 与 ANE 并发可以隐藏声码器延迟、降低总墙钟。
-- **Apple Silicon 实测真相**（M3 Pro AppleSMC 10 Hz 硬件分轨实测）：
-  1. **GPU 声码器是电量与发热黑洞**：`vocoder_128` 走 CoreML GPU 瞬时 SoC 功耗拉升至 `30–36 W`（整歌峰值 `41.7–43.8 W`），仅 7 块声码器就吃掉 `261–273 J`（占整歌 **46%–52%** 电量）与 `+945 MiB` 内存；
-  2. **UMA 带宽踩踏反噬 ANE**：27 W GPU 并发狂扫 LPDDR5 带宽，实测直接把并发运行的 `lm4_lut4_g32` 从 `5.05 ms` 拖慢到 `11.49 ms`（**`2.28×` 降速**）；
-  3. **纯 ANE 顺序执行四赢**：将声码器改锁 `CPU_AND_NE` 并采用 `vocoder_256` 顺序执行（[vocoder.rs](../crates/voice-apple-coreml/src/vocoder.rs)）——注意**严禁与 LM 并发打 ANE**（否则 ANE 调度器优先大块 `vocoder` 会把小块 `lm` 饿到 `51 ms`）。消除带宽踩踏回收了 `~3–4 s` LM 耗时，最终墙钟反降 `14%–25%`、SoC 耗能降 `38%–61%`、峰值功耗直降 `41%–68%`、内存直降 `~910 MiB`；
-  4. **顺带解除 iOS 后台硬限制**：iOS 严禁 App 在后台/锁屏提交 Metal GPU 命令（会直接抛出 `kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted` 崩溃）；全管线 0 GPU 调用后，后台与锁屏续播的硬件崩溃红线被彻底绕开。
+- **Starting assumption** (carried over from Android SM8750 Hexagon HTP ‖ Adreno 830): Run the vocoder on GPU concurrently with the ANE to hide vocoder latency and shorten wall-clock time.
+- **What we measured on M3 Pro** (AppleSMC 10 Hz per-rail hardware telemetry):
+  1. **The GPU vocoder dominates power and memory**: Running `vocoder_128` on Core ML GPU pushes instantaneous SoC power to `30–36 W` (full-track peak `41.7–43.8 W`); just 7 vocoder chunks burn `261–273 J` (**46%–52%** of full-track energy) and add `+945 MiB` of memory;
+  2. **UMA bandwidth contention stalls the ANE**: A 27 W GPU saturating LPDDR5 concurrently slows the co-running `lm4_lut4_g32` from `5.05 ms` to `11.49 ms` (**`2.28×` slowdown**);
+  3. **Sequential ANE-only won on all four metrics**: Pinning the vocoder to `CPU_AND_NE` and running `vocoder_256` sequentially ([vocoder.rs](../crates/voice-apple-coreml/src/vocoder.rs))—and **never overlapping it with the LM on ANE** (otherwise the ANE scheduler favors large `vocoder` blocks and starves small `lm` dispatches to `51 ms`)—removed contention, recovered `~3–4 s` of LM time, and cut wall-clock by `14%–25%`, SoC energy by `38%–61%`, peak power by `41%–68%`, and memory by `~910 MiB`;
+  4. **Eliminates the iOS background Metal restriction**: iOS forbids submitting Metal GPU work while backgrounded or locked (immediately failing with `kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted`). With 0 GPU calls across the entire pipeline, background and lock-screen playback avoids that OS restriction completely.
 
-### 2. 苹果 E5RT 缓存槽位是跨代隐形红线：「16 槽核心 ANE + 小图/Text 留 Rust CPU」才是甜点区
+### 2. Apple's E5RT Cache Limit Is a Cross-Generation Constraint: 16 Core ANE Slots + Small Graphs and Text on Rust CPU <a name="2-&#x82F9;&#x679C;-e5rt-&#x7F13;&#x5B58;&#x69FD;&#x4F4D;&#x662F;&#x8DE8;&#x4EE3;&#x9690;&#x5F62;&#x7EA2;&#x7EBF;16-&#x69FD;&#x6838;&#x5FC3;-ane--&#x5C0F;&#x56FE;text-&#x7559;-rust-cpu&#x624D;&#x662F;&#x751C;&#x70B9;&#x533A;"></a>
 
-- **惯性直觉**：模型切得越细越安全，或者追求把全部子图 100% 塞进 ANE。
-- **M3 Pro + M4 Pro 双机逆向实锤**：
-  1. 每 1 个已编译的 CoreML ANE 函数精确占用 **2 条** `~/Library/Caches/com.apple.e5rt.e5bundlecache` 目录项（`.bundle`）；
-  2. 苹果对单 App 实施未文档化的 **严格 LRU 缓存硬上限**——M3 Pro 约 **60 条（30 函数）**，M4 Pro 更严、仅约 **52 条（26 函数）**；一旦越线立刻触发 Belady 级缓存抖动，每次启动重编 `45–145 s` 且峰值内存飙至 `2.6 GiB`；
-  3. **沙漏双粒度正解**：仅将真正吃带宽/算力的 **16 个稳态核心函数（32 bundle）** 留给 ANE（`music0..5.verify_8`、`dspark_draft`、`dspark_append.n4`、`head_raw.n8`、`dit0..2_a/b`、`vocoder_256`；最差尾步峰值 `22` 函数 / `44` bundle）。将 4 张小线性图（`write`/`front_cond`/`front_step`/`tail`，AMX/CPU 合计仅 `169–249 ms`）与每首歌仅跑 1 次的 24L 双文本塔（`prompt`/`lyrics`，纯 Rust `KleidiCpuBackend Q4_0G32` 实测仅 `1.60 s` / `11 W` / 0 ANE 槽）下沉至 [cpu_stages/](../crates/voice-apple-coreml/src/cpu_stages/mod.rs)。稳态牢牢锁在 **32 bundle** 安全腹地，包体再省 `~0.8 GiB`，还彻底消除了文本塔在跨代 ANE 上的 FP16 编译器 Bug。
+- **Starting assumption**: Slice models as finely as possible for safety, or push 100% of subgraphs onto the ANE.
+- **Observed behavior on M3 Pro and M4 Pro**:
+  1. Every compiled Core ML ANE function occupies exactly **2** directory entries (`.bundle`) under `~/Library/Caches/com.apple.e5rt.e5bundlecache`;
+  2. Both machines exhibited an undocumented, **strict per-app LRU cache ceiling**—roughly **60 entries (30 functions)** on M3 Pro, and even tighter on M4 Pro at roughly **52 entries (26 functions)**. Exceeding it triggers Belady-style cache thrashing, recompiling for `45–145 s` on every launch and driving peak memory to `2.6 GiB`;
+  3. **Right-sized hourglass split**: Keep only the **16 steady-state bandwidth/compute-heavy core functions (32 bundles)** on ANE (`music0..5.verify_8`, `dspark_draft`, `dspark_append.n4`, `head_raw.n8`, `dit0..2_a/b`, `vocoder_256`; worst-case tail peak is `22` functions / `44` bundles). Move the 4 tiny linear graphs (`write`/`front_cond`/`front_step`/`tail`, only `169–249 ms` total on AMX/CPU) and the 24L dual text towers run once per track (`prompt`/`lyrics`, only `1.60 s` / `11 W` / 0 ANE slots on pure Rust `KleidiCpuBackend Q4_0G32`) into [cpu_stages/](../crates/voice-apple-coreml/src/cpu_stages/mod.rs). Steady-state stays anchored at **32 bundles** (safely inside the observed M3 Pro / M4 Pro ceilings), cuts app bundle size by `~0.8 GiB`, and sidesteps cross-generation ANE FP16 compiler bugs in the text towers.
 
-### 3. 按物理瓶颈分模块选量化与分片（严禁一刀切 4-bit 或照搬 QNN 习惯）
+### 3. Match Quantization and Sharding to the Bottleneck (Skip Blanket 4-Bit and Blind QNN Ports) <a name="3-&#x6309;&#x7269;&#x7406;&#x74F6;&#x9888;&#x5206;&#x6A21;&#x5757;&#x9009;&#x91CF;&#x5316;&#x4E0E;&#x5206;&#x7247;&#x4E25;&#x7981;&#x4E00;&#x5200;&#x5207;-4-bit-&#x6216;&#x7167;&#x642C;-qnn-&#x4E60;&#x60EF;"></a>
 
-- **硬件量化分水岭**：M3 Pro (`h15g`) ANE **不支持 `int4_block32`**（实测加载 `37.6 s`、延迟 `391 ms`、内存暴涨 `+938 MiB`）。必须采用苹果 ANE 原生硬件路径 **`INT8_ch`（逐通道对称 INT8）** 或 **`LUT6_g32`（6-bit `per_grouped_channel` palettization，`group=32`）**。
-- **为什么 `LUT4` 在端到端被证伪**：
-  - `LM` 降 `LUT4_g32` 虽单步快 `12.5%`，但 logit 分布漂移把 DSpark 投机接受率 `avg_commit` 砸低 `-15%`（几乎吃光提速），并在 Balanced 档诱发提前 EOS 与低频崩塌；
-  - `dspark_draft`（`cos 0.888`）与 `dit`（`cos 0.826`）下 4-bit 均直接崩盘，且 `dspark` 在 `LUT4` 下甚至比 `LUT6` 更费电（`80.0 vs 72.0 mJ`）。
-- **黄金混合精度分工**（固化于 [quant_rules.py](../tools/ace-flash/coreml/quant_rules.py)）：
-  - **带宽密集主力（`music0..5` `6×4L`、`dspark_draft` 5L）** → **`LUT6_g32`**（`group=32` 比 `group=16` 省电 `22%`，`cos 0.991–0.997`，守住 DSpark `avg_commit = 2.73`）；
-  - **计算密集 + 多步 ODE 误差放大（`dit0..2_a/b` `6×4L`）** → **`INT8_ch`**（比 `LUT6` 高 `+9.10 dB`，每片仅慢 `2 ms`）；
-  - **KV 投影与声码器（`dspark_append`、`vocoder_256`）** → **`FP16`**；**词表头（`head_raw`/`head`）** → **`W8`**。
-- **不可盲目照搬的 QNN 优化**：
-  - LM 合并 `3×8L` 在 ANE 上反比 `6×4L` 慢 `+5.5%~+9.9%` 且多耗电 `13.7%`；
-  - QNN 为规避 8 MB VTCM spill 做的 `6×1024 shift_conv` 在无 VTCM 硬墙的 Apple ANE 上反而慢 `2.1×`（`119 vs 56 ms`）且多吃 `7×` 内存。
+- **Hardware quantization limit on M3 Pro**: The M3 Pro (`h15g`) ANE **does not support `int4_block32`** (measured `37.6 s` load, `391 ms` latency, `+938 MiB` memory spike). Use native Apple ANE hardware paths instead: **`INT8_ch` (per-channel symmetric INT8)** or **`LUT6_g32` (6-bit `per_grouped_channel` palettization, `group=32`)**.
+- **Why `LUT4` lost end-to-end**:
+  - Dropping the `LM` to `LUT4_g32` speeds up a single step by `12.5%`, but logit drift slashes DSpark speculative acceptance `avg_commit` by `-15%` (nearly wiping out the speedup) and triggers premature EOS and low-frequency collapse in Balanced mode;
+  - Both `dspark_draft` (`cos 0.888`) and `dit` (`cos 0.826`) break down at 4-bit, and `dspark` actually uses *more* energy at `LUT4` than `LUT6` (`80.0 vs 72.0 mJ`).
+- **Mixed-precision assignment** (encoded in [quant_rules.py](../tools/ace-flash/coreml/quant_rules.py)):
+  - **Bandwidth-bound workhorses (`music0..5` `6×4L`, `dspark_draft` 5L)** → **`LUT6_g32`** (`group=32` uses `22%` less energy than `group=16`, `cos 0.991–0.997`, preserves DSpark `avg_commit = 2.73`);
+  - **Compute-bound + multi-step ODE error amplification (`dit0..2_a/b` `6×4L`)** → **`INT8_ch`** (`+9.10 dB` over `LUT6`, only `2 ms` slower per shard);
+  - **KV projection & vocoder (`dspark_append`, `vocoder_256`)** → **`FP16`**; **vocab head (`head_raw`/`head`)** → **`W8`**.
+- **QNN optimizations that hurt performance on Apple ANE**:
+  - Merging the LM to `3×8L` is `+5.5%~+9.9%` *slower* and uses `13.7%` *more* energy on ANE than `6×4L`;
+  - `6×1024 shift_conv`, used on QNN to avoid an 8 MB VTCM spill wall, runs `2.1×` *slower* (`119 vs 56 ms`) and uses `7×` more memory on Apple ANE, where the same 8 MB VTCM limit did not apply.
 
-### 4. 单代测试必漏跨代坑：安全包络 + 物理/逻辑分片解耦 + 两轮加载门禁
+### 4. Single-Generation Testing Misses Cross-Generation Regressions: Safe Envelopes, Physical/Logical Splits, and a Two-Round Gate <a name="4-&#x5355;&#x4EE3;&#x6D4B;&#x8BD5;&#x5FC5;&#x6F0F;&#x8DE8;&#x4EE3;&#x5751;&#x5B89;&#x5168;&#x5305;&#x7EDC;--&#x7269;&#x7406;&#x903B;&#x8F91;&#x5206;&#x7247;&#x89E3;&#x8026;--&#x4E24;&#x8F6E;&#x52A0;&#x8F7D;&#x95E8;&#x7981;"></a>
 
-- M3 Pro 上表现正常的 **12L 文本塔**与 **8L+Refiner `dit2`**，零改动搬到 M4 Pro (`h16s`) 直接触发 E5RT 缓存失效（冷编 `115 s`、每次热启动仍重编 `28–35 s`、内存暴涨 `+1.86 GiB`）。
-- **永久跨代防雷 3 件套**：
-  1. **单图安全包络硬上限**（[quant_rules.py](../tools/ace-flash/coreml/quant_rules.py)）：每张 `.mlmodelc` 强制 **`≤ 4–6 层`（含 Cross-Attention `≤ 4 层`）、MIL 算子 `≤ 5,500`（`MAX_MIL_OPS_PER_SHARD = 5500`）、权重 `≤ 250 MiB`**；
-  2. **物理/逻辑分片解耦**（[bundle.rs](../crates/voice-apple-coreml/src/bundle.rs)）：Runtime 透明串联 `<id>_a/_b.mlmodelc`，调整未来新芯片物理切分只需发纯数据 `.bbpack`，零业务代码改动；
-  3. **跨代两轮加载门禁**（[compat_gate.py](../tools/ace-flash/coreml/compat_gate.py)）：在 ≥2 代真机对每张子图连续跑两轮，强制断言 `ANE ≥ 95%`、**第 2 次热加载 `< 500 ms` 且 `< 120 MiB`**、`cos ≥ 0.995`、`e5bundlecache` 集合增量 `≤ 32` 且 `round1 ⊆ round2`（零 LRU 淘汰）。
+- The **12L text tower** and **8L+Refiner `dit2`** worked cleanly on M3 Pro, yet moving them unchanged to M4 Pro (`h16s`) immediately triggered E5RT cache invalidation (`115 s` cold compile, `28–35 s` recompile on *every* warm launch, `+1.86 GiB` peak memory).
+- **Three-part cross-generation safeguard**:
+  1. **Hard per-graph safe envelope** ([quant_rules.py](../tools/ace-flash/coreml/quant_rules.py)): Every `.mlmodelc` is capped at **`≤ 4–6 layers` (`≤ 4 layers` with Cross-Attention), `≤ 5,500` MIL ops (`MAX_MIL_OPS_PER_SHARD = 5500`), and `≤ 250 MiB` weights**;
+  2. **Physical/logical shard decoupling** ([bundle.rs](../crates/voice-apple-coreml/src/bundle.rs)): The runtime transparently chains `<id>_a/_b.mlmodelc`, so adjusting physical splits for future Apple chips requires shipping only a data-only `.bbpack` with 0 app code changes;
+  3. **Two-round cross-generation load gate** ([compat_gate.py](../tools/ace-flash/coreml/compat_gate.py)): Run every subgraph for two consecutive rounds on ≥2 generations of real hardware, asserting `ANE ≥ 95%`, **2nd warm load `< 500 ms` and `< 120 MiB`**, `cos ≥ 0.995`, `e5bundlecache` growth `≤ 32`, and `round1 ⊆ round2` (0 LRU evictions).
 
 ---
 
-## Part II · Apple ANE 编译器静默 Bug 与数值 8 条铁律
+## Part II · Silent ANE Compiler Failures and Numerical Safeguards <a name="part-ii--apple-ane-&#x7F16;&#x8BD1;&#x5668;&#x9759;&#x9ED8;-bug-&#x4E0E;&#x6570;&#x503C;-8-&#x6761;&#x94C1;&#x5F8B;"></a>
 
-> CoreML ANE 最危险的特征是 **静默回退与静默算错（零报错、零崩溃，却变慢 10× 或输出严重电音）**。导出阶段必须在量化后的真实 `_mil_program` 上跑自动化 MIL Linter（[ane_layers.py](../tools/ace-flash/coreml/ane_layers.py)），运行期必须通过 `MLComputePlan` 做程序化断言。
+> The sharpest failure mode of Core ML on ANE is **silent fallback and silent miscompilation (no errors, no crashes—just 10× slower execution or severe metallic audio)**. Export must run an automated MIL linter on the *post-quantization* `_mil_program` ([ane_layers.py](../tools/ace-flash/coreml/ane_layers.py)), and runtime must assert residency programmatically via `MLComputePlan`. *(The source heading says eight rules, but the table lists ten (A1–A10).)*
 
-| # | 实测踩坑现象 | 实锤根因（ANE 编译器 / 硬件怪癖） | 强制解法 |
+| # | Observed symptom | Root cause (ANE compiler / hardware quirk) | Required workaround |
 | :-: | :--- | :--- | :--- |
-| **A1** | 4L DiT 跑 `655 ms`、`ANE = 0%` | 2D `nn.Linear`（`[N, C]`）触发 100% 静默 CPU 回退 | 全部线性投影改写为 **4D `[1, C, 1, N]` + `1×1 Conv2d`**（提速 `10×`，`ANE 95.7%–100%`） |
-| **A2** | 4L LM 跑 `49.5 ms`、`+914 MiB`、`ANE = 0%` | 子图边界混用 FP32 与 FP16 I/O | 所有 ANE 子图边界统一 **`fp16` 4D 张量**（降至 `8.19 ms` / `+41.4 MiB` / `ANE 99.7%`） |
-| **A3** | 奇数层反向 GDN `cos_ane = 0.009` 静默算错 | 4D `torch.flip`（MIL `reverse`）在 ANE 上计算错误 | 禁用 `reverse`/`flip`，一律改用静态倒序 **`torch.index_select`** |
-| **A4** | `softplus` 恒偏 `+ln(2) = 0.6931` | `in_proj_a(y) + dt_bias` 后接 `abs()` 触发 ANE `conv+add+abs` 错误融合 | 禁用 MIL `abs`，改用 **`torch.maximum(a, -a)`** |
-| **A5** | MIL `clip` 出现 `+Inf`；padding 噪点污染 L2-norm | 单边 `torch.clamp(min=...)` 把 FP32 `FLT_MAX` 溢出成 FP16 `+Inf`；ANE conv 在 padding 留 `~1e-3` 残噪 | 所有 `clamp` 显式给定有限 `min`/`max`；GDN `q`/`k` 显式乘 **`valid_mask`** |
-| **A6** | `Prompt L3 SNR = -3.71 dB`、`24L cos = 0.234`（**电音元凶 #1**） | 当 `n == head_dim (256)` 时，冗余 2D 往返转置融合进 ANE `o_proj` 发生 2048 通道错排 | Attention 输出直接 **`.permute(0, 2, 1).reshape(1, C, 1, n)`**（修复 `+42.88 dB` 至 `47.13 dB`） |
-| **A7** | `DiT 24L SNR < 9 dB` 严重金属电音（**电音元凶 #2**） | ANE 内置 `F.silu` / `torch.sigmoid` 查表精度地基差（`max_abs = 0.015`），经 GDN + 6 步 ODE 指数放大 | 禁用内置 `silu`/`sigmoid`，改用全负指数、零 FP16 溢出的 **`sigmoid_fast(x) = exp(clamp(x, -14, 0)) / (1 + exp(clamp(-max(x, -x), -14, 0)))`** 与 **`silu_fast(x) = x * sigmoid_fast(x)`**（原生 `exp` 精度 `66.21 dB`，DiT 24L 拉回 `26.47 dB`） |
-| **A8** | 量化 `0/0` NaN 警告；因果 `conv1d` 掉 CPU；`.all` 爆 `5.9 GiB` | ① `1e-6` 在 FP16 下溢为 0；② `F.pad + Conv2d(groups=6144)` 掉 CPU；③ `MLComputeUnitsAll` 跨 ANE/GPU 切图复制巨额张量（Vocoder SNR 跌至 `40.8 dB`） | ① `fix_dead_zero_rows` 用 **`eps = 1e-4`**；② 长序列因果 conv1d 改 4-tap 静态移位；③ **桥接层硬拒 `MLComputeUnitsAll`**（[coreml_bridge.mm](../crates/voice-apple-coreml/objc/coreml_bridge.mm)） |
-| **A9** | `F.pixel_shuffle` 在 FP16 掉 **`0% ANE`**，在 INT8 `C=4096` 发生通道错排 | CoreML MIL `depth_to_space` 在 Apple ANE 编译器上存在静默回退与大通道重排 Bug（叠加上游 5D `tile`/`repeat_interleave` 还会把单体 `vocoder_256` 激活炸到 `6.6 GiB`） | **禁用 `depth_to_space` 与 rank≥5 `tile`/`repeat_interleave`**（已在 [quant_rules.py](../tools/ace-flash/coreml/quant_rules.py) MIL Linter 与 [compat_gate.py](../tools/ace-flash/coreml/compat_gate.py) 硬拦截），一律改写为 **纯 4D 两步 `reshape + permute`**（[export_vocoder_256_ab.py](../tools/ace-flash/coreml/export_vocoder_256_ab.py)） |
-| **A10** | M1 (`H13G`) `music0` Layer 3 输出暴跌至 **`15.21 dB`**（对比 M3 Pro `26.91 dB`，差 `-11.68 dB`） | M1 ANE 编译器将 rank-3 等维 **`transpose(0, 1)`**（如 `[8, 8, 256]`、`[16, 16, 128]`）与下游 3D `att * sigmoid_fast(gate)` 错误融合（零报错、静默算错） | 改写为 **纯 4D 切片 + 异维 `transpose(1, 2)`** 与 4D **`att_4d * sigmoid_fast(gate_4d)`**（M1 H13G 实测恢复 **`26.89 dB`**，0 额外输出；同步清除 `_LmShard4` GDN `prefill_16` `[16, 16, 128]` 与 `DsparkDraft` `[8, 8, 256]` 的等维 3D `transpose(0, 1)`），并在 [quant_rules.py](../tools/ace-flash/coreml/quant_rules.py) 与 [compat_gate.py](../tools/ace-flash/coreml/compat_gate.py)（按函数作用域解析 `const` perm、归一化负轴 `p % 3`）加装硬门禁 |
+| **A1** | 4L DiT takes `655 ms`, `ANE = 0%` | 2D `nn.Linear` (`[N, C]`) triggers 100% silent CPU fallback | Rewrite every linear projection as **4D `[1, C, 1, N]` + `1×1 Conv2d`** (`10×` faster, `ANE 95.7%–100%`) |
+| **A2** | 4L LM takes `49.5 ms`, `+914 MiB`, `ANE = 0%` | Mixing FP32 and FP16 I/O on subgraph boundaries | Standardize all ANE subgraph boundaries on **`fp16` 4D tensors** (drops to `8.19 ms` / `+41.4 MiB` / `ANE 99.7%`) |
+| **A3** | Odd-layer reverse GDN silently produces `cos_ane = 0.009` | 4D `torch.flip` (MIL `reverse`) miscompiles on ANE | Ban `reverse`/`flip`; use static reversed **`torch.index_select`** |
+| **A4** | `softplus` is constantly biased by `+ln(2) = 0.6931` | `in_proj_a(y) + dt_bias` followed by `abs()` triggers faulty ANE `conv+add+abs` fusion | Ban MIL `abs`; use **`torch.maximum(a, -a)`** |
+| **A5** | MIL `clip` produces `+Inf`; padding noise pollutes L2-norm | One-sided `torch.clamp(min=...)` overflows FP32 `FLT_MAX` to FP16 `+Inf`; ANE conv leaves `~1e-3` residual noise in padding | Give every `clamp` explicit finite `min`/`max`; multiply GDN `q`/`k` by **`valid_mask`** |
+| **A6** | `Prompt L3 SNR = -3.71 dB`, `24L cos = 0.234` (**metallic-artifact culprit #1**) | When `n == head_dim (256)`, a redundant 2D round-trip transpose fuses into ANE `o_proj` and scrambles 2048 channels | Go straight from attention output with **`.permute(0, 2, 1).reshape(1, C, 1, n)`** (`+42.88 dB` fix, up to `47.13 dB`) |
+| **A7** | `DiT 24L SNR < 9 dB`, severe metallic artifacts (**culprit #2**) | ANE's built-in `F.silu` / `torch.sigmoid` LUT has a coarse accuracy floor (`max_abs = 0.015`), amplified exponentially through GDN + 6 ODE steps | Ban built-in `silu`/`sigmoid`; replace with all-negative-exponent, FP16-overflow-free **`sigmoid_fast(x) = exp(clamp(x, -14, 0)) / (1 + exp(clamp(-max(x, -x), -14, 0)))`** and **`silu_fast(x) = x * sigmoid_fast(x)`** (native `exp` precision `66.21 dB`, lifting DiT 24L to `26.47 dB`) |
+| **A8** | Quantization `0/0` NaN warning; causal `conv1d` falls back to CPU; `.all` spikes to `5.9 GiB` | (1) `1e-6` underflows to 0 in FP16; (2) `F.pad + Conv2d(groups=6144)` drops to CPU; (3) `MLComputeUnitsAll` copies huge tensors across ANE/GPU splits (Vocoder SNR drops to `40.8 dB`) | (1) `fix_dead_zero_rows` uses **`eps = 1e-4`**; (2) rewrite long-sequence causal conv1d as 4-tap static shifts; (3) **hard-reject `MLComputeUnitsAll` in the bridge** ([coreml_bridge.mm](../crates/voice-apple-coreml/objc/coreml_bridge.mm)) |
+| **A9** | `F.pixel_shuffle` hits **`0% ANE`** in FP16 and scrambles channels at INT8 `C=4096` | Core ML MIL `depth_to_space` triggers silent fallback and high-channel permutation bugs on the Apple ANE compiler (and upstream 5D `tile`/`repeat_interleave` drives monolithic `vocoder_256` activations to `6.6 GiB`) | **Ban `depth_to_space` and rank≥5 `tile`/`repeat_interleave`** (hard-enforced in [quant_rules.py](../tools/ace-flash/coreml/quant_rules.py) MIL linter and [compat_gate.py](../tools/ace-flash/coreml/compat_gate.py)); rewrite as **pure 4D two-step `reshape + permute`** ([export_vocoder_256_ab.py](../tools/ace-flash/coreml/export_vocoder_256_ab.py)) |
+| **A10** | M1 (`H13G`) `music0` Layer 3 output drops to **`15.21 dB`** (vs M3 Pro `26.91 dB`, `-11.68 dB` gap) | M1 ANE compiler mis-fuses rank-3 equal-dimension **`transpose(0, 1)`** (e.g., `[8, 8, 256]`, `[16, 16, 128]`) into downstream 3D `att * sigmoid_fast(gate)` (no error, silent corruption) | Rewrite as **pure 4D slice + unequal-dim `transpose(1, 2)`** and 4D **`att_4d * sigmoid_fast(gate_4d)`** (M1 H13G recovers **`26.89 dB`**, 0 extra outputs; also clears equal-dim 3D `transpose(0, 1)` in `_LmShard4` GDN `prefill_16` `[16, 16, 128]` and `DsparkDraft` `[8, 8, 256]`), and add hard gates in [quant_rules.py](../tools/ace-flash/coreml/quant_rules.py) and [compat_gate.py](../tools/ace-flash/coreml/compat_gate.py) (resolving `const` perm per function scope and normalizing negative axes via `p % 3`) |
 
-### 8 GB iPad Pro (M1) `vocoder_256` OOM → 纯 FP16 两片条带解码（`T=160, halo=16`）实测规律
+### 8 GB iPad Pro (M1) `vocoder_256` OOM → Pure FP16 Two-Shard Strip Decoding (`T=160, halo=16`) <a name="8-gb-ipad-pro-m1-vocoder_256-oom--&#x7EAF;-fp16-&#x4E24;&#x7247;&#x6761;&#x5E26;&#x89E3;&#x7801;t160-halo16&#x5B9E;&#x6D4B;&#x89C4;&#x5F8B;"></a>
 
-- **问题现象**：单体 `vocoder_256.mlmodelc` 在 16/24 GB Mac 上运行顺畅，但在 **8 GB M1 iPad Pro** 上触发 `6.6 GiB` 瞬时峰值导致 Jetsam OOM。根因并非权重大小，而是 `blocks_3..7` 的高分辨率 2D 激活与 5D `tile`/`repeat_interleave` 张量驻留；**切忌盲目对声码器上 INT8/LUT6 量化**（无助于峰值激活且损失重建精度）。
-- **正解架构**：保持 **100% 纯 FP16**，在 `block.2` 后精确切分为两片（[vocoder.rs](../crates/voice-apple-coreml/src/vocoder.rs) + [export_vocoder_256_ab.py](../tools/ace-flash/coreml/export_vocoder_256_ab.py)），稳态活跃槽位由 16（32 bundle）变为 **17（34 bundle）**，峰值 **23（46 bundle）**：
-  - `vocoder_256_a.mlmodelc`（`bn + blocks_0..2`，`329.4 MiB`）：`[256, 128] FP16 → [2, 512, 1024, 32] FP16`；
-  - `vocoder_256_b.mlmodelc`（`blocks_3..7 + out_conv`，`32.85 MiB`）：`[1, 512, T, 32] FP16 → [1, 2, T, 2048] FP16`，按精确感受野下界 `halo >= 5*2+3 = 13`（默认 `T=160, halo=16`，每声道 8 条带）做重叠条带解码并无缝拼接；`strip_steps` 由 `accel_bundle_manifest.json`（`coreml_vocoder_256`）与 `model.mil` 交叉校验，Rust 零硬编码宽度。
-- **双机实测验收**：
-  - **8 GB M1 iPad Pro**：`vocoder_256_a` 冷编峰值 **`599–849 MiB`** / 约 **`300 ms`**；`vocoder_256_b`（`T=160`）冷编 **`1.46 s` / `1.74 GiB`**，热态 **`251–273 ms` / `1.75 GiB`（稳压 `<= 1.8 GiB` 安全线）**；
-  - **M3 Pro / 精度**：端到端声码器反比单体快 **`+6.4%`**，STFT 重建 SNR **`59.25 dB`（无损级）**。
+- **Symptom**: Monolithic `vocoder_256.mlmodelc` runs cleanly on 16/24 GB Macs, yet hits a `6.6 GiB` transient peak and Jetsam OOM on an **8 GB M1 iPad Pro**. The culprit is not weight size—it is high-resolution 2D activations in `blocks_3..7` plus resident 5D `tile`/`repeat_interleave` tensors; **do not blindly quantize the vocoder to INT8/LUT6** (it doesn't shrink peak activations and degrades reconstruction fidelity).
+- **Two-shard fix**: Stay **100% pure FP16**, splitting cleanly after `block.2` ([vocoder.rs](../crates/voice-apple-coreml/src/vocoder.rs) + [export_vocoder_256_ab.py](../tools/ace-flash/coreml/export_vocoder_256_ab.py)); steady-state active slots move from 16 (32 bundles) to **17 (34 bundles)**, peak **23 (46 bundles)**:
+  - `vocoder_256_a.mlmodelc` (`bn + blocks_0..2`, `329.4 MiB`): `[256, 128] FP16 → [2, 512, 1024, 32] FP16`;
+  - `vocoder_256_b.mlmodelc` (`blocks_3..7 + out_conv`, `32.85 MiB`): `[1, 512, T, 32] FP16 → [1, 2, T, 2048] FP16`, running overlapped strip decoding with exact receptive-field lower bound `halo >= 5*2+3 = 13` (default `T=160, halo=16`, 8 strips per channel) and seamless stitching; `strip_steps` is cross-checked between `accel_bundle_manifest.json` (`coreml_vocoder_256`) and `model.mil` with 0 hardcoded widths in Rust.
+- **Measured on M1 iPad Pro and M3 Pro**:
+  - **8 GB M1 iPad Pro**: `vocoder_256_a` cold compile peaks at **`599–849 MiB`** / ~**`300 ms`**; `vocoder_256_b` (`T=160`) cold compiles at **`1.46 s` / `1.74 GiB`** and runs warm at **`251–273 ms` / `1.75 GiB` (held at `<= 1.8 GiB`)**;
+  - **M3 Pro / quality**: End-to-end vocoder runs **`+6.4%` faster** than monolithic, with STFT reconstruction SNR **`59.25 dB` (lossless-grade)**.
 
 ---
 
-## Part III · Rust / Xcode / iOS 工具链与运行态避坑清单
+## Part III · Rust, Xcode, and iOS Toolchain & Runtime Checklist <a name="part-iii--rust--xcode--ios-&#x5DE5;&#x5177;&#x94FE;&#x4E0E;&#x8FD0;&#x884C;&#x6001;&#x907F;&#x5751;&#x6E05;&#x5355;"></a>
 
-### 1. XCFramework & Rust 静态库打包 4 大坑（[build-ios-xcframework.sh](../scripts/build-ios-xcframework.sh)）
-- **LLVM Bitcode 版本冲突**：`rustc`（LLVM 23）默认开启 LTO 会写入新版 bitcode，被 Xcode Apple LLVM 17 拒链（`Unknown attribute kind (102)`）→ 必须传 `--config 'profile.release.lto=false'`。
-- **导出符号被剥空**：workspace 默认 `strip="symbols"` 会把全部 Rust `extern "C"` 导出符号剥光 → 必须传 `--config 'profile.release.strip="none"'`，并配 `nm -gU` 自动校验关键符号。
-- **Deployment Target 告警**：必须显式设 `IPHONEOS_DEPLOYMENT_TARGET=18.0` / `MACOSX_DEPLOYMENT_TARGET=15.0`。
-- **ObjC `+load` 隐式注册被 dead-strip**：Swift / Flutter 宿主漏配 `-ObjC` 时 `+[BellbirdAppleBackendLoader load]` 静默不执行 → 保留 0 参数幂等显式注册入口 `bellbird_register_apple_backends()`（[bellbird_apple.h](../crates/voice-ios/include/bellbird_apple.h)）双保险。
+### 1. Four XCFramework & Rust Staticlib Gotchas ([build-ios-xcframework.sh](../scripts/build-ios-xcframework.sh)) <a name="1-xcframework--rust-&#x9759;&#x6001;&#x5E93;&#x6253;&#x5305;-4-&#x5927;&#x5751;build-ios-xcframeworksh"></a>
+- **LLVM bitcode version mismatch**: `rustc` (LLVM 23) enables LTO by default and emits newer bitcode rejected by Xcode's Apple LLVM 17 (`Unknown attribute kind (102)`) → pass `--config 'profile.release.lto=false'`.
+- **Exported symbols stripped away**: The workspace default `strip="symbols"` removes all Rust `extern "C"` exports → pass `--config 'profile.release.strip="none"'`, and verify critical symbols automatically via `nm -gU`.
+- **Deployment target warnings**: Explicitly set `IPHONEOS_DEPLOYMENT_TARGET=18.0` / `MACOSX_DEPLOYMENT_TARGET=15.0`.
+- **ObjC `+load` implicit registration dead-stripped**: If a Swift / Flutter host omits `-ObjC`, `+[BellbirdAppleBackendLoader load]` silently never runs → keep the 0-arg idempotent explicit entry point `bellbird_register_apple_backends()` ([bellbird_apple.h](../crates/voice-ios/include/bellbird_apple.h)) alongside `+load`.
 
-### 2. Mac 开发机 Cargo 与 Apple Clang / SIMD 差异
-- **本地 `cranelift` 冲突**：若开发机 `~/.cargo/config.toml` 配置了 `codegen-backend = "cranelift"`，需显式设置 `RUSTUP_TOOLCHAIN=stable RUSTC_BOOTSTRAP=1 CARGO_PROFILE_DEV_CODEGEN_BACKEND=llvm`。
-- **SME2 汇编与 R2 守卫**：[voice-hal/build.rs](../crates/voice-hal/build.rs) 在 `target_vendor = "apple"` 下跳过依赖 Linux `___arm_tpidr2_save` 的 SME2 汇编，保留 `base + fp16 + dotprod + i8mm` 全套 KleidiAI 加速；所有 ARM64 NEON `f32<->f16` 与 4×4 转置收口在 [quant.rs](../crates/voice-hal/src/cpu/quant.rs)（严守 R2：`voice-hal` 外 0 处 `core::arch`/`std::arch`，其中 4×4 转置让 `head_raw` unpack 提速 `19.3×`）。
+### 2. Local Cargo, Apple Clang, and SIMD Differences on macOS <a name="2-mac-&#x5F00;&#x53D1;&#x673A;-cargo-&#x4E0E;-apple-clang--simd-&#x5DEE;&#x5F02;"></a>
+- **Local `cranelift` clash**: If `~/.cargo/config.toml` sets `codegen-backend = "cranelift"`, override with `RUSTUP_TOOLCHAIN=stable RUSTC_BOOTSTRAP=1 CARGO_PROFILE_DEV_CODEGEN_BACKEND=llvm`.
+- **SME2 assembly & R2 guard**: [voice-hal/build.rs](../crates/voice-hal/build.rs) skips SME2 assembly that relies on Linux's `___arm_tpidr2_save` when `target_vendor = "apple"`, retaining full `base + fp16 + dotprod + i8mm` KleidiAI acceleration; all ARM64 NEON `f32<->f16` and 4×4 transpose kernels are centralized in [quant.rs](../crates/voice-hal/src/cpu/quant.rs) (enforcing R2: 0 `core::arch`/`std::arch` outside `voice-hal`; the 4×4 transpose speeds up `head_raw` unpack by `19.3×`).
 
-### 3. 多核并行陷阱（48 核 Linux 隐藏、5 P 核 M3 Pro 秒炸）
-- `ClusterThreadPool::parallel_chunks_mut(&mut slice, chunk_len, |chunk_start, sub| ...)` 传入回调的是**多块切片 `sub`**（`(chunk_end - chunk_start) * chunk_len`）而非单块。在 48 核 Linux CI 上常因每核只分到 1 块而被掩盖，到 5 P 核 M3 Pro 上立刻越界 panic。回调内必须迭代 `sub.chunks_exact_mut(stride)` 并配 2 核线程池回归测试（[text_tower.rs](../crates/voice-apple-coreml/src/cpu_stages/text_tower.rs)）。
+### 3. Multi-Core Parallelism Bug (Masked on 48-Core Linux, Crashes on 5-P-Core M3 Pro) <a name="3-&#x591A;&#x6838;&#x5E76;&#x884C;&#x9677;&#x9631;48-&#x6838;-linux-&#x9690;&#x85CF;5-p-&#x6838;-m3-pro-&#x79D2;&#x70B8;"></a>
+- `ClusterThreadPool::parallel_chunks_mut(&mut slice, chunk_len, |chunk_start, sub| ...)` passes a **multi-chunk slice `sub`** (`(chunk_end - chunk_start) * chunk_len`), not a single chunk. On 48-core Linux CI each worker often receives 1 chunk, masking the bug—on a 5-P-core M3 Pro it panics out of bounds immediately. Always iterate `sub.chunks_exact_mut(stride)` inside the callback and back it with a 2-core thread-pool regression test ([text_tower.rs](../crates/voice-apple-coreml/src/cpu_stages/text_tower.rs)).
 
-### 4. iOS 运行态内存（Jetsam）、并发与系统接入纪律
-- **惰性 Slot 分配（R8）**：[backend.rs](../crates/voice-apple-coreml/src/backend.rs) 将 4 个有状态槽改为 `[Option<Box<...>>; 4]` 按需分配，立省 `146–278 MiB` 闲置物理内存；Text Tower Q4 堆随子图生命周期释放并在 `Drop` 调用 `advise_dontneed_prefix` 回收干净页。
-- **事务性状态提交 + 短锁**：写入持久化 KV / GDN 前必须校验全部有效行 FP16 有限性（DSpark 必须跳过无效 padding 尾行防误 poison）；`CoreMlModel::open` 磁盘与编译 I/O 严禁持有状态锁；FFI 层用生命周期借用 `CoreMlInput<'a>`/`CoreMlOutput<'a>` + `compile_fail` doctest 根除悬垂指针（[ffi.rs](../crates/voice-apple-coreml/src/ffi.rs)）。
-- **懒编译 + 小 Batch 复用热函数**：`LazyCoreMlFn` 确保未调用分支绝不编译入 E5RT 缓存；点对点小 batch（`n=1` / `rem=1..3`）零填充复用热态 `n=8` / `n=4` 函数，实省 22 条缓存槽。
-- **首次冷编与缓存运维**：App 首次下载 `.bbpack` 或 iOS 系统升级后，必须按单片串行 `open → drop` 预热防 `anecompilerd` 并发 OOM；换包先清旧 `e5bundlecache` 防 LRU 抖动；iOS 宿主必须启用自助 Entitlement `com.apple.developer.kernel.increased-memory-limit`；父 `.qtts` 打包启用 `--omit-vk-blob`（[pack_ace_qtts.py](../tools/ace-flash/npu/pack_ace_qtts.py)）直省 `345 MiB`。
-- **原生拓扑与硬件准入**：[topology.rs](../crates/voice-hal/src/runtime/topology.rs) 用 `sysctlbyname`（`hw.perflevel0/1`）识别 P/E 核、[thread_pool.rs](../crates/voice-hal/src/runtime/thread_pool.rs) 映射 `pthread_set_qos_class_self_np`、热控接入 `NSProcessInfo.thermalState`；iOS 模拟器直接 `Denied`，真机经 `AllowSelfProbe("apple")` 由 [factory.rs](../crates/voice-apple-coreml/src/factory.rs) 调 `[MLModel availableComputeDevices]` 实探 ANE 后升级 `NpuCapability::apple_ane()`。
+### 4. iOS Memory (Jetsam), Concurrency, and OS Integration Practices <a name="4-ios-&#x8FD0;&#x884C;&#x6001;&#x5185;&#x5B58;jetsam&#x5E76;&#x53D1;&#x4E0E;&#x7CFB;&#x7EDF;&#x63A5;&#x5165;&#x7EAA;&#x5F8B;"></a>
+- **Lazy slot allocation (R8)**: [backend.rs](../crates/voice-apple-coreml/src/backend.rs) changes the 4 stateful slots to `[Option<Box<...>>; 4]` allocated on demand, immediately saving `146–278 MiB` of idle physical memory; Text Tower Q4 heap frees with the subgraph lifecycle and calls `advise_dontneed_prefix` on `Drop` to reclaim clean pages.
+- **Transactional state commits + short locks**: Verify FP16 finiteness across all valid rows before committing persistent KV / GDN state (DSpark must skip invalid padding tail rows to avoid false poisoning); never hold the state lock during `CoreMlModel::open` disk/compile I/O; use lifetime-borrowed `CoreMlInput<'a>`/`CoreMlOutput<'a>` + `compile_fail` doctests in FFI to eliminate dangling pointers ([ffi.rs](../crates/voice-apple-coreml/src/ffi.rs)).
+- **Lazy compilation + small-batch reuse of hot functions**: `LazyCoreMlFn` keeps uncalled branches out of the E5RT cache; point/small batches (`n=1` / `rem=1..3`) zero-pad into the hot `n=8` / `n=4` functions, saving 22 cache slots.
+- **First-run cold compile & cache ops**: On first `.bbpack` download or after an iOS update, warm up shards serially (`open → drop`) to prevent concurrent `anecompilerd` OOMs; clear old `e5bundlecache` entries when swapping packs to avoid LRU thrashing; iOS hosts must enable the standard entitlement `com.apple.developer.kernel.increased-memory-limit`; parent `.qtts` packing passes `--omit-vk-blob` ([pack_ace_qtts.py](../tools/ace-flash/npu/pack_ace_qtts.py)) to save `345 MiB` directly.
+- **Native topology & hardware admission**: [topology.rs](../crates/voice-hal/src/runtime/topology.rs) uses `sysctlbyname` (`hw.perflevel0/1`) to identify P/E cores, [thread_pool.rs](../crates/voice-hal/src/runtime/thread_pool.rs) maps `pthread_set_qos_class_self_np`, and thermal throttling hooks into `NSProcessInfo.thermalState`; the iOS Simulator is directly `Denied`, while real devices enter via `AllowSelfProbe("apple")` where [factory.rs](../crates/voice-apple-coreml/src/factory.rs) queries `[MLModel availableComputeDevices]` before promoting to `NpuCapability::apple_ane()`.
 
-### 5. 零 `sudo` 硬件功耗验证法（AppleSMC 10 Hz 分轨）
-- 在 M3 / M4 Pro 上调优时，不要只看单模块墙钟或凭感觉猜热稳态——通过用户态 IOKit 10 Hz 采样 AppleSMC 真实供电轨（`PHPC` SoC 总功耗 / `PG0C` GPU / `PP0C` CPU / `PPSC` ANE+Fabric / `PZD1` DRAM / `PSTR` 整机），**先做四态校准（Idle / 纯 ANE / 纯 GPU / 纯 CPU）确认通道物理归属**，再结合端到端积分焦耳与峰值瓦特做「速度–功耗–内存–音质」帕累托选型。
+### 5. Sudo-Free Hardware Power Profiling (AppleSMC 10 Hz Per-Rail) <a name="5-&#x96F6;-sudo-&#x786C;&#x4EF6;&#x529F;&#x8017;&#x9A8C;&#x8BC1;&#x6CD5;applesmc-10-hz-&#x5206;&#x8F68;"></a>
+- When tuning on M3 Pro / M4 Pro, don't rely only on single-module wall-clock times or guess at thermal steady state—sample real AppleSMC power rails at 10 Hz from user space via IOKit (`PHPC` total SoC / `PG0C` GPU / `PP0C` CPU / `PPSC` ANE+Fabric / `PZD1` DRAM / `PSTR` wall/system). **Always run a four-state calibration first (Idle / ANE-only / GPU-only / CPU-only) to confirm physical rail attribution**, then pick Pareto-optimal designs across integrated joules, peak watts, memory, and audio quality.
