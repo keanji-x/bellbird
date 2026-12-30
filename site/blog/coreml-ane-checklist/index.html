@@ -9,7 +9,7 @@
     </title>
     <meta
       name="description"
-      content="Systems-engineering verification of Core ML deployment on the Apple Neural Engine: MLComputePlan auditing, tensor layout and FP16 boundary fixes, compute-unit isolation, and cold-start memory and numerical parity checks."
+      content="Core ML silently falls back to CPU with zero warnings. Four practical checks for Apple Neural Engine placement, layout and FP16 boundaries, compute-unit isolation, and cold-start memory plus numerical parity."
     />
     <link
       rel="canonical"
@@ -23,7 +23,7 @@
     />
     <meta
       property="og:description"
-      content="Systems-engineering verification of Core ML deployment on the Apple Neural Engine: MLComputePlan auditing, tensor layout and FP16 boundary fixes, compute-unit isolation, and cold-start memory and numerical parity checks."
+      content="Core ML silently falls back to CPU with zero warnings. Four practical checks for Apple Neural Engine placement, layout and FP16 boundaries, compute-unit isolation, and cold-start memory plus numerical parity."
     />
     <meta
       property="og:url"
@@ -79,8 +79,8 @@
             Why your Core ML model isn’t actually running on the Neural Engine
           </h1>
           <p class="article-subtitle">
-            Empirical checks for verifying Apple Neural Engine placement,
-            compute-unit isolation, memory headroom, and numerical parity in
+            Four practical checks for Apple Neural Engine placement,
+            compute-unit isolation, cold-start memory, and numerical parity in
             Core ML.
           </p>
           <p class="article-byline">
@@ -93,36 +93,33 @@
         </header>
 
         <p>
-          Core ML compiles and executes converted PyTorch models without raising
-          errors or console warnings even when unsupported tensor layouts,
-          boundary precisions, or operators silently fall back to the CPU—whether
-          <code>computeUnits</code> is left at its default <code>.all</code> or
-          set to <code>.cpuAndNeuralEngine</code>. In
+          Core ML will happily compile and run your converted PyTorch model with
+          zero errors and zero console warnings—even while silently falling back
+          to the CPU. That happens whether <code>computeUnits</code> stays at
+          its default <code>.all</code> or is explicitly set to
+          <code>.cpuAndNeuralEngine</code>. When we tracked down
+          boundary-precision fallbacks in a 4-layer language-model block for
           <a
             href="https://github.com/keanji-x/bellbird"
             target="_blank"
             rel="noopener"
             >bellbird</a
-          >’s Apple M3 Pro benchmarks, removing boundary-precision fallbacks
-          cut a 4-layer language-model block from
-          <code>49.5 ms</code> (<code>+914 MiB</code> extra memory,
-          <code>0%</code> ANE) to <code>8.19 ms</code>
-          (<code>+41.4 MiB</code>, <code>99.7%</code> estimated ANE cost share).
-          This article documents the four verification stages
-          required to achieve reliable Apple Neural Engine (ANE) execution:
-          static placement auditing with <code>MLComputePlan</code>, tensor
-          layout and boundary-precision fixes, compute-unit isolation on iOS and
-          unified memory, and cold-start memory and numerical parity checks.
+          >
+          on an Apple M3 Pro, fixing them took estimated Apple Neural Engine
+          (ANE) placement from <code>0%</code> to <code>99.7%</code> and ran the
+          block <code>6×</code> faster. Here are the four checks we use to make
+          sure a model actually runs on the ANE—and stays fast, quiet, and
+          numerically sound once it gets there.
         </p>
 
         <h2>1. Static Placement Auditing with <code>MLComputePlan</code></h2>
 
         <p>
-          Use <code>MLComputePlan</code> (iOS 17.4+ and macOS 14.4+) to check
-          which device Core ML prefers for each operation. Weighting operations
-          by estimated cost keeps cheap CPU shape operations from obscuring
-          expensive linear layers. In bellbird, a separate automated check requires
-          an estimated ANE share of <code>&gt;= 95%</code> for the targeted subgraphs.
+          Start with <code>MLComputePlan</code> (iOS 17.4+ and macOS 14.4+) to
+          see which device Core ML prefers for each op. Weight each op by its
+          estimated cost so cheap CPU shape ops don’t hide expensive linear
+          layers; in bellbird, a separate automated check requires an estimated
+          ANE share of <code>&gt;= 95%</code> for the targeted subgraphs.
         </p>
 
         <div class="code-block">
@@ -253,25 +250,23 @@
         </div>
 
         <p>
-          Individual operators follow the same silent fallback behavior: in FP16
-          exports, <code>F.pixel_shuffle</code> (Core ML MIL
-          <code>depth_to_space</code>) also dropped to <code>0% ANE</code> and
-          required rewriting as a pure 4D two-step
+          Single operators fail the same quiet way: in FP16 exports,
+          <code>F.pixel_shuffle</code> (Core ML MIL
+          <code>depth_to_space</code>) dropped straight to <code>0% ANE</code>
+          until we rewrote it as a pure 4D two-step
           <code>reshape + permute</code> sequence.
         </p>
 
         <h3>Uniform FP16 4D subgraph boundaries</h3>
 
         <p>
-          Declaring every subgraph input and output as an explicit FP16 4D
-          tensor during <code>coremltools</code> conversion—and supplying FP16
-          buffers directly at runtime—eliminates implicit boundary casts that
-          can displace an entire FP16 subgraph onto the CPU. In bellbird’s
-          4-layer language-model subgraph on M3 Pro, mixed FP32/FP16 boundary
-          I/O forced a complete CPU fallback alongside nearly a gigabyte of
-          additional memory overhead, whereas uniform FP16 4D I/O restored
-          <code>99.7%</code> estimated ANE placement and cut latency by
-          <code>6.0×</code>.
+          Even one FP32 tensor at a subgraph boundary can insert implicit casts
+          that push an otherwise valid FP16 block back onto the CPU. Declare
+          every subgraph input and output as an explicit FP16 4D tensor during
+          <code>coremltools</code> conversion, and pass FP16 buffers directly at
+          runtime. The table below shows what both fixes—4D
+          <code>1×1</code> convolutions and uniform FP16 I/O—changed on an Apple
+          M3 Pro.
         </p>
 
         <figure class="table-figure">
@@ -348,11 +343,12 @@
         <h2>3. Compute-Unit Isolation on iOS and Unified Memory</h2>
 
         <p>
-          Leaving <code>computeUnits</code> at its default <code>.all</code>
-          exposes iOS and Apple Silicon workloads to two runtime hazards—iOS
-          background Metal restrictions and unified-memory GPU/ANE contention—so
-          workloads targeting predictable background execution and power should
-          pin inference explicitly to <code>.cpuAndNeuralEngine</code>.
+          Leave <code>computeUnits</code> at its default <code>.all</code> and
+          two surprises hit in production: locking an iPhone screen can abort
+          inference with a background Metal error, and letting the GPU run
+          alongside the ANE pushed whole-chip peak power to
+          <code>43.8 W</code> on our M3 Pro. Pinning Core ML to
+          <code>.cpuAndNeuralEngine</code> sidesteps both.
         </p>
 
         <ol>
@@ -369,36 +365,37 @@
           </li>
           <li>
             <strong>Unified-memory bandwidth contention and power draw.</strong>
-            In 10 Hz AppleSMC power-rail telemetry on an M3 Pro (recorded in
+            Using 10 Hz AppleSMC power-rail telemetry on an M3 Pro (recorded in
             <a
               href="https://github.com/keanji-x/bellbird/blob/main/docs/APPLE_ANE_KNOWHOW.md"
               target="_blank"
               rel="noopener"
               ><code>APPLE_ANE_KNOWHOW.md</code></a
-            >), bellbird compared two full-pipeline scheduling architectures on
-            a <code>28.16 s</code> stereo track: running the audio vocoder on
-            Core ML GPU concurrently with an ANE language-model stage versus
-            sequential CPU+ANE (zero-GPU) execution on <code>.cpuAndNeuralEngine</code>.
-            Under concurrent GPU and ANE scheduling, GPU vocoder execution drove
-            full-track peak SoC power to <code>41.7–43.8 W</code> (with the GPU
-            rail at <code>27.8 W</code>).
-            Sequential CPU+ANE (zero-GPU) execution completed the same
-            <code>28.16 s</code> track in <code>26.8 s</code> at
-            <code>19.9 W</code> peak SoC power and <code>368 J</code> total
-            SoC energy (down from <code>610–709 J</code>).
-            Because the comparison covers a full scheduling change, profile
-            GPU/ANE overlap on your hardware before relying on <code>.all</code>.
+            >), we compared two full-pipeline schedules on a
+            <code>28.16 s</code> stereo track: running the audio vocoder on Core
+            ML GPU concurrently with an ANE language-model stage versus
+            sequential CPU+ANE (zero-GPU) execution on
+            <code>.cpuAndNeuralEngine</code>. Under concurrent GPU and ANE
+            scheduling, the GPU vocoder drove full-track peak SoC power to
+            <code>41.7–43.8 W</code> (with the GPU rail at
+            <code>27.8 W</code>). Sequential CPU+ANE (zero-GPU) execution
+            finished the same <code>28.16 s</code> track in
+            <code>26.8 s</code> at <code>19.9 W</code> peak SoC power and
+            <code>368 J</code> total SoC energy (down from
+            <code>610–709 J</code>). Because this comparison covers a full
+            scheduling change, profile GPU/ANE overlap on your own hardware
+            before relying on <code>.all</code>.
           </li>
         </ol>
 
         <h2>4. Cold-Start Memory Footprint and Numerical Parity</h2>
 
         <p>
-          Before shipping an ANE-isolated model that passes the
-          <code>&gt;= 95%</code> static placement gate, two runtime properties
-          must be validated directly on target hardware: peak memory during cold
-          compilation and inference on the smallest supported device, and output
-          numerical parity against <code>.cpuOnly</code>.
+          Even after a model clears the <code>&gt;= 95%</code> static placement
+          gate on <code>.cpuAndNeuralEngine</code>, test two runtime properties
+          directly on target hardware before shipping: peak memory from a cold
+          compile on your smallest supported device, and numerical parity
+          against <code>.cpuOnly</code>.
         </p>
 
         <ul>
@@ -410,25 +407,24 @@
             for the host device’s Neural Engine and writes the result to the
             system compilation cache. Subsequent warm-cache launches hide
             compilation spikes, whereas a fresh install or large intermediate
-            activations can push peak memory past iOS/iPadOS Jetsam memory limits on 8 GB iPads and iPhones. Measure both clean
+            activations can push peak memory past iOS/iPadOS Jetsam limits on 8 GB iPads and iPhones. Measure both clean
             cold-cache loads and warm steady-state runs on the lowest-memory
             target device.
           </li>
           <li>
             <strong>Numerical parity against <code>.cpuOnly</code>.</strong>
-            Passing static placement checks does not guarantee equivalent
-            arithmetic on the ANE. Certain standard PyTorch operations
-            miscompile silently without throwing errors: 4D
-            <code>torch.flip</code> (MIL <code>reverse</code>) produced
-            corrupted outputs (<code>cos = 0.009</code> in a 4D
-            sequence-reversal layer) and required replacement with static
-            reversed <code>torch.index_select</code>, while one-sided
-            <code>torch.clamp(min=...)</code> overflowed FP32
-            <code>FLT_MAX</code> into FP16 <code>+Inf</code> until given
-            explicit finite <code>min</code> and <code>max</code> bounds.
-            Comparing <code>.cpuAndNeuralEngine</code> outputs against
-            <code>.cpuOnly</code> on identical inputs via cosine similarity or
-            maximum error isolates compiler miscompilations early.
+            A model can pass every static placement check cleanly and still
+            silently output garbage on the ANE. We hit two standard PyTorch ops
+            that miscompiled without throwing a single error: 4D
+            <code>torch.flip</code> (MIL <code>reverse</code>) scrambled a
+            sequence-reversal layer down to <code>cos = 0.009</code> until we
+            replaced it with a static reversed <code>torch.index_select</code>,
+            and one-sided <code>torch.clamp(min=...)</code> overflowed FP32
+            <code>FLT_MAX</code> into FP16 <code>+Inf</code> until we gave it
+            explicit finite <code>min</code> and <code>max</code> bounds. Always
+            run identical inputs through <code>.cpuAndNeuralEngine</code> and
+            <code>.cpuOnly</code> and check cosine similarity or maximum error
+            before trusting a converted graph.
           </li>
         </ul>
 
