@@ -7,6 +7,13 @@
     <description>Notes on building an offline audio engine for phones and laptops.</description>
     <language>en</language>
     <item>
+      <title>Lyric Alignment from a Single Attention Head</title>
+      <link>https://keanji-x.github.io/bellbird/blog/lyric-alignment-single-head/</link>
+      <guid isPermaLink="true">https://keanji-x.github.io/bellbird/blog/lyric-alignment-single-head/</guid>
+      <pubDate>Wed, 30 Dec 2026 06:20:00 GMT</pubDate>
+      <description>Extracting a monotonic alignment signal from a single ACE Music Flash attention head, decoding it with a line-contiguous, partial-end Rust Viterbi aligner in 226.08 µs p50 on Apple M3 Pro, and measuring timing calibration and streaming prefix limits against a Whisper base reference.</description>
+    </item>
+    <item>
       <title>Why your Core ML model isn’t actually running on the Neural Engine</title>
       <link>https://keanji-x.github.io/bellbird/blog/coreml-ane-checklist/</link>
       <guid isPermaLink="true">https://keanji-x.github.io/bellbird/blog/coreml-ane-checklist/</guid>
