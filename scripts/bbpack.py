@@ -1641,18 +1641,14 @@ def _write_zip_entry_from_file(
     _assert_regular_file_no_symlink(src)
     info = zipfile.ZipInfo(filename=arc_path, date_time=ZIP_FIXED_DATE_TIME)
     info.compress_type = compress_type
+    info._compresslevel = compresslevel
     info.external_attr = (stat.S_IFREG | 0o644) << 16
-    prev_level = zf.compresslevel
-    zf.compresslevel = compresslevel
-    try:
-        with src.open("rb") as fin, zf.open(info, mode="w", force_zip64=True) as fout:
-            while True:
-                chunk = fin.read(HASH_CHUNK_BYTES)
-                if not chunk:
-                    break
-                fout.write(chunk)
-    finally:
-        zf.compresslevel = prev_level
+    with src.open("rb") as fin, zf.open(info, mode="w", force_zip64=True) as fout:
+        while True:
+            chunk = fin.read(HASH_CHUNK_BYTES)
+            if not chunk:
+                break
+            fout.write(chunk)
 
 
 def _write_zip_entry_from_bytes(zf: zipfile.ZipFile, arc_path: str, data: bytes, compress_type: int) -> None:

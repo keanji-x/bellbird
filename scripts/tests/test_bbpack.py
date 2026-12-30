@@ -2273,10 +2273,26 @@ def test_coreml_16slot_slim_v2_and_compress_qtts(
     bbpack.main(["keygen", "--private-key", str(priv)])
     pub = capsys.readouterr().out.strip()
     fp_ok = bytes.fromhex("0123456789abcdef0123456789abcdef")
-    # Compressible payload to verify --compress-qtts shrinks ZIP vs default ZIP_STORED.
-    qtts_bytes = _make_qtts_bytes(fp=fp_ok, body=(b"\x11\x22\x33\x44" * 4096))
+    # Semi-compressible payload where DEFLATE level 1 and level 6 produce distinct byte lengths.
+    import random
+
+    rng = random.Random(2026)
+    semi_body = (
+        bytes(rng.getrandbits(8) for _ in range(16384))
+        + (b"ACE_QTTS_BLOCK_0123456789ABCDEF" * 512)
+        + bytes(rng.getrandbits(8) % 64 for _ in range(32768))
+    )
+    qtts_bytes = _make_qtts_bytes(fp=fp_ok, body=semi_body)
     qtts = tmp_path / "ace.qtts"
     qtts.write_bytes(qtts_bytes)
+
+    def _raw_deflate_len(data: bytes, level: int) -> int:
+        c = zlib.compressobj(level, zlib.DEFLATED, -zlib.MAX_WBITS)
+        return len(c.compress(data) + c.flush())
+
+    l1_len = _raw_deflate_len(qtts_bytes, 1)
+    l6_len = _raw_deflate_len(qtts_bytes, 6)
+    assert l1_len != l6_len
 
     def _make_slim_v2_dir(name: str) -> Path:
         d = _make_16slot_coreml_accel_dir(
@@ -2326,12 +2342,16 @@ def test_coreml_16slot_slim_v2_and_compress_qtts(
         assert zf.getinfo(f"accel/coreml/{bbpack.COREML_CPU_STAGES_FILENAME}").compress_type == zipfile.ZIP_STORED
     assert bbpack.verify_bbpack(arc_stored, public_key_hex=pub, require_signature=True)["ok"] is True
 
-    # --compress-qtts compresses both .qtts payloads with ZIP_DEFLATED(level=1) and passes verify.
+    # --compress-qtts compresses both .qtts payloads with true ZIP_DEFLATED(level=1) and passes verify.
     rc_comp, arc_comp, err_comp = _pack(slim_dir, "slim_comp.bbpack", ["--compress-qtts"])
     assert rc_comp == 0, err_comp
     with zipfile.ZipFile(arc_comp, "r") as zf:
-        assert zf.getinfo("ace.qtts").compress_type == zipfile.ZIP_DEFLATED
-        assert zf.getinfo(f"accel/coreml/{bbpack.COREML_CPU_STAGES_FILENAME}").compress_type == zipfile.ZIP_DEFLATED
+        q_info = zf.getinfo("ace.qtts")
+        cs_info = zf.getinfo(f"accel/coreml/{bbpack.COREML_CPU_STAGES_FILENAME}")
+        assert q_info.compress_type == zipfile.ZIP_DEFLATED
+        assert cs_info.compress_type == zipfile.ZIP_DEFLATED
+        assert q_info.compress_size == l1_len and q_info.compress_size != l6_len
+        assert cs_info.compress_size == l1_len and cs_info.compress_size != l6_len
     assert arc_comp.stat().st_size < arc_stored.stat().st_size
     res = bbpack.verify_bbpack(arc_comp, public_key_hex=pub, require_signature=True)
     assert res["ok"] is True and res["signatureVerified"] is True

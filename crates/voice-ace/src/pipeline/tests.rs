@@ -598,9 +598,10 @@ fn pipeline_selects_short_or_long_dit_shards_and_fails_fast_without_dspark_marko
     assert!(fb_opened.iter().any(|s| s == "head") && !fb_opened.iter().any(|s| s == "dspark_draft" || s == "head_raw"));
     drop(fb_opened);
 
-    // Slim DSpark bundle without `head`: fallback uses `head_raw` + CPU RMSNorm cleanly.
+    // Slim DSpark bundle without `head`: fallback uses `head_raw` + CPU RMSNorm cleanly,
+    // even if a stray `head/` directory exists in a flat-layout bundle.
     let slim_dir = tmp.0.join("fb_slim_raw");
-    std::fs::create_dir_all(&slim_dir).unwrap();
+    std::fs::create_dir_all(slim_dir.join("head")).unwrap();
     write_audits(&slim_dir, &fb_cfg);
     std::fs::remove_file(slim_dir.join("head.audit.json")).unwrap();
     std::fs::write(

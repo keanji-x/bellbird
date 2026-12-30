@@ -2321,21 +2321,36 @@ def test_slim_v2_omit_head_markov_and_dit_lut6_contract(
     assert not (out_v2 / "dspark_markov.bin").exists()
     assert compat_gate.validate_16slot_bundle_static(out_v2) == []
 
-    # Stray head.mlmodelc or head.audit.json when `head` is omitted must fail compat_gate.
+    # Stray head.mlmodelc, head_a.mlmodelc, or head.audit.json when `head` is omitted must fail compat_gate.
     _write_fake_mlc(out_v2 / "head.mlmodelc")
     assert any("head.mlmodelc" in e for e in compat_gate.validate_16slot_bundle_static(out_v2))
     shutil.rmtree(out_v2 / "head.mlmodelc")
+
+    _write_fake_mlc(out_v2 / "head_a.mlmodelc")
+    assert any("head_a.mlmodelc" in e for e in compat_gate.validate_16slot_bundle_static(out_v2))
+    shutil.rmtree(out_v2 / "head_a.mlmodelc")
 
     (out_v2 / "head.audit.json").write_text('{"inputs":{},"outputs":{}}', encoding="utf-8")
     assert any("head.audit.json" in e for e in compat_gate.validate_16slot_bundle_static(out_v2))
     (out_v2 / "head.audit.json").unlink()
 
-    # Path-traversal markov_asset rejected.
+    # Path-traversal, whitespace markov_asset, and coexisting stray .bin files rejected.
     mp = out_v2 / "accel_bundle_manifest.json"
-    doc = json.loads(mp.read_text(encoding="utf-8"))
-    doc["ace_bundle"]["dspark"]["markov_asset"] = "../escape.bin"
+    orig_doc_text = mp.read_text(encoding="utf-8")
+    for bad_mk in ("../escape.bin", "my markov.bin"):
+        doc = json.loads(orig_doc_text)
+        doc["ace_bundle"]["dspark"]["markov_asset"] = bad_mk
+        mp.write_text(json.dumps(doc), encoding="utf-8")
+        assert any("markov_asset" in e for e in compat_gate.validate_16slot_bundle_static(out_v2)), bad_mk
+    doc = json.loads(orig_doc_text)
+    doc["ace_bundle"]["dspark"]["markov_asset"] = "custom_markov.bin"
     mp.write_text(json.dumps(doc), encoding="utf-8")
-    assert any("markov_asset" in e for e in compat_gate.validate_16slot_bundle_static(out_v2))
+    (out_v2 / "custom_markov.bin").write_bytes(b"ACMK0001")
+    (out_v2 / "dspark_markov.bin").write_bytes(b"ACMK0001")
+    assert any("stray .bin" in e for e in compat_gate.validate_16slot_bundle_static(out_v2))
+    (out_v2 / "custom_markov.bin").unlink()
+    (out_v2 / "dspark_markov.bin").unlink()
+    mp.write_text(orig_doc_text, encoding="utf-8")
 
     # 4. Contradictory flags & invalid dit_quant rejected.
     with pytest.raises(ValueError, match="Cannot combine --omit-markov-file"):
@@ -2387,4 +2402,19 @@ def test_slim_v2_omit_head_markov_and_dit_lut6_contract(
     lut6_man = json.loads((out_lut6 / "accel_bundle_manifest.json").read_text(encoding="utf-8"))
     assert "dit_lut6" in lut6_man["quant"]
     assert compat_gate.validate_16slot_bundle_static(out_lut6) == []
+
+    # 6. Reusing an already-LUT6 bundle without --dit-quant preserves `dit_lut6` in manifest quant.
+    out_lut6_reused = tmp_path / "out_lut6_reused"
+    exp16.assemble_16slot_bundle(
+        gguf_path=fake_gguf,
+        out_dir=out_lut6_reused,
+        model_fp=fp,
+        reuse_coreml_dir=out_lut6,
+        omit_head=True,
+        omit_markov_file=True,
+    )
+    assert len(reexport_calls) == 1  # did NOT re-export DiT
+    reused_lut6_man = json.loads((out_lut6_reused / "accel_bundle_manifest.json").read_text(encoding="utf-8"))
+    assert "dit_lut6" in reused_lut6_man["quant"]
+    assert compat_gate.validate_16slot_bundle_static(out_lut6_reused) == []
 

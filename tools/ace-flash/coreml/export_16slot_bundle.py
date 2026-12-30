@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -649,6 +650,22 @@ def _read_reuse_vocoder_spec(reuse_dir: Path) -> dict | None:
     return voc if isinstance(voc, dict) else None
 
 
+_DIT_QUANT_TAG_RE = re.compile(r"dit_(?:bf16_)?(?:int8|lut6)")
+
+
+def _read_reuse_dit_tag(reuse_dir: Path) -> str | None:
+    man_path = reuse_dir / "accel_bundle_manifest.json"
+    try:
+        doc = json.loads(man_path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    quant = doc.get("quant") if isinstance(doc, dict) else None
+    if not isinstance(quant, str):
+        return None
+    m = _DIT_QUANT_TAG_RE.search(quant)
+    return m.group(0) if m is not None else None
+
+
 def assemble_16slot_bundle(
     *,
     gguf_path: Path,
@@ -840,8 +857,11 @@ def assemble_16slot_bundle(
             stage_dir / CPU_STAGES_FILENAME,
             **pack_kwargs,
         )
-        dit_q_tag = "lut6" if eff_dit_quant == "LUT6_g32" else "int8"
-        dit_tag = f"dit_bf16_{dit_q_tag}" if dit_bf16_path is not None else f"dit_{dit_q_tag}"
+        if reuse_coreml_dir is not None and not reexport_dit:
+            dit_tag = _read_reuse_dit_tag(reuse_coreml_dir) or "dit_int8"
+        else:
+            dit_q_tag = "lut6" if eff_dit_quant == "LUT6_g32" else "int8"
+            dit_tag = f"dit_bf16_{dit_q_tag}" if dit_bf16_path is not None else f"dit_{dit_q_tag}"
         cpu_tag = f"bf16_{text_quant}" if dit_bf16_path is not None else text_quant
         voc_tag = "voc256ab" if vocoder_mode == "two_shard" else "voc256"
         eff_strip_steps = vocoder_strip_steps

@@ -785,10 +785,16 @@ def validate_16slot_bundle_static(bundle_dir: Path) -> list[str]:
         errors.extend(validate_mlmodelc_tree(mlc))
         errors.extend(_lint_mlmodelc_mil(mlc, check_rank5=False))
     if not has_head:
-        for stray_name in ("head.mlmodelc", "head.audit.json"):
-            stray = bundle_dir / stray_name
-            if stray.exists() or stray.is_symlink():
-                errors.append(f"undeclared stray artifact when `head` is omitted: {stray_name}")
+        for entry in sorted(bundle_dir.iterdir(), key=lambda p: p.name):
+            if (
+                entry.name in ("head.mlmodelc", "head.audit.json")
+                or (
+                    entry.name.startswith("head_")
+                    and entry.name != "head_raw.mlmodelc"
+                    and entry.name.endswith(".mlmodelc")
+                )
+            ):
+                errors.append(f"undeclared stray artifact when `head` is omitted: {entry.name}")
     if voc_layout == "two_shard":
         for name in SLOT16_VOCODER_TWO_SHARD:
             errors.extend(validate_mlmodelc_tree(bundle_dir / f"{name}.mlmodelc"))
@@ -816,26 +822,29 @@ def validate_16slot_bundle_static(bundle_dir: Path) -> list[str]:
     # Validate dspark_markov.bin when declared (optional in slim v2 bundles when embedded in .qtts).
     dspark_cfg = ace.get("dspark") if isinstance(ace, dict) else None
     markov_asset = dspark_cfg.get("markov_asset") if isinstance(dspark_cfg, dict) else None
+    allowed_bins: set[str] = set()
     if markov_asset is not None:
         if (
             not isinstance(markov_asset, str)
-            or "/" in markov_asset
-            or "\\" in markov_asset
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.bin", markov_asset)
             or ".." in markov_asset
-            or markov_asset.startswith(".")
-            or not markov_asset.lower().endswith(".bin")
             or len(markov_asset) > 160
         ):
             errors.append(f"invalid dspark.markov_asset filename: {markov_asset!r}")
         else:
+            allowed_bins.add(markov_asset)
             mk = bundle_dir / markov_asset
             if mk.is_symlink() or not mk.is_file() or mk.stat().st_size == 0:
                 errors.append(f"missing, symlinked, or empty {mk.name}")
     else:
+        allowed_bins.add("dspark_markov.bin")
         mk = bundle_dir / "dspark_markov.bin"
         if mk.exists() or mk.is_symlink():
             if mk.is_symlink() or not mk.is_file() or mk.stat().st_size == 0:
                 errors.append(f"symlinked or empty {mk.name}")
+    for entry in sorted(bundle_dir.iterdir(), key=lambda p: p.name):
+        if entry.name.lower().endswith(".bin") and entry.name not in allowed_bins:
+            errors.append(f"undeclared stray .bin artifact in 16-slot bundle: {entry.name}")
 
     return errors
 

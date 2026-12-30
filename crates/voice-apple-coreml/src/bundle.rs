@@ -1073,10 +1073,21 @@ pub fn validate_coreml_bundle_with_chain_limit(
         }
     }
     if has_cpu_stages && !declared.contains("head") {
-        for stray in ["head.mlmodelc", "head.audit.json"] {
-            if std::fs::symlink_metadata(bundle_dir.join(stray)).is_ok() {
+        let entries = std::fs::read_dir(bundle_dir)
+            .map_err(|e| invalid(format!("cannot list CoreML bundle dir: {e}")))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| invalid(format!("failed reading CoreML bundle dir: {e}")))?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let is_stray_head = name == "head.mlmodelc"
+                || name == "head.audit.json"
+                || (name.starts_with("head_")
+                    && name != "head_raw.mlmodelc"
+                    && name.ends_with(".mlmodelc"));
+            if is_stray_head {
                 return Err(invalid(format!(
-                    "CoreML bundle omits `head` from manifest subgraphs but contains stray `{stray}`"
+                    "CoreML bundle omits `head` from manifest subgraphs but contains stray `{name}`"
                 )));
             }
         }
@@ -1880,10 +1891,14 @@ mod tests {
         assert!(!validated.subgraphs.iter().any(|s| s == "head"));
         assert!(validated.cfg.dspark.as_ref().unwrap().markov_asset.is_none());
 
-        // Stray head.mlmodelc or head.audit.json when `head` is omitted must fail closed.
+        // Stray head.mlmodelc, head_a.mlmodelc, or head.audit.json when `head` is omitted must fail closed.
         write_valid_mlmodelc(&tmp.0.join("head.mlmodelc"));
         assert!(validate_coreml_bundle(&tmp.0).is_err());
         std::fs::remove_dir_all(tmp.0.join("head.mlmodelc")).unwrap();
+
+        write_valid_mlmodelc(&tmp.0.join("head_a.mlmodelc"));
+        assert!(validate_coreml_bundle(&tmp.0).is_err());
+        std::fs::remove_dir_all(tmp.0.join("head_a.mlmodelc")).unwrap();
 
         std::fs::write(tmp.0.join("head.audit.json"), br#"{"inputs":{},"outputs":{}}"#).unwrap();
         assert!(validate_coreml_bundle(&tmp.0).is_err());

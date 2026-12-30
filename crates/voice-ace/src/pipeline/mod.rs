@@ -686,10 +686,12 @@ impl AceMusicPipeline {
     /// Select fallback stateful LM shards when DSpark cannot be used (e.g. `prefix_len + 8 > capacity`).
     /// Slim DSpark bundles may omit the duplicate `head` subgraph and reuse `head_raw` with CPU RMSNorm.
     pub(super) fn fallback_lm_shard_ids(&self, cfg: &AceConfig) -> &'static [&'static str] {
-        if cfg.dspark.is_some()
-            && !self.bundle_dir.join("head.audit.json").is_file()
-            && !self.bundle_dir.join("head").is_dir()
-        {
+        let has_head_audit = if cfg.flat_layout {
+            self.bundle_dir.join("head.audit.json").is_file()
+        } else {
+            self.bundle_dir.join("head").join("audit.json").is_file()
+        };
+        if cfg.dspark.is_some() && !has_head_audit {
             music::shard_ids_raw()
         } else {
             music::shard_ids()
