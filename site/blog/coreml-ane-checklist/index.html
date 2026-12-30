@@ -37,6 +37,7 @@
     <link rel="icon" href="../../bellbird_logo.svg" />
     <link rel="stylesheet" href="../blog.css" />
     <script src="../copy.js" defer></script>
+    <link rel="alternate" type="application/rss+xml" title="bellbird engineering" href="../feed.xml" />
   </head>
   <body>
     <a class="skip-link" href="#main">Skip to content</a>
@@ -79,7 +80,7 @@
           <p class="article-byline">
             <span class="byline-author">keanji-x</span>
             <span class="byline-sep" aria-hidden="true">·</span>
-            <span class="byline-status">Draft</span>
+            <time datetime="2026-12-30">Dec 30, 2026</time>
             <span class="byline-sep" aria-hidden="true">·</span>
             <span>7 min read</span>
           </p>
@@ -207,7 +208,7 @@
               <ul class="plan-card-list">
                 <li>Latency (ms) &amp; cold/warm load time</li>
                 <li>Memory footprint &amp; Jetsam headroom</li>
-                <li>Power rails (W / J) &amp; parity vs <code>.cpuOnly</code></li>
+                <li>Power (W), energy (J) &amp; parity vs <code>.cpuOnly</code></li>
               </ul>
               <p class="plan-card-note">
                 Required to confirm actual speed, power, and accuracy.
@@ -604,12 +605,17 @@
             >
           </li>
         </ul>
+        <p>
+          Curious how it sounds? <a href="../../en.html">Listen to music
+          generated on a Xiaomi 15</a> with bellbird.
+        </p>
       </article>
     </main>
 
     <footer class="site-footer">
       <span>bellbird · Open-source offline neural audio</span>
       <div class="footer-links">
+        <a href="../feed.xml">RSS</a>
         <a href="../">← All articles</a>
         <a href="../../">bellbird home</a>
         <a
