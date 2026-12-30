@@ -651,8 +651,8 @@ def _read_reuse_vocoder_spec(reuse_dir: Path) -> dict | None:
 
 
 _REUSE_QUANT_DIT_RE = re.compile(
-    r"^(?:p3_16slot_lm_dspark_lut6_)?(?P<dit>dit_(?:bf16_)?(?:int8|lut6))"
-    r"(?:_ane_(?:voc256ab|voc256)_cpu_stages_(?:bf16_)?(?:q4_0_g32|q8_0_g32|f16|q4))?$"
+    r"^p3_16slot_lm_dspark_lut6_(?P<dit>dit_(?:bf16_)?(?:int8|lut6))"
+    r"_ane_(?:voc256ab|voc256)_cpu_stages_(?:bf16_)?(?:q4_0_g32|q8_0_g32|f16|q4)$"
 )
 
 

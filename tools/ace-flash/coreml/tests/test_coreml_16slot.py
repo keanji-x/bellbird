@@ -2429,10 +2429,23 @@ def test_slim_v2_omit_head_markov_and_dit_lut6_contract(
     assert "dit_lut6" in reused_lut6_man["quant"]
     assert compat_gate.validate_16slot_bundle_static(out_lut6_reused) == []
 
-    # 7. Reuse without --dit-quant fails closed if source manifest lacks, has unknown, substring-ambiguous, or duplicate DiT quant tag.
+    # 7. Reuse without --dit-quant fails closed if source manifest lacks, has unknown, truncated, substring-ambiguous, or duplicate DiT quant tag;
+    # and round-trips every valid `_format_quant_label` combination cleanly.
+    rt_dir = tmp_path / "src_quant_rt"
+    rt_dir.mkdir()
+    for dit_tag in ("dit_int8", "dit_lut6", "dit_bf16_int8", "dit_bf16_lut6"):
+        for voc_tag in ("voc256", "voc256ab"):
+            for cpu_tag in ("q4_0_g32", "q8_0_g32", "f16", "bf16_q4_0_g32", "bf16_q8_0_g32", "bf16_f16"):
+                lbl = exp16._format_quant_label(dit_tag=dit_tag, voc_tag=voc_tag, cpu_tag=cpu_tag)
+                (rt_dir / "accel_bundle_manifest.json").write_text(json.dumps({"quant": lbl}), encoding="utf-8")
+                assert exp16._read_reuse_dit_tag(rt_dir) == dit_tag
+
     for bad_label, bad_quant in (
         ("missing_quant", None),
         ("unknown_quant", "custom_mystery_quant"),
+        ("truncated_prefix_only", "p3_16slot_lm_dspark_lut6_dit_int8"),
+        ("truncated_suffix_only", "dit_int8_ane_voc256_cpu_stages_q4"),
+        ("bare_tag", "dit_int8"),
         ("suffix_int80", "p3_16slot_lm_dspark_lut6_dit_int80_ane_voc256_cpu_stages_q4"),
         ("suffix_lut64", "p3_16slot_lm_dspark_lut6_dit_lut64_ane_voc256_cpu_stages_q4"),
         ("prefix_credit", "credit_lut6"),
