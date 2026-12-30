@@ -11,7 +11,7 @@
       <link>https://keanji-x.github.io/bellbird/blog/coreml-ane-checklist/</link>
       <guid isPermaLink="true">https://keanji-x.github.io/bellbird/blog/coreml-ane-checklist/</guid>
       <pubDate>Wed, 30 Dec 2026 03:14:03 GMT</pubDate>
-      <description>keanji-x shows how to inspect Core ML’s compute plan, spot CPU fallback, and measure the effect of tensor layout and precision on an M3 Pro.</description>
+      <description>Four verification stages for reliable Apple Neural Engine execution in Core ML: static MLComputePlan auditing, 4D FP16 layout and boundary fixes, compute-unit isolation on iOS and unified memory, and cold-start memory and .cpuOnly parity checks.</description>
     </item>
   </channel>
 </rss>

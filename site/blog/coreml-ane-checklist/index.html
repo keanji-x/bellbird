@@ -9,7 +9,7 @@
     </title>
     <meta
       name="description"
-      content="Four practical checks for catching silent CPU fallbacks, mixed-precision boundary penalties, Metal background failures, and ANE numerical bugs in Core ML."
+      content="Systems-engineering verification of Core ML deployment on the Apple Neural Engine: MLComputePlan auditing, tensor layout and FP16 boundary fixes, compute-unit isolation, and cold-start memory and numerical parity checks."
     />
     <link
       rel="canonical"
@@ -23,7 +23,7 @@
     />
     <meta
       property="og:description"
-      content="Four practical checks for catching silent CPU fallbacks, mixed-precision boundary penalties, Metal background failures, and ANE numerical bugs in Core ML."
+      content="Systems-engineering verification of Core ML deployment on the Apple Neural Engine: MLComputePlan auditing, tensor layout and FP16 boundary fixes, compute-unit isolation, and cold-start memory and numerical parity checks."
     />
     <meta
       property="og:url"
@@ -37,7 +37,12 @@
     <link rel="icon" href="../../bellbird_logo.svg" />
     <link rel="stylesheet" href="../blog.css" />
     <script src="../copy.js" defer></script>
-    <link rel="alternate" type="application/rss+xml" title="bellbird engineering" href="../feed.xml" />
+    <link
+      rel="alternate"
+      type="application/rss+xml"
+      title="bellbird engineering"
+      href="../feed.xml"
+    />
   </head>
   <body>
     <a class="skip-link" href="#main">Skip to content</a>
@@ -74,50 +79,50 @@
             Why your Core ML model isn’t actually running on the Neural Engine
           </h1>
           <p class="article-subtitle">
-            Notes from porting bellbird’s offline audio pipeline to Core ML on
-            Apple Silicon and iOS.
+            Empirical checks for verifying Apple Neural Engine placement,
+            compute-unit isolation, memory headroom, and numerical parity in
+            Core ML.
           </p>
           <p class="article-byline">
             <a class="byline-author" href="https://github.com/keanji-x">keanji-x</a>
             <span class="byline-sep" aria-hidden="true">·</span>
             <time datetime="2026-12-30">Dec 30, 2026</time>
             <span class="byline-sep" aria-hidden="true">·</span>
-            <span>7 min read</span>
+            <span>6 min read</span>
           </p>
         </header>
 
         <p>
-          You convert a PyTorch model with <code>coremltools</code>, set
-          <code>config.computeUnits = .cpuAndNeuralEngine</code>, and run it on
-          a Mac or iPhone. It compiles, returns predictions, and prints zero
-          warnings. It’s easy to assume it’s running on the Apple Neural Engine
-          (ANE).
-        </p>
-
-        <p>Often, it isn’t.</p>
-
-        <p>
-          When Core ML hits a tensor layout, data type, or op that the ANE
-          compiler doesn’t like, it doesn’t throw an error or log a warning. It
-          silently drops part—or all—of your model back to the CPU. I ran into
-          this repeatedly while porting an offline audio engine (<a
+          Core ML compiles and executes converted PyTorch models without raising
+          errors or console warnings even when unsupported tensor layouts,
+          boundary precisions, or operators silently fall back to the CPU—whether
+          <code>computeUnits</code> is left at its default <code>.all</code> or
+          set to <code>.cpuAndNeuralEngine</code>. In
+          <a
             href="https://github.com/keanji-x/bellbird"
             target="_blank"
             rel="noopener"
             >bellbird</a
-          >) to Core ML on Apple Silicon and iOS. Before any model-specific
-          tuning mattered, four basic Core ML checks fixed almost every
-          surprise.
+          >’s Apple M3 Pro benchmarks, removing boundary-precision fallbacks
+          cut a 4-layer language-model block from
+          <code>49.5 ms</code> (<code>+914 MiB</code> extra memory,
+          <code>0%</code> ANE) to <code>8.19 ms</code>
+          (<code>+41.4 MiB</code>, <code>99.7%</code> estimated ANE cost share).
+          This article documents the four verification stages
+          required to achieve reliable Apple Neural Engine (ANE) execution:
+          static placement auditing with <code>MLComputePlan</code>, tensor
+          layout and boundary-precision fixes, compute-unit isolation on iOS and
+          unified memory, and cold-start memory and numerical parity checks.
         </p>
 
-        <h2>1. Stop guessing—check <code>MLComputePlan</code></h2>
+        <h2>1. Static Placement Auditing with <code>MLComputePlan</code></h2>
 
         <p>
-          Xcode’s Core ML Performance Report is useful for a one-off glance, but
-          it’s easy to forget after a small export change. Starting in iOS 17.4
-          and macOS 14.4, <code>MLComputePlan</code> lets you inspect which
-          compute device Core ML plans to prefer for every operation in an ML
-          Program—and weight each operation by its estimated workload:
+          Use <code>MLComputePlan</code> (iOS 17.4+ and macOS 14.4+) to check
+          which device Core ML prefers for each operation. Weighting operations
+          by estimated cost keeps cheap CPU shape operations from obscuring
+          expensive linear layers. In bellbird, a separate automated check requires
+          an estimated ANE share of <code>&gt;= 95%</code> for the targeted subgraphs.
         </p>
 
         <div class="code-block">
@@ -150,109 +155,61 @@
     <span class="tok-kw">guard case let</span> <span class="tok-sym">.program</span>(program) = plan.modelStructure,
           <span class="tok-kw">let</span> main = program.functions[<span class="tok-str">"main"</span>] <span class="tok-kw">else</span> { <span class="tok-kw">return</span> }
 
-    <span class="tok-kw">var</span> aneWeight = <span class="tok-num">0.0</span>
-    <span class="tok-kw">var</span> totalWeight = <span class="tok-num">0.0</span>
-    <span class="tok-kw">var</span> cpuOps = <span class="tok-num">0</span>
+    <span class="tok-kw">var</span> aneWeight = <span class="tok-num">0.0</span>, totalWeight = <span class="tok-num">0.0</span>
+    <span class="tok-kw">var</span> aneOps = <span class="tok-num">0</span>, nonANEOps = <span class="tok-num">0</span>, unknownOps = <span class="tok-num">0</span>
 
     <span class="tok-kw">for</span> op <span class="tok-kw">in</span> main.block.operations {
         <span class="tok-kw">let</span> w = plan.<span class="tok-fn">estimatedCost</span>(of: op)?.weight ?? <span class="tok-num">0</span>
         totalWeight += w
-        <span class="tok-kw">if case</span> <span class="tok-sym">.neuralEngine</span> = plan.<span class="tok-fn">deviceUsage</span>(for: op)?.preferred {
+        <span class="tok-kw">guard let</span> preferred = plan.<span class="tok-fn">deviceUsage</span>(for: op)?.preferred <span class="tok-kw">else</span> {
+            unknownOps += <span class="tok-num">1</span>
+            <span class="tok-kw">continue</span>
+        }
+        <span class="tok-kw">if case</span> <span class="tok-sym">.neuralEngine</span> = preferred {
             aneWeight += w
+            aneOps += <span class="tok-num">1</span>
         } <span class="tok-kw">else</span> {
-            cpuOps += <span class="tok-num">1</span>
+            nonANEOps += <span class="tok-num">1</span>
         }
     }
 
-    <span class="tok-kw">let</span> share = totalWeight &gt; <span class="tok-num">0</span> ? (aneWeight / totalWeight) * <span class="tok-num">100</span> : <span class="tok-num">0</span>
-    <span class="tok-fn">print</span>(<span class="tok-type">String</span>(format: <span class="tok-str">"ANE cost share: %.1f%% (%d non-ANE ops)"</span>, share, cpuOps))
+    <span class="tok-kw">let</span> totalOps = aneOps + nonANEOps + unknownOps
+    <span class="tok-kw">let</span> share = totalWeight &gt; <span class="tok-num">0</span>
+        ? (aneWeight / totalWeight) * <span class="tok-num">100</span>
+        : (totalOps &gt; <span class="tok-num">0</span> ? (<span class="tok-type">Double</span>(aneOps) / <span class="tok-type">Double</span>(totalOps)) * <span class="tok-num">100</span> : <span class="tok-num">0</span>)
+    <span class="tok-kw">let</span> metric = totalWeight &gt; <span class="tok-num">0</span> ? <span class="tok-str">"cost share"</span> : <span class="tok-str">"op share"</span>
+    <span class="tok-fn">print</span>(<span class="tok-type">String</span>(format: <span class="tok-str">"ANE %@: %.1f%% (%d non-ANE, %d unknown)"</span>, metric, share, nonANEOps, unknownOps))
 }</code></pre>
           </div>
         </div>
 
-        <aside class="note" aria-label="Note on MLComputePlan estimates">
+        <aside class="note" aria-label="Note on MLComputePlan scope">
           <p>
-            <strong>Important distinction:</strong> both
-            <code>deviceUsage(for:)?.preferred</code> and
-            <code>estimatedCost(of:)?.weight</code> are static planner
-            <em>estimates</em> from Core ML—they report what device the compiler
-            prefers and the relative cost weight it assigns,
-            <strong>not</strong> measured runtime ANE hardware utilization. If
-            <code>totalWeight</code> comes back as <code>0</code> for a graph,
-            fall back to operation counts when checking placement. Always pair
-            the plan audit with real-device timing and power measurements.
+            The plan estimates placement, not runtime ANE utilization, so verify
+            timing and power on the target device.
           </p>
         </aside>
 
-        <figure class="plan-diagram">
-          <div class="plan-diagram-grid">
-            <div class="plan-card">
-              <p class="plan-card-kicker">Before execution · Static</p>
-              <h3 class="plan-card-title"><code>MLComputePlan</code> estimate</h3>
-              <ul class="plan-card-list">
-                <li><code>preferred</code> compute device per op</li>
-                <li><code>estimatedCost</code> relative weight</li>
-                <li>Catches silent fallback regressions early</li>
-              </ul>
-              <p class="plan-card-note">
-                Not measured runtime ANE hardware utilization.
-              </p>
-            </div>
-            <div class="plan-arrow" aria-hidden="true">
-              <span class="plan-arrow-h">→</span>
-              <span class="plan-arrow-v">↓</span>
-            </div>
-            <div class="plan-card plan-card--measure">
-              <p class="plan-card-kicker">On target device · Measured</p>
-              <h3 class="plan-card-title">Real-device runtime check</h3>
-              <ul class="plan-card-list">
-                <li>Latency (ms) &amp; cold/warm load time</li>
-                <li>Memory footprint &amp; Jetsam headroom</li>
-                <li>Power (W), energy (J) &amp; parity vs <code>.cpuOnly</code></li>
-              </ul>
-              <p class="plan-card-note">
-                Required to confirm actual speed, power, and accuracy.
-              </p>
-            </div>
-          </div>
-          <figcaption>
-            Use <code>MLComputePlan</code> as a fast CI/export guard, then
-            confirm real behavior on target Apple Silicon and iOS hardware.
-          </figcaption>
-        </figure>
+        <h2>2. Tensor Layout, Operators and Boundary Precision</h2>
 
         <p>
-          Weighting by <code>estimatedCost(of:)?.weight</code> still beats raw
-          op counts for spotting regressions. A model can have dozens of tiny
-          shape or constant ops on the CPU while placing almost all of its
-          estimated compute on the ANE—or have only a handful of heavy linear
-          layers on the CPU and run at CPU speed. Turning this check into a test
-          assertion (<code>estimated ANE cost share &gt;= 95%</code>) caught
-          silent regressions for me every time I touched the export script.
+          When a subgraph shows <code>0% ANE</code>, check the layout of its
+          projections, the operators emitted by the exporter, and the data types
+          at its boundaries. We encountered all three sources of fallback in
+          bellbird.
         </p>
 
-        <h2>2. Two common reasons a model drops to 0% ANE</h2>
+        <h3>4D layout and operator rewrites</h3>
 
         <p>
-          Once I had <code>MLComputePlan</code> running, two export habits
-          accounted for almost all of my <code>0% ANE</code> fallbacks.
-        </p>
+          In our exports, 2D <code>nn.Linear</code> projections on
+          <code>[N, C]</code> inputs fell back to the CPU. We changed the
+          layout to <code>[1, C, 1, N]</code>, with channels first and the
+          sequence dimension last. A <code>1×1</code> <code>nn.Conv2d</code>
+          then applies the same projection at each position. Reshape the weights
+          from <code>[out, in]</code> to <code>[out, in, 1, 1]</code> and
+          preserve their precision and device placement.
 
-        <h3>2D <code>nn.Linear</code> instead of 4D <code>1×1 Conv2d</code></h3>
-
-        <p>
-          The ANE compiler is built around 4D channel-first tensors
-          (<code>[1, C, 1, N]</code>), a layout Apple’s own Transformer
-          deployment notes recommend. Standard 2D <code>nn.Linear</code>
-          projections on <code>[N, C]</code> tensors frequently fall back to the
-          CPU without warning.
-        </p>
-
-        <p>
-          Swapping <code>nn.Linear</code> for a <code>1×1</code>
-          <code>nn.Conv2d</code> keeps the exact same math and weights, only
-          reshaping the weight matrix from <code>[out, in]</code> to
-          <code>[out, in, 1, 1]</code>:
         </p>
 
         <div class="code-block">
@@ -284,6 +241,8 @@
         out_channels=weight_out_in.shape[<span class="tok-num">0</span>],
         kernel_size=<span class="tok-num">1</span>,
         bias=(bias <span class="tok-kw">is not None</span>),
+        device=weight_out_in.device,
+        dtype=weight_out_in.dtype,
     )
     <span class="tok-kw">with</span> <span class="tok-type">torch</span>.<span class="tok-fn">no_grad</span>():
         conv.weight.<span class="tok-fn">copy_</span>(weight_out_in.<span class="tok-fn">unsqueeze</span>(<span class="tok-num">-1</span>).<span class="tok-fn">unsqueeze</span>(<span class="tok-num">-1</span>))
@@ -293,14 +252,26 @@
           </div>
         </div>
 
-        <h3>Mixing FP32 and FP16 at model boundaries</h3>
+        <p>
+          Individual operators follow the same silent fallback behavior: in FP16
+          exports, <code>F.pixel_shuffle</code> (Core ML MIL
+          <code>depth_to_space</code>) also dropped to <code>0% ANE</code> and
+          required rewriting as a pure 4D two-step
+          <code>reshape + permute</code> sequence.
+        </p>
+
+        <h3>Uniform FP16 4D subgraph boundaries</h3>
 
         <p>
-          Even when the interior of an ML Program is converted to FP16, leaving
-          inputs or outputs in FP32 forces format conversions at the boundary.
-          In my tests on a 4-layer LM block, mixed FP32/FP16 I/O didn’t just add
-          conversion overhead—it knocked the entire block off the ANE and added
-          nearly a gigabyte of memory overhead.
+          Declaring every subgraph input and output as an explicit FP16 4D
+          tensor during <code>coremltools</code> conversion—and supplying FP16
+          buffers directly at runtime—eliminates implicit boundary casts that
+          can displace an entire FP16 subgraph onto the CPU. In bellbird’s
+          4-layer language-model subgraph on M3 Pro, mixed FP32/FP16 boundary
+          I/O forced a complete CPU fallback alongside nearly a gigabyte of
+          additional memory overhead, whereas uniform FP16 4D I/O restored
+          <code>99.7%</code> estimated ANE placement and cut latency by
+          <code>6.0×</code>.
         </p>
 
         <figure class="table-figure">
@@ -308,7 +279,7 @@
             class="table-wrap"
             tabindex="0"
             role="region"
-            aria-label="Comparison of latency, additional memory overhead, and estimated ANE share before and after layout and dtype fixes on M3 Pro"
+            aria-label="Comparison of latency, additional memory overhead, and estimated ANE share before and after layout and precision fixes on M3 Pro"
           >
             <table class="compare-table">
               <thead>
@@ -321,7 +292,7 @@
               <tbody>
                 <tr>
                   <th scope="row" class="change-cell">
-                    <span class="block-tag">4-layer DiT</span>
+                    <span class="block-tag">4-layer Diffusion Transformer (DiT)</span>
                     2D <code>nn.Linear</code> → 4D
                     <code>[1, C, 1, N]</code> + <code>1×1 Conv2d</code>
                   </th>
@@ -362,252 +333,115 @@
             </table>
           </div>
           <figcaption>
-            Measurements on Apple M3 Pro recorded in bellbird’s
+            Measurements on Apple M3 Pro from bellbird’s
             <a
               href="https://github.com/keanji-x/bellbird/blob/main/docs/APPLE_ANE_KNOWHOW.md"
               target="_blank"
               rel="noopener"
               ><code>APPLE_ANE_KNOWHOW.md</code></a
             >
-            notes (DiT and LM are separate 4-layer subgraphs). Memory values
-            (<code>+914 MiB</code>, <code>+41.4 MiB</code>) are additional
-            experimental overhead, not total memory. ANE percentages are
-            <code>MLComputePlan</code> estimated cost shares, not measured
-            runtime utilization.
+            (memory values show experimental overhead and ANE percentages are
+            <code>MLComputePlan</code> estimates).
           </figcaption>
         </figure>
 
-        <figure class="lm-chart" aria-labelledby="lm-chart-title">
-          <div class="lm-chart-head">
-            <p class="lm-chart-title" id="lm-chart-title">
-              M3 Pro · 4-layer LM block latency
-            </p>
-            <span class="lm-chart-badge">~6.0× faster (49.5 → 8.19 ms)</span>
-          </div>
-          <div
-            class="lm-bars"
-            role="img"
-            aria-label="4-layer LM block latency on M3 Pro drops from 49.5 milliseconds with mixed FP32/FP16 I/O to 8.19 milliseconds with uniform FP16 4D I/O, about 6.0 times faster"
-          >
-            <div class="lm-row">
-              <div class="lm-row-label">
-                <span>Before · mixed FP32/FP16 I/O (0% ANE)</span>
-                <span class="lm-row-value">49.5 ms</span>
-              </div>
-              <div class="lm-track">
-                <div class="lm-fill lm-fill--before" style="width: 100%"></div>
-              </div>
-            </div>
-            <div class="lm-row">
-              <div class="lm-row-label">
-                <span>After · uniform FP16 4D I/O (99.7% ANE est.)</span>
-                <span class="lm-row-value">8.19 ms</span>
-              </div>
-              <div class="lm-track">
-                <div
-                  class="lm-fill lm-fill--after"
-                  style="width: 16.55%"
-                ></div>
-              </div>
-            </div>
-          </div>
-          <div class="lm-memory">
-            <p class="lm-memory-label">
-              Experimental extra memory overhead (not total memory)
-            </p>
-            <div class="lm-memory-grid">
-              <div class="lm-mem-item">
-                <div class="lm-mem-meta">
-                  <span>Before</span>
-                  <strong>+914 MiB</strong>
-                </div>
-                <div class="lm-track">
-                  <div
-                    class="lm-fill lm-fill--before"
-                    style="width: 100%"
-                  ></div>
-                </div>
-              </div>
-              <div class="lm-mem-item">
-                <div class="lm-mem-meta">
-                  <span>After</span>
-                  <strong>+41.4 MiB</strong>
-                </div>
-                <div class="lm-track">
-                  <div
-                    class="lm-fill lm-fill--after"
-                    style="width: 4.53%"
-                  ></div>
-                </div>
-              </div>
-            </div>
-          </div>
-          <figcaption>
-            4-layer LM subgraph only (DiT is excluded). Recorded on Apple M3 Pro
-            in bellbird’s
-            <a
-              href="https://github.com/keanji-x/bellbird/blob/main/docs/APPLE_ANE_KNOWHOW.md"
-              target="_blank"
-              rel="noopener"
-              ><code>APPLE_ANE_KNOWHOW.md</code></a
-            >
-            notes; memory bars reflect additional overhead, not total model or
-            app memory.
-          </figcaption>
-        </figure>
+        <h2>3. Compute-Unit Isolation on iOS and Unified Memory</h2>
 
         <p>
-          If your model is running slower than expected, check those two before
-          touching quantization or architecture changes.
-        </p>
-
-        <h2>3. Why <code>.all</code> is often the wrong default on iOS</h2>
-
-        <p>
-          Most Core ML examples leave <code>computeUnits</code> at
-          <code>.all</code>, assuming Core ML will pick the best hardware
-          automatically. On iOS and Apple Silicon, <code>.all</code> bit me in
-          two ways:
+          Leaving <code>computeUnits</code> at its default <code>.all</code>
+          exposes iOS and Apple Silicon workloads to two runtime hazards—iOS
+          background Metal restrictions and unified-memory GPU/ANE contention—so
+          workloads targeting predictable background execution and power should
+          pin inference explicitly to <code>.cpuAndNeuralEngine</code>.
         </p>
 
         <ol>
           <li>
-            <strong>Background GPU failures on iOS.</strong> By default, iOS
-            does not allow apps to submit Metal GPU commands from the background
-            or while the screen is locked—it fails the command buffer with
+            <strong>Background GPU restrictions on iOS.</strong> By default, iOS
+            rejects Metal GPU command buffers submitted while an app is
+            backgrounded or the screen is locked, failing with
             <code>kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted</code>.
-            That error does not automatically crash every app, but if an
-            inference runtime or wrapper leaves it unhandled, locking the screen
-            can abort or crash audio processing. Starting with iOS 26, Apple
-            offers conditional background GPU access (such as through the
-            Background GPU Access entitlement and continued processing tasks),
-            whereas pinning inference to <code>.cpuAndNeuralEngine</code> keeps
-            Metal out of the path so background execution doesn’t depend on
-            those permissions.
+            While iOS 26 adds conditional background GPU access through explicit
+            entitlements and continued-processing tasks, pinning Core ML to
+            <code>.cpuAndNeuralEngine</code> removes Metal from the execution
+            path entirely so background inference does not depend on GPU
+            permissions.
           </li>
           <li>
-            <strong>Unified memory contention and power draw.</strong> On
-            Apple Silicon’s unified memory, running GPU work alongside ANE
-            work—or letting <code>.all</code> partition a graph across GPU and
-            ANE—can introduce copies and bandwidth contention between the GPU
-            and ANE. In 10 Hz AppleSMC power-rail sampling on an M3 Pro (from
+            <strong>Unified-memory bandwidth contention and power draw.</strong>
+            In 10 Hz AppleSMC power-rail telemetry on an M3 Pro (recorded in
             <a
               href="https://github.com/keanji-x/bellbird/blob/main/docs/APPLE_ANE_KNOWHOW.md"
               target="_blank"
               rel="noopener"
               ><code>APPLE_ANE_KNOWHOW.md</code></a
-            >), running the <code>vocoder_128</code> stage on Core ML GPU pushed
-            instantaneous <strong>SoC power</strong> to
-            <code>30–36 W</code> (full-song peak <code>41.7–43.8 W</code>,
-            with the GPU rail around <code>~27–28 W</code>), and slowed a
-            concurrent 4-layer LM block (<code>lm4_lut4_g32</code>) on the ANE
-            from <code>5.05 ms</code> to <code>11.49 ms</code>
-            (<code>2.28×</code> slower). Moving the vocoder to sequential
-            <code>vocoder_256</code> execution on
-            <code>.cpuAndNeuralEngine</code> cut end-to-end wall-clock time by
-            <code>14%–25%</code>, peak SoC power by <code>41%–68%</code>, and
-            total SoC energy per run by <code>38%–61%</code> in bellbird’s M3
-            Pro benchmark (the exact gains depend on model architecture, memory
-            pressure, and Apple Silicon generation).
+            >), bellbird compared two full-pipeline scheduling architectures on
+            a <code>28.16 s</code> stereo track: running the audio vocoder on
+            Core ML GPU concurrently with an ANE language-model stage versus
+            sequential CPU+ANE (zero-GPU) execution on <code>.cpuAndNeuralEngine</code>.
+            Under concurrent GPU and ANE scheduling, GPU vocoder execution drove
+            full-track peak SoC power to <code>41.7–43.8 W</code> (with the GPU
+            rail at <code>27.8 W</code>).
+            Sequential CPU+ANE (zero-GPU) execution completed the same
+            <code>28.16 s</code> track in <code>26.8 s</code> at
+            <code>19.9 W</code> peak SoC power and <code>368 J</code> total
+            SoC energy (down from <code>610–709 J</code>).
+            Because the comparison covers a full scheduling change, profile
+            GPU/ANE overlap on your hardware before relying on <code>.all</code>.
           </li>
         </ol>
 
-        <p>
-          If you genuinely need GPU acceleration for an op the ANE doesn’t
-          support—and your workload runs in the foreground (or explicitly opts
-          into conditional background GPU support on iOS 26+)—pick
-          <code>.cpuAndGPU</code> explicitly. Letting <code>.all</code> decide
-          silently makes both performance and background behavior harder to
-          reason about.
-        </p>
-
-        <h2>4. Two quick checks once you’re on the ANE</h2>
+        <h2>4. Cold-Start Memory Footprint and Numerical Parity</h2>
 
         <p>
-          Getting <code>MLComputePlan</code> to report an estimated
-          <code>99% ANE</code> share gets you past the first wall, but two
-          habits will save you days of debugging afterward:
+          Before shipping an ANE-isolated model that passes the
+          <code>&gt;= 95%</code> static placement gate, two runtime properties
+          must be validated directly on target hardware: peak memory during cold
+          compilation and inference on the smallest supported device, and output
+          numerical parity against <code>.cpuOnly</code>.
         </p>
 
         <ul>
           <li>
-            <strong>Measure a cold start on your smallest target device.</strong>
-            Core ML compiles <code>.mlmodelc</code> graphs for the specific
-            device’s Neural Engine on first load and caches the compiled bundle.
-            A second run with a warm cache can look fast and light while a fresh
-            install—or high-resolution activation tensors—spikes memory hard
-            enough to trigger Jetsam on an 8 GB iPad or iPhone.
+            <strong
+              >Cold-start compilation and inference memory headroom.</strong
+            >
+            On first load, Core ML compiles each <code>.mlmodelc</code> graph
+            for the host device’s Neural Engine and writes the result to the
+            system compilation cache. Subsequent warm-cache launches hide
+            compilation spikes, whereas a fresh install or large intermediate
+            activations can push peak memory past iOS/iPadOS Jetsam memory limits on 8 GB iPads and iPhones. Measure both clean
+            cold-cache loads and warm steady-state runs on the lowest-memory
+            target device.
           </li>
           <li>
-            <strong>Diff ANE output against <code>.cpuOnly</code>.</strong>
-            Reaching the ANE doesn’t guarantee identical math. A few ordinary
-            PyTorch ops either silently fall back or produce wrong values on the
-            ANE with no error: <code>F.pixel_shuffle</code>
-            (<code>depth_to_space</code>) dropped to <code>0% ANE</code> in
-            FP16, 4D <code>torch.flip</code> (<code>reverse</code>) returned
-            wrong numbers (<code>cos = 0.009</code> in our reverse GDN test),
-            and single-sided <code>torch.clamp(min=...)</code> can turn FP32
-            <code>FLT_MAX</code> into FP16 <code>+Inf</code>. Running the same
-            input through <code>.cpuOnly</code> and
-            <code>.cpuAndNeuralEngine</code> and checking cosine similarity or
-            max error catches these before users hear or see them.
+            <strong>Numerical parity against <code>.cpuOnly</code>.</strong>
+            Passing static placement checks does not guarantee equivalent
+            arithmetic on the ANE. Certain standard PyTorch operations
+            miscompile silently without throwing errors: 4D
+            <code>torch.flip</code> (MIL <code>reverse</code>) produced
+            corrupted outputs (<code>cos = 0.009</code> in a 4D
+            sequence-reversal layer) and required replacement with static
+            reversed <code>torch.index_select</code>, while one-sided
+            <code>torch.clamp(min=...)</code> overflowed FP32
+            <code>FLT_MAX</code> into FP16 <code>+Inf</code> until given
+            explicit finite <code>min</code> and <code>max</code> bounds.
+            Comparing <code>.cpuAndNeuralEngine</code> outputs against
+            <code>.cpuOnly</code> on identical inputs via cosine similarity or
+            maximum error isolates compiler miscompilations early.
           </li>
         </ul>
 
         <hr class="article-divider" />
 
         <p>
-          The <code>MLComputePlan</code> audit, 4D layer helpers, and automated
-          compatibility checks from this work are open source in
-          <a
-            href="https://github.com/keanji-x/bellbird"
-            target="_blank"
-            rel="noopener"
-            >bellbird</a
-          >:
+          See the <a href="https://github.com/keanji-x/bellbird">bellbird source code</a>
+          and <a href="https://github.com/keanji-x/bellbird/blob/main/docs/APPLE_ANE_KNOWHOW.md">Core ML engineering notes</a>.
         </p>
 
-        <ul>
-          <li>
-            <a
-              href="https://github.com/keanji-x/bellbird/blob/main/crates/voice-apple-coreml/objc/coreml_bridge.mm"
-              target="_blank"
-              rel="noopener"
-              ><code>coreml_bridge.mm</code></a
-            >
-            — <code>MLComputePlan</code> coverage inspection and explicit
-            <code>.cpuAndNeuralEngine</code> guard
-          </li>
-          <li>
-            <a
-              href="https://github.com/keanji-x/bellbird/blob/main/tools/ace-flash/coreml/ane_layers.py"
-              target="_blank"
-              rel="noopener"
-              ><code>ane_layers.py</code></a
-            >
-            — 4D <code>1×1 Conv2d</code> and ANE-safe PyTorch layer builders
-          </li>
-          <li>
-            <a
-              href="https://github.com/keanji-x/bellbird/blob/main/tools/ace-flash/coreml/compat_gate.py"
-              target="_blank"
-              rel="noopener"
-              ><code>compat_gate.py</code></a
-            >
-            — automated ANE coverage, warm-load, and parity gate
-          </li>
-          <li>
-            <a
-              href="https://github.com/keanji-x/bellbird/blob/main/docs/APPLE_ANE_KNOWHOW.md"
-              target="_blank"
-              rel="noopener"
-              >Full Apple Silicon / ANE engineering notes</a
-            >
-          </li>
-        </ul>
         <p>
-          Curious how it sounds? <a href="../../en.html">Listen to music
-          generated on a Xiaomi 15</a> with bellbird.
+          Curious how it sounds?
+          <a href="../../en.html">Listen to offline music samples generated on-device with bellbird.</a>
         </p>
       </article>
     </main>
