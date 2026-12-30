@@ -259,7 +259,15 @@ def _quantize_g32_chunked(
     out = bytearray(quants_off + n * quants_row_bytes)
     for s in range(r_start, r_end, chunk):
         e = min(s + chunk, r_end)
-        scales_bytes, quants_bytes = parts_fn(_dequant_slice_f32(tensor_or_arr, s, e, name), group_size=32)
+        rows = e - s
+        chunk_f32 = _dequant_slice_f32(tensor_or_arr, s, e, name)
+        if chunk_f32.shape != (rows, exp_k):
+            raise ValueError(
+                f"{name}: decoded slice [{s}:{e}] has shape {chunk_f32.shape}, expected {(rows, exp_k)}"
+            )
+        scales_bytes, quants_bytes = parts_fn(chunk_f32, group_size=32)
+        if len(scales_bytes) != rows * scales_row_bytes or len(quants_bytes) != rows * quants_row_bytes:
+            raise ValueError(f"{name}: unexpected quantized chunk byte length for slice [{s}:{e}]")
         os_idx, oe_idx = s - r_start, e - r_start
         out[os_idx * scales_row_bytes : oe_idx * scales_row_bytes] = scales_bytes
         out[quants_off + os_idx * quants_row_bytes : quants_off + oe_idx * quants_row_bytes] = quants_bytes

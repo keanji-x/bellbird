@@ -870,21 +870,21 @@ mod tests {
         unaligned[odd_off..odd_off + payload.len()].copy_from_slice(&payload);
         assert!(CanonicalQ4G32View::from_payload(&unaligned[odd_off..odd_off + payload.len()], n, k, 32).is_none());
 
-        // Independent fixed-byte golden vector (matches Python `qtts_packer.quant.quantize_q4_0_g32`):
+        // Independent fixed-byte golden vector (byte-for-byte identical to Python
+        // `qtts_packer.quant.quantize_q4_0_g32` on [[2.0, -1.75, 0.25, -0.25, 0..], [0..]]):
         // N=2, K=32, group_size=32 -> scales_bytes=4, pad to 64B, quants_bytes=32, total=96B.
         // Row 0: scale = -0.25 (BF16 0xBE80), byte 0 = 0xF0 -> lo=0 (-8 => +2.0), hi=15 (+7 => -1.75),
         //        byte 1 = 0x97 -> lo=7 (-1 => +0.25), hi=9 (+1 => -0.25), rest = 0x88 (0 => 0.0).
-        // Row 1: scale = 0.0 (BF16 0x0000, zero-scale block), all bytes = 0xF0 -> decodes to 0.0.
+        // Row 1: scale = -0.0 (BF16 0x8000, from 0.0 / -8.0), all bytes = 0x88 -> decodes to 0.0.
         let mut golden_u16 = [0u16; 48];
         golden_u16[0] = 0xBE80; // -0.25 in BF16
-        golden_u16[1] = 0x0000; // 0.0 in BF16
+        golden_u16[1] = 0x8000; // -0.0 in BF16
         let golden_bytes = unsafe {
             std::slice::from_raw_parts_mut(golden_u16.as_mut_ptr() as *mut u8, 96)
         };
-        golden_bytes[64..80].fill(0x88);
+        golden_bytes[64..96].fill(0x88);
         golden_bytes[64] = 0xF0;
         golden_bytes[65] = 0x97;
-        golden_bytes[80..96].fill(0xF0);
         let gview = CanonicalQ4G32View::from_payload(golden_bytes, 2, 32, 32).unwrap();
         let mut r0 = [0.0f32; 32];
         let mut r1 = [1.0f32; 32];
@@ -895,6 +895,16 @@ mod tests {
         assert_eq!(r0[2], 0.25);
         assert_eq!(r0[3], -0.25);
         assert!(r0[4..].iter().all(|&v| v == 0.0));
+        assert!(r1.iter().all(|&v| v == 0.0));
+
+        // Zero scale (+0.0) with arbitrary non-zero nibbles also decodes cleanly to 0.0.
+        golden_u16[1] = 0x0000;
+        let golden_bytes = unsafe {
+            std::slice::from_raw_parts_mut(golden_u16.as_mut_ptr() as *mut u8, 96)
+        };
+        golden_bytes[80..96].fill(0xF0);
+        let zview = CanonicalQ4G32View::from_payload(golden_bytes, 2, 32, 32).unwrap();
+        zview.dequantize_row(1, &mut r1);
         assert!(r1.iter().all(|&v| v == 0.0));
     }
 

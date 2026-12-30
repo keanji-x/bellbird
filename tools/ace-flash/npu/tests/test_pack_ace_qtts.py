@@ -187,6 +187,24 @@ def test_quantize_q4_0_g32_chunked_matches_canonical_and_rejects_bad():
     with pytest.raises(ValueError, match="out of bounds"):
         paq._quantize_q4_0_g32_chunked(arr, (13, 64), "bad_slice", row_slice=(2, 14), row_chunk=5)
 
+    # Mismatched decoded chunk shape (declared (2, 64) vs decoded (2, 32)) must fail closed.
+    class _MismatchDecodedTensor:
+        shape = (64, 2)  # GGUF reversed shape -> _tensor_shape returns (2, 64)
+        tensor_type = 0
+        data = np.zeros((2, 32), dtype=np.float32)
+
+    orig_dequant = getattr(paq.gguf, "dequantize", None)
+    paq.gguf.dequantize = lambda data, _tt: data
+    try:
+        for fn in (paq._quantize_q4_0_g32_chunked, paq._quantize_q8_0_g32_chunked):
+            with pytest.raises(ValueError, match="decoded slice"):
+                fn(_MismatchDecodedTensor(), (2, 64), "bad_decoded", row_chunk=2)
+    finally:
+        if orig_dequant is None:
+            delattr(paq.gguf, "dequantize")
+        else:
+            paq.gguf.dequantize = orig_dequant
+
 
 def test_pack_ace_gguf_to_qtts_dispatches_embed_quant_q4(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """pack_ace_gguf_to_qtts runs real chunked Q4 quantization and writes QuantDType.Q4_0G32."""
