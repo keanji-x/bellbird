@@ -30,7 +30,8 @@ mod tests {
     use crate::tensor::slice_as_bytes;
     use voice_contract::TtsError;
     use voice_hal::quant::{
-        bf16_from_f32, bf16_to_f32, f16_from_f32, CanonicalQ8G32, QuantDType, DEFAULT_GROUP_SIZE,
+        bf16_from_f32, bf16_to_f32, f16_from_f32, CanonicalQ4G32, CanonicalQ8G32, QuantDType,
+        DEFAULT_GROUP_SIZE,
     };
     use voice_hal::{
         ClusterRole, ClusterThreadPool, DeviceProfile, KleidiCpuBackend, RepackedQ4Matrix,
@@ -259,6 +260,35 @@ mod tests {
             emb_q8.lookup(rows, &mut q8_dst),
             Err(TtsError::InvalidArgument(_))
         ));
+
+        // Q4 table
+        let q4_dim = 64usize;
+        let q4_vals: Vec<f32> = (0..rows * q4_dim)
+            .map(|i| ((i as f32) * 0.13).sin() * 0.75)
+            .collect();
+        let q4 = CanonicalQ4G32::quantize_from_f32(&q4_vals, rows, q4_dim, DEFAULT_GROUP_SIZE);
+        let q4_expected = q4.dequantize_to_f32();
+        let emb_q4 = EmbeddingTable::from_q4(q4.as_view());
+        assert_eq!(emb_q4.rows(), rows);
+        assert_eq!(emb_q4.dim(), q4_dim);
+        let mut q4_dst = vec![0.0f32; q4_dim];
+        emb_q4.lookup(1, &mut q4_dst).expect("valid q4 row");
+        assert_eq!(q4_dst, q4_expected[q4_dim..2 * q4_dim]);
+        for d in 0..q4_dim {
+            assert!((q4_dst[d] - q4_vals[q4_dim + d]).abs() < 0.11);
+        }
+        assert!(matches!(
+            emb_q4.lookup(rows, &mut q4_dst),
+            Err(TtsError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            emb_q4.lookup(0, &mut vec![0.0; q4_dim - 1]),
+            Err(TtsError::InvalidArgument(_))
+        ));
+        emb_q4.lookup_clamped_scaled(99, 0.5, &mut q4_dst);
+        for d in 0..q4_dim {
+            assert!((q4_dst[d] - q4_expected[(rows - 1) * q4_dim + d] * 0.5).abs() < 1e-6);
+        }
     }
 
     #[test]

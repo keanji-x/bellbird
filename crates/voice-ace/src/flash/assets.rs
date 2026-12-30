@@ -132,11 +132,15 @@ impl AceAssets {
         let tokenizer = ByteLevelBpeTokenizer::from_tokenizer_json_bytes(tok_bytes)?;
         tokenizer.validate_vocab_bounds(s.lm_text_rows)?;
 
-        let (q8, f16, f32d) = ([QuantDType::Q8_0G32, QuantDType::F16], [QuantDType::F16], [QuantDType::F32]);
+        let (text_emb, f16, f32d) = (
+            [QuantDType::Q4_0G32, QuantDType::Q8_0G32, QuantDType::F16],
+            [QuantDType::F16],
+            [QuantDType::F32],
+        );
         for (name, dims, dtypes) in [
-            ("ace.prompt.embed_tokens", [s.text_rows as u64, TEXT_DIM as u64], q8.as_slice()),
-            ("ace.lyrics.embed_tokens", [s.text_rows as u64, TEXT_DIM as u64], q8.as_slice()),
-            ("ace.lm.text_embed_tokens", [s.lm_text_rows as u64, LM_WIDTH as u64], q8.as_slice()),
+            ("ace.prompt.embed_tokens", [s.text_rows as u64, TEXT_DIM as u64], text_emb.as_slice()),
+            ("ace.lyrics.embed_tokens", [s.text_rows as u64, TEXT_DIM as u64], text_emb.as_slice()),
+            ("ace.lm.text_embed_tokens", [s.lm_text_rows as u64, LM_WIDTH as u64], text_emb.as_slice()),
             ("ace.lm.music_embed_tokens", [s.music_rows as u64, LM_WIDTH as u64], f16.as_slice()),
             ("ace.lm.loop_initial", [s.capacity as u64, LM_WIDTH as u64], f16.as_slice()),
             ("ace.dit.music_token_embed", [s.music_rows as u64, MUSIC_EMB_DIM as u64], f16.as_slice()),
@@ -283,7 +287,7 @@ impl AceAssets {
 pub(crate) mod tests {
     use super::*;
     use std::io::Write;
-    use voice_hal::quant::{f16_from_f32, CanonicalQ8G32};
+    use voice_hal::quant::{f16_from_f32, CanonicalQ4G32, CanonicalQ8G32};
     use voice_runtime::package::{crc32_ieee, QTTS_MAGIC, QTTS_VERSION};
 
     pub(crate) fn mini_tokenizer_json() -> Vec<u8> {
@@ -296,7 +300,16 @@ pub(crate) mod tests {
         serde_json::json!({"model": {"vocab": vocab, "merges": []}}).to_string().into_bytes()
     }
 
+    fn q4_b(d: &[f32], r: usize, k: usize) -> Vec<u8> { CanonicalQ4G32::quantize_from_f32(d, r, k, 32).to_payload_bytes() }
     fn q8_b(d: &[f32], r: usize, k: usize) -> Vec<u8> { CanonicalQ8G32::quantize_from_f32(d, r, k, 32).to_payload_bytes() }
+    fn text_emb_b(dt: u16, d: &[f32], r: usize, k: usize) -> (u16, Vec<u8>) {
+        match dt {
+            4 => (32, q4_b(d, r, k)),
+            3 => (32, q8_b(d, r, k)),
+            1 => (0, f16_b(d)),
+            _ => (0, f32_b(d)),
+        }
+    }
     fn f16_b(d: &[f32]) -> Vec<u8> { d.iter().flat_map(|&v| f16_from_f32(v).to_le_bytes()).collect() }
     fn f32_b(d: &[f32]) -> Vec<u8> { d.iter().flat_map(|&v| v.to_le_bytes()).collect() }
     type ST<'a> = (&'a str, u16, u16, Vec<u64>, Vec<u8>);
@@ -319,6 +332,11 @@ pub(crate) mod tests {
 
     #[allow(clippy::too_many_arguments)]
     fn write_synth_ex_with_time_rows(path: &std::path::Path, arch: &str, bad_vk: bool, include_vk: bool, fp: [u8; 16], sp: [u32; 5], mus_dt: u16, mask_dt: u16, capacity: usize, frames: usize, prompt_max: usize, lyrics_max: usize, text_budget: usize, markov: Option<&[u8]>, time_rows: usize) -> (ExpectedShapes, Vec<u8>) {
+        write_synth_ex_with_text_dt(path, arch, bad_vk, include_vk, fp, sp, 3, mus_dt, mask_dt, capacity, frames, prompt_max, lyrics_max, text_budget, markov, time_rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_synth_ex_with_text_dt(path: &std::path::Path, arch: &str, bad_vk: bool, include_vk: bool, fp: [u8; 16], sp: [u32; 5], text_dt: u16, mus_dt: u16, mask_dt: u16, capacity: usize, frames: usize, prompt_max: usize, lyrics_max: usize, text_budget: usize, markov: Option<&[u8]>, time_rows: usize) -> (ExpectedShapes, Vec<u8>) {
         let s = ExpectedShapes { text_rows: 268, lm_text_rows: 264, music_rows: 4, time_rows, silence_rows: 8, capacity };
         let meta = serde_json::json!({"model_arch":arch,"model_id":"t","preset":"v1","sample_rate":48000,"frame_rate_hz":25.0,"model_config":{"eos":sp[0],"im_start":sp[1],"im_end":sp[2],"think_start":sp[3],"think_end":sp[4],"music_first":264,"music_count":4,"capacity":capacity,"frames":frames,"prompt_max":prompt_max,"lyrics_max":lyrics_max,"text_budget":text_budget}}).to_string().into_bytes();
         let tok = mini_tokenizer_json();
@@ -332,10 +350,13 @@ pub(crate) mod tests {
         vk[..8].copy_from_slice(if bad_vk { b"BADMAGIC" } else { VK_DECODER_MAGIC });
         let mus_bytes = if mus_dt == 1 { f16_b(&lm_mus) } else { f32_b(&lm_mus) };
         let mask_bytes = if mask_dt == 0 { f32_b(&vec![0.0; 2 * DIT_HIDDEN_DIM]) } else { f16_b(&vec![0.0; 2 * DIT_HIDDEN_DIM]) };
+        let (p_gs, p_bytes) = text_emb_b(text_dt, &p_emb, s.text_rows, TEXT_DIM);
+        let (l_gs, l_bytes) = text_emb_b(text_dt, &vec![0.5; s.text_rows * TEXT_DIM], s.text_rows, TEXT_DIM);
+        let (lm_gs, lm_bytes) = text_emb_b(text_dt, &lm_txt, s.lm_text_rows, LM_WIDTH);
         let mut tensors: Vec<ST<'_>> = vec![
-            ("ace.prompt.embed_tokens", 3, 32, vec![s.text_rows as u64, TEXT_DIM as u64], q8_b(&p_emb, s.text_rows, TEXT_DIM)),
-            ("ace.lyrics.embed_tokens", 3, 32, vec![s.text_rows as u64, TEXT_DIM as u64], q8_b(&vec![0.5; s.text_rows * TEXT_DIM], s.text_rows, TEXT_DIM)),
-            ("ace.lm.text_embed_tokens", 3, 32, vec![s.lm_text_rows as u64, LM_WIDTH as u64], q8_b(&lm_txt, s.lm_text_rows, LM_WIDTH)),
+            ("ace.prompt.embed_tokens", text_dt, p_gs, vec![s.text_rows as u64, TEXT_DIM as u64], p_bytes),
+            ("ace.lyrics.embed_tokens", text_dt, l_gs, vec![s.text_rows as u64, TEXT_DIM as u64], l_bytes),
+            ("ace.lm.text_embed_tokens", text_dt, lm_gs, vec![s.lm_text_rows as u64, LM_WIDTH as u64], lm_bytes),
             ("ace.lm.music_embed_tokens", mus_dt, 0, vec![s.music_rows as u64, LM_WIDTH as u64], mus_bytes),
             ("ace.lm.norm.weight", 0, 0, vec![LM_WIDTH as u64], f32_b(&vec![0.0; LM_WIDTH])),
             ("ace.lm.loop_initial", 1, 0, vec![s.capacity as u64, LM_WIDTH as u64], f16_b(&vec![1.0; s.capacity * LM_WIDTH])),
@@ -419,5 +440,23 @@ pub(crate) mod tests {
         let a_no_vk = AceAssets::from_container_with_shapes(open(&no_vk_p), sn, false).unwrap();
         assert!(!a_no_vk.has_vk_decoder_blob());
         assert!(a_no_vk.vk_decoder_blob().is_err());
+
+        // Q4_0_G32 text embeddings open cleanly alongside legacy Q8_0_G32 and decode accurately.
+        let q4_p = tmp.0.join("q4_vocab.qtts");
+        let (sq4, _) = write_synth_ex_with_text_dt(&q4_p, ACE_ARCH, false, false, [0xEF; 16], [256, 257, 258, 259, 260], 4, 1, 0, 8, 4, 16, 16, 24, None, 16);
+        let a_q4 = AceAssets::from_container_with_shapes(open(&q4_p), sq4, false).unwrap();
+        let pe4 = a_q4.embed_prompt(&[65], 3).unwrap();
+        assert!((pe4[0] - 1.5).abs() < 0.05 && pe4[TEXT_DIM..].iter().all(|&v| v == 0.0));
+        let ly4 = a_q4.embed_lyrics(&[1], 2).unwrap();
+        assert!((ly4[0] - 0.5).abs() < 0.08 && ly4[TEXT_DIM..].iter().all(|&v| v == 0.0));
+        let lm4 = a_q4.embed_lm_ids(&[256, 266]).unwrap();
+        assert!((lm4[0] - 2.0).abs() < 0.05 && (lm4[LM_WIDTH] - 4.25).abs() < 1e-3);
+        let (eos4, im_end4) = a_q4.eos_embeddings().unwrap();
+        assert!((eos4[0] - 2.0).abs() < 0.05 && (im_end4[0] + 3.0).abs() < 0.05);
+
+        // Unsupported F32 text embedding dtype is rejected fail-closed.
+        let f32_p = tmp.0.join("bad_text_f32.qtts");
+        let (sf32, _) = write_synth_ex_with_text_dt(&f32_p, ACE_ARCH, false, false, [0x11; 16], [256, 257, 258, 259, 260], 0, 1, 0, 8, 4, 16, 16, 24, None, 16);
+        assert!(AceAssets::from_container_with_shapes(open(&f32_p), sf32, false).is_err());
     }
 }

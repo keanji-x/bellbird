@@ -335,8 +335,10 @@ def test_pack_ace_validation_guards(tmp_path: Path):
     _make_mini_gguf(bad_gguf, ["dummy.txt", "dit/tokenizer/tokenizer.json"], [0, 10, 5], b"hello" + json.dumps(good_tok).encode())
     with pytest.raises(ValueError, match="monotone"):
         paq.extract_embedded_tokenizer(bad_gguf)
-    with pytest.raises(ValueError, match="only 'q8'"):
-        paq._quant_blob("x", np.zeros((2, 32), np.float32), paq.TensorModule.TEXT_EMBEDDING, "q4")
+    with pytest.raises(ValueError, match="Unsupported embed_quant"):
+        paq._quant_blob("x", np.zeros((2, 32), np.float32), paq.TensorModule.TEXT_EMBEDDING, "q2")
+    q4_blob = paq._quant_blob("x", np.ones((2, 32), np.float32), paq.TensorModule.TEXT_EMBEDDING, "q4")
+    assert q4_blob.dtype == QuantDType.Q4_0G32
     for bad_cap in (32, 8192, 512, 768):
         with pytest.raises(ValueError, match="capacity"):
             bfb.resolve_varlen_dims(frames=768, capacity=bad_cap, prefill=16, prompt_max=256, lyrics_max=384, text_budget=510)
@@ -464,6 +466,15 @@ def test_quantize_q8_0_g32_chunked_matches_full_and_rejects_bad():
     ref_slice = quantize_q8_0_g32(arr[2:11], group_size=32)
     assert paq._quantize_q8_0_g32_chunked(arr, (13, 64), "slice", row_slice=(2, 11), row_chunk=5) == ref_slice
     assert paq._quantize_q8_0_g32_chunked(_FakeTensor(arr), (13, 64), "slice_t", row_slice=(2, 11), row_chunk=5) == ref_slice
+
+    from qtts_packer.quant import quantize_q4_0_g32 as _q4_ref
+
+    ref_q4_full = _q4_ref(arr, group_size=32)
+    assert paq._quantize_q4_0_g32_chunked(arr, (13, 64), "q4_full", row_chunk=5) == ref_q4_full
+    assert paq._quantize_q4_0_g32_chunked(_FakeTensor(arr), (13, 64), "q4_fake", row_chunk=5) == ref_q4_full
+    ref_q4_slice = _q4_ref(arr[2:11], group_size=32)
+    assert paq._quantize_q4_0_g32_chunked(arr, (13, 64), "q4_slice", row_slice=(2, 11), row_chunk=5) == ref_q4_slice
+    assert paq._quantize_q4_0_g32_chunked(_FakeTensor(arr), (13, 64), "q4_slice_t", row_slice=(2, 11), row_chunk=5) == ref_q4_slice
 
     bad_arr = arr.copy()
     bad_arr[8, 17] = np.nan

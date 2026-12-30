@@ -48,6 +48,7 @@ def _import_pack_ace_qtts():
 
 paq = _import_pack_ace_qtts()
 from qtts_packer.format import QuantDType, inspect_qtts_container  # noqa: E402
+from qtts_packer.quant import dequantize_q4_0_g32, quantize_q4_0_g32, quantize_q8_0_g32  # noqa: E402
 
 
 def _make_markov_blob(vocab: int, dim: int, val: float = 0.25) -> bytes:
@@ -63,14 +64,17 @@ def _minimal_tok_bytes() -> bytes:
     }).encode("utf-8")
 
 
-def _build_minimal(tmp_path: Path, name: str, markov_blob: bytes | None) -> Path:
+def _build_minimal(
+    tmp_path: Path, name: str, markov_blob: bytes | None, *, embed_quant: str = "q8"
+) -> Path:
     out = tmp_path / name
     vk = b"ACEDEC01" + b"\x00" * (256 - 8)
+    rng = np.random.default_rng(42)
     paq.build_ace_qtts(
         out,
-        prompt_emb=np.zeros((2, 32), dtype=np.float32),
-        lyrics_emb=np.zeros((2, 32), dtype=np.float32),
-        lm_text_emb=np.zeros((2, 32), dtype=np.float32),
+        prompt_emb=rng.normal(scale=0.5, size=(2, 32)).astype(np.float32),
+        lyrics_emb=rng.normal(scale=0.5, size=(2, 32)).astype(np.float32),
+        lm_text_emb=rng.normal(scale=0.5, size=(2, 32)).astype(np.float32),
         lm_music_emb=np.zeros((2, 32), dtype=np.float32),
         lm_norm_w=np.zeros((32,), dtype=np.float32),
         loop_initial=np.zeros((64, 32), dtype=np.float32),
@@ -83,6 +87,7 @@ def _build_minimal(tmp_path: Path, name: str, markov_blob: bytes | None) -> Path
         vk_blob=vk,
         tokenizer_bytes=_minimal_tok_bytes(),
         dspark_markov_blob=markov_blob,
+        embed_quant=embed_quant,
         capacity=64,
         frames=4,
         prompt_max=4,
@@ -133,3 +138,116 @@ def test_build_ace_qtts_optional_dspark_markov_tensor(tmp_path: Path):
     # Well-formed ACMK0001 blob whose vocab (4) mismatches lm_music_emb.shape[0] (2).
     with pytest.raises(ValueError, match="vocab"):
         _build_minimal(tmp_path, "bad_vocab.qtts", _make_markov_blob(4, 2, 0.25))
+
+
+def test_build_ace_qtts_embed_quant_q4_and_q8_parity(tmp_path: Path):
+    q8_path = _build_minimal(tmp_path, "embed_q8.qtts", None, embed_quant="q8")
+    q4_path = _build_minimal(tmp_path, "embed_q4.qtts", None, embed_quant="q4")
+
+    rb_q8 = inspect_qtts_container(q8_path)
+    rb_q4 = inspect_qtts_container(q4_path)
+    assert rb_q8.metadata["model_config"]["embed_quant"] == "q8"
+    assert rb_q4.metadata["model_config"]["embed_quant"] == "q4"
+
+    for name in ("ace.prompt.embed_tokens", "ace.lyrics.embed_tokens", "ace.lm.text_embed_tokens"):
+        assert rb_q8.tensors[name]["dtype"] == QuantDType.Q8_0G32
+        assert rb_q4.tensors[name]["dtype"] == QuantDType.Q4_0G32
+        assert rb_q4.tensors[name]["data_len"] < rb_q8.tensors[name]["data_len"]
+    # Music embeddings stay FP16 regardless of embed_quant.
+    assert rb_q4.tensors["ace.lm.music_embed_tokens"]["dtype"] == QuantDType.F16
+
+    with pytest.raises(ValueError, match="Unsupported embed_quant"):
+        _build_minimal(tmp_path, "bad_quant.qtts", None, embed_quant="q2")
+
+
+def test_quantize_q4_0_g32_chunked_matches_canonical_and_rejects_bad():
+    rng = np.random.default_rng(123)
+    arr = rng.normal(scale=1.2, size=(13, 64)).astype(np.float32)
+    arr[0, :32] = 0.0  # zero-scale group edge case
+
+    ref_full = quantize_q4_0_g32(arr, group_size=32)
+    chunked_full = paq._quantize_q4_0_g32_chunked(arr, (13, 64), "full", row_chunk=5)
+    assert chunked_full == ref_full
+    deq = dequantize_q4_0_g32(chunked_full, 13, 64, group_size=32)
+    assert np.allclose(deq[0, :32], 0.0)
+    assert np.max(np.abs(deq - arr)) < 0.65
+
+    ref_slice = quantize_q4_0_g32(arr[2:11], group_size=32)
+    assert paq._quantize_q4_0_g32_chunked(arr, (13, 64), "slice", row_slice=(2, 11), row_chunk=4) == ref_slice
+    assert paq._quantize_q8_0_g32_chunked(arr, (13, 64), "q8_full", row_chunk=5) == quantize_q8_0_g32(arr, group_size=32)
+
+    bad = arr.copy()
+    bad[9, 5] = np.nan
+    with pytest.raises(ValueError, match="Non-finite"):
+        paq._quantize_q4_0_g32_chunked(bad, (13, 64), "bad_nan", row_chunk=5)
+    with pytest.raises(ValueError, match="expected shape"):
+        paq._quantize_q4_0_g32_chunked(arr, (12, 64), "bad_shape", row_chunk=5)
+    with pytest.raises(ValueError, match="K%32"):
+        paq._quantize_q4_0_g32_chunked(arr[:, :60], (13, 60), "bad_k", row_chunk=5)
+    with pytest.raises(ValueError, match="out of bounds"):
+        paq._quantize_q4_0_g32_chunked(arr, (13, 64), "bad_slice", row_slice=(2, 14), row_chunk=5)
+
+
+def test_pack_ace_gguf_to_qtts_dispatches_embed_quant_q4(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """pack_ace_gguf_to_qtts runs real chunked Q4 quantization and writes QuantDType.Q4_0G32."""
+    monkeypatch.setattr(paq, "TEXT_VOCAB_ROWS", 4)
+    monkeypatch.setattr(paq, "LM_MUSIC_FIRST", 4)
+    monkeypatch.setattr(paq, "LM_MUSIC_COUNT", 2)
+    monkeypatch.setattr(paq, "LM_TOTAL_ROWS", 6)
+
+    rng = np.random.default_rng(77)
+    prompt_w = rng.normal(scale=0.5, size=(4, 1024)).astype(np.float32)
+    lyrics_w = rng.normal(scale=0.5, size=(4, 1024)).astype(np.float32)
+    lm_w = rng.normal(scale=0.5, size=(6, 2048)).astype(np.float32)
+    t_map = {
+        "dit/prompt_encoder.embed_tokens.weight": prompt_w,
+        "dit/lyrics_encoder.embed_tokens.weight": lyrics_w,
+        "lm/model.language_model.embed_tokens.weight": lm_w,
+        "lm/model.language_model.norm.weight": np.zeros((2048,), dtype=np.float32),
+        "loop/initial_state": np.zeros((64, 2048), dtype=np.float32),
+        "loop/decay": np.ones((2048,), dtype=np.float32),
+        "dit/model.embeddings.ace_music_token_embed.weight": np.zeros((2, 512), dtype=np.float32),
+        "dit/model.embeddings.mask_embed.weight": np.zeros((2, 2048), dtype=np.float32),
+        "dit/model.embeddings.time_embed.weight": np.zeros((4096, 2048), dtype=np.float16),
+        "dit/model.vocal_ref_encoder.null_token": np.zeros((2048,), dtype=np.float32),
+        "dit/silence_latents": np.zeros((10000, 128), dtype=np.float32),
+    }
+
+    class _StubReader:
+        def __init__(self, _path):
+            self.fields = {"audiocpp.tensor_names": type("F", (), {"contents": lambda _s: list(t_map)})()}
+            self.tensors = list(t_map.values())
+
+    monkeypatch.setattr(paq, "extract_embedded_tokenizer", lambda _p: _minimal_tok_bytes())
+    monkeypatch.setattr(paq, "WeightsOnly", _StubReader)
+
+    out_path = tmp_path / "gguf_q4.qtts"
+    paq.pack_ace_gguf_to_qtts(
+        tmp_path / "unused.gguf",
+        out_path,
+        embed_quant="q4",
+        capacity=64,
+        frames=4,
+        prompt_max=4,
+        lyrics_max=4,
+        text_budget=8,
+        omit_vk_blob=True,
+    )
+    rb = inspect_qtts_container(out_path)
+    assert rb.metadata["model_config"]["embed_quant"] == "q4"
+    expected_payloads = {
+        "ace.prompt.embed_tokens": quantize_q4_0_g32(prompt_w, group_size=32),
+        "ace.lyrics.embed_tokens": quantize_q4_0_g32(lyrics_w, group_size=32),
+        "ace.lm.text_embed_tokens": quantize_q4_0_g32(lm_w[:4], group_size=32),
+    }
+    with out_path.open("rb") as fp:
+        for name, exp_bytes in expected_payloads.items():
+            entry = rb.tensors[name]
+            assert entry["dtype"] == QuantDType.Q4_0G32
+            assert entry["data_len"] == len(exp_bytes)
+            fp.seek(entry["data_offset"])
+            assert fp.read(entry["data_len"]) == exp_bytes
+    assert rb.tensors["ace.lm.music_embed_tokens"]["dtype"] == QuantDType.F16
+
+    with pytest.raises(ValueError, match="Unsupported embed_quant"):
+        paq.pack_ace_gguf_to_qtts(tmp_path / "unused.gguf", tmp_path / "bad.qtts", embed_quant="q2")

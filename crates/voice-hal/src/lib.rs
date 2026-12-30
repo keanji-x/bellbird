@@ -22,7 +22,7 @@ pub use arena::StaticArena;
 pub use f16_kernels::{all_f32_finite, has_arm_fp16};
 pub use kleidiai::{has_arm_kleidiai_kernels, KleidiCpuBackend, RepackedQ4Matrix, RepackedQ4View};
 pub use overlapped_pool::{plan_big_core_worker_masks, OverlappedWorkerPool};
-pub use quant::{CanonicalQ4G32, CanonicalQ8G32, CanonicalQ8G32View, QuantDType};
+pub use quant::{CanonicalQ4G32, CanonicalQ4G32View, CanonicalQ8G32, CanonicalQ8G32View, QuantDType};
 pub use repack::{CanonicalQ4Source, RepackCache, REPACK_MAGIC};
 pub use soc_registry::{
     authorize_accel, find_hexagon_arch, resolve_soc_identity, AccelAuthPolicy, CapabilitySupport,

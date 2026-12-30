@@ -1,9 +1,9 @@
-//! Zero-copy token embedding table primitive supporting `F16`, `BF16` and `Q8_0_G32` rows.
+//! Zero-copy token embedding table primitive supporting `F16`, `BF16`, `Q8_0_G32` and `Q4_0_G32` rows.
 
 use voice_contract::TtsError;
-use voice_hal::quant::{bf16_to_f32, f16_to_f32, CanonicalQ8G32View};
+use voice_hal::quant::{bf16_to_f32, f16_to_f32, CanonicalQ4G32View, CanonicalQ8G32View};
 
-/// Zero-copy embedding table supporting `F16`, `BF16` and `Q8_0_G32` rows.
+/// Zero-copy embedding table supporting `F16`, `BF16`, `Q8_0_G32` and `Q4_0_G32` rows.
 #[derive(Clone, Copy)]
 pub enum EmbeddingTable<'a> {
     F16 {
@@ -17,6 +17,7 @@ pub enum EmbeddingTable<'a> {
         bytes: &'a [u8],
     },
     Q8(CanonicalQ8G32View<'a>),
+    Q4(CanonicalQ4G32View<'a>),
 }
 
 impl<'a> EmbeddingTable<'a> {
@@ -60,11 +61,18 @@ impl<'a> EmbeddingTable<'a> {
         Self::Q8(view)
     }
 
+    /// Construct a `Q4_0_G32` embedding table from a validated canonical view.
+    #[inline]
+    pub fn from_q4(view: CanonicalQ4G32View<'a>) -> Self {
+        Self::Q4(view)
+    }
+
     #[inline]
     pub fn rows(&self) -> usize {
         match self {
             Self::F16 { rows, .. } | Self::Bf16 { rows, .. } => *rows,
             Self::Q8(v) => v.n,
+            Self::Q4(v) => v.n,
         }
     }
 
@@ -73,6 +81,7 @@ impl<'a> EmbeddingTable<'a> {
         match self {
             Self::F16 { dim, .. } | Self::Bf16 { dim, .. } => *dim,
             Self::Q8(v) => v.k,
+            Self::Q4(v) => v.k,
         }
     }
 
@@ -107,6 +116,7 @@ impl<'a> EmbeddingTable<'a> {
                 }
             }
             Self::Q8(v) => v.dequantize_row(idx, dst),
+            Self::Q4(v) => v.dequantize_row(idx, dst),
         }
         Ok(())
     }
