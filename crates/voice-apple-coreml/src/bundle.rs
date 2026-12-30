@@ -1080,11 +1080,12 @@ pub fn validate_coreml_bundle_with_chain_limit(
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            let is_stray_head = name == "head.mlmodelc"
-                || name == "head.audit.json"
-                || (name.starts_with("head_")
-                    && name != "head_raw.mlmodelc"
-                    && name.ends_with(".mlmodelc"));
+            let lower = name.to_ascii_lowercase();
+            let is_stray_head = lower == "head.mlmodelc"
+                || lower == "head.audit.json"
+                || (lower.starts_with("head_")
+                    && lower != "head_raw.mlmodelc"
+                    && lower.ends_with(".mlmodelc"));
             if is_stray_head {
                 return Err(invalid(format!(
                     "CoreML bundle omits `head` from manifest subgraphs but contains stray `{name}`"
@@ -1901,6 +1902,11 @@ mod tests {
         std::fs::remove_dir_all(tmp.0.join("head_a.mlmodelc")).unwrap();
 
         std::fs::write(tmp.0.join("head.audit.json"), br#"{"inputs":{},"outputs":{}}"#).unwrap();
+        assert!(validate_coreml_bundle(&tmp.0).is_err());
+        std::fs::remove_file(tmp.0.join("head.audit.json")).unwrap();
+
+        // Case-insensitive APFS safety: mixed-case Head.audit.json must also fail closed.
+        std::fs::write(tmp.0.join("Head.audit.json"), br#"{"inputs":{},"outputs":{}}"#).unwrap();
         assert!(validate_coreml_bundle(&tmp.0).is_err());
     }
 }

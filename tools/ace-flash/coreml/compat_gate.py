@@ -786,12 +786,13 @@ def validate_16slot_bundle_static(bundle_dir: Path) -> list[str]:
         errors.extend(_lint_mlmodelc_mil(mlc, check_rank5=False))
     if not has_head:
         for entry in sorted(bundle_dir.iterdir(), key=lambda p: p.name):
+            low = entry.name.lower()
             if (
-                entry.name in ("head.mlmodelc", "head.audit.json")
+                low in ("head.mlmodelc", "head.audit.json")
                 or (
-                    entry.name.startswith("head_")
-                    and entry.name != "head_raw.mlmodelc"
-                    and entry.name.endswith(".mlmodelc")
+                    low.startswith("head_")
+                    and low != "head_raw.mlmodelc"
+                    and low.endswith(".mlmodelc")
                 )
             ):
                 errors.append(f"undeclared stray artifact when `head` is omitted: {entry.name}")
@@ -826,9 +827,9 @@ def validate_16slot_bundle_static(bundle_dir: Path) -> list[str]:
     if markov_asset is not None:
         if (
             not isinstance(markov_asset, str)
-            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.bin", markov_asset)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", markov_asset)
             or ".." in markov_asset
-            or len(markov_asset) > 160
+            or not markov_asset.lower().endswith(".bin")
         ):
             errors.append(f"invalid dspark.markov_asset filename: {markov_asset!r}")
         else:

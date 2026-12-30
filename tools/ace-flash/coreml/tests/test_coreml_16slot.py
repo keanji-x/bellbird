@@ -2334,21 +2334,27 @@ def test_slim_v2_omit_head_markov_and_dit_lut6_contract(
     assert any("head.audit.json" in e for e in compat_gate.validate_16slot_bundle_static(out_v2))
     (out_v2 / "head.audit.json").unlink()
 
-    # Path-traversal, whitespace markov_asset, and coexisting stray .bin files rejected.
+    (out_v2 / "Head.audit.json").write_text('{"inputs":{},"outputs":{}}', encoding="utf-8")
+    assert any("Head.audit.json" in e for e in compat_gate.validate_16slot_bundle_static(out_v2))
+    (out_v2 / "Head.audit.json").unlink()
+
+    # Path-traversal, whitespace, >128-char markov_asset, and coexisting stray .bin files rejected;
+    # uppercase .BIN extension matches bbpack parity and is accepted when present.
     mp = out_v2 / "accel_bundle_manifest.json"
     orig_doc_text = mp.read_text(encoding="utf-8")
-    for bad_mk in ("../escape.bin", "my markov.bin"):
+    for bad_mk in ("../escape.bin", "my markov.bin", "a" * 125 + ".bin"):
         doc = json.loads(orig_doc_text)
         doc["ace_bundle"]["dspark"]["markov_asset"] = bad_mk
         mp.write_text(json.dumps(doc), encoding="utf-8")
         assert any("markov_asset" in e for e in compat_gate.validate_16slot_bundle_static(out_v2)), bad_mk
     doc = json.loads(orig_doc_text)
-    doc["ace_bundle"]["dspark"]["markov_asset"] = "custom_markov.bin"
+    doc["ace_bundle"]["dspark"]["markov_asset"] = "CUSTOM_MARKOV.BIN"
     mp.write_text(json.dumps(doc), encoding="utf-8")
-    (out_v2 / "custom_markov.bin").write_bytes(b"ACMK0001")
+    (out_v2 / "CUSTOM_MARKOV.BIN").write_bytes(b"ACMK0001")
+    assert compat_gate.validate_16slot_bundle_static(out_v2) == []
     (out_v2 / "dspark_markov.bin").write_bytes(b"ACMK0001")
     assert any("stray .bin" in e for e in compat_gate.validate_16slot_bundle_static(out_v2))
-    (out_v2 / "custom_markov.bin").unlink()
+    (out_v2 / "CUSTOM_MARKOV.BIN").unlink()
     (out_v2 / "dspark_markov.bin").unlink()
     mp.write_text(orig_doc_text, encoding="utf-8")
 
