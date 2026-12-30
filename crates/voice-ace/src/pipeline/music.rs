@@ -1,5 +1,7 @@
 //! Stateful Music LM generation aligned with `ExecMode::RecurrentStateful`.
 
+use std::path::Path;
+
 use voice_contract::{CancelToken, TtsError};
 
 use crate::{
@@ -17,6 +19,38 @@ const SHARD_IDS: [&str; 8] = [
 const SHARD_IDS_RAW: [&str; 8] = [
     "music0", "music1", "music2", "music3", "music4", "music5", "write", "head_raw",
 ];
+
+/// Single-source LM output-head mode for stateful fallback decoding, resolved once per bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FallbackLmHead {
+    /// Standard bundle containing `head` (fused RMSNorm + LM head).
+    FusedHead,
+    /// Slim DSpark bundle omitting `head`; applies CPU RMSNorm + `head_raw`.
+    RawHeadWithCpuNorm,
+}
+
+impl FallbackLmHead {
+    pub(crate) const fn shard_ids(self) -> &'static [&'static str] {
+        match self {
+            Self::FusedHead => &SHARD_IDS,
+            Self::RawHeadWithCpuNorm => &SHARD_IDS_RAW,
+        }
+    }
+}
+
+/// Determine a bundle's fallback LM head mode once from its validated layout & config.
+pub(crate) fn resolve_fallback_lm_head(bundle_dir: &Path, cfg: &AceConfig) -> FallbackLmHead {
+    let has_head_audit = if cfg.flat_layout {
+        bundle_dir.join("head.audit.json").is_file()
+    } else {
+        bundle_dir.join("head").join("audit.json").is_file()
+    };
+    if cfg.dspark.is_some() && !has_head_audit {
+        FallbackLmHead::RawHeadWithCpuNorm
+    } else {
+        FallbackLmHead::FusedHead
+    }
+}
 
 /// Build direct-indexed RoPE + causal mask control rows matching `cache_graph.controls`.
 pub fn control_rows_direct(start: usize, n: usize, capacity: usize, ctrl_w: usize) -> Result<Vec<f32>, TtsError> {
@@ -126,7 +160,6 @@ pub fn choose(mut scores: Vec<f32>, history: &[usize], params: &SampleParams, se
 }
 
 pub fn shard_ids() -> &'static [&'static str] { &SHARD_IDS }
-pub fn shard_ids_raw() -> &'static [&'static str] { &SHARD_IDS_RAW }
 
 /// Logical `(shard_index, slot_id)` execution schedule for `loop_depth` 1 or 2.
 pub fn visit_schedule(loop_depth: usize) -> Result<Vec<(usize, u8)>, TtsError> {
@@ -332,7 +365,17 @@ pub fn generate_stateful_in_memory(
     cancel: &CancelToken,
 ) -> Result<Vec<usize>, TtsError> {
     generate_stateful_in_memory_with_align(
-        model, assets, cfg, lm_prefix_ids, max_tokens, seed, params, on_progress, None, cancel,
+        model,
+        assets,
+        cfg,
+        lm_prefix_ids,
+        max_tokens,
+        seed,
+        params,
+        FallbackLmHead::FusedHead,
+        on_progress,
+        None,
+        cancel,
     )
 }
 
@@ -347,6 +390,7 @@ pub(crate) fn generate_stateful_in_memory_with_align(
     max_tokens: usize,
     seed: u64,
     params: SampleParams,
+    fallback_head: FallbackLmHead,
     mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
     mut align_collector: Option<&mut super::align::AlignAttnCollector>,
     cancel: &CancelToken,
@@ -379,7 +423,7 @@ pub(crate) fn generate_stateful_in_memory_with_align(
     let (mut step_x, mut pending_align) =
         runner.prefill_prefix(&prefix_emb, prefix_len, pf_chunk, &mut fill_initial, align_target)?;
 
-    let use_head_raw = !model.has_subgraph("head");
+    let use_head_raw = fallback_head == FallbackLmHead::RawHeadWithCpuNorm;
     let mut norm_buf = if use_head_raw { vec![0.0f32; LM_WIDTH] } else { Vec::new() };
     let (mut rng_seed, mut history) = (seed, Vec::with_capacity(max_tokens));
     for step in 0..max_tokens {

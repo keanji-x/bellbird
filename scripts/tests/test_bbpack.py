@@ -2352,6 +2352,12 @@ def test_coreml_16slot_slim_v2_and_compress_qtts(
         assert cs_info.compress_type == zipfile.ZIP_DEFLATED
         assert q_info.compress_size == l1_len and q_info.compress_size != l6_len
         assert cs_info.compress_size == l1_len and cs_info.compress_size != l6_len
+        assert ((q_info.external_attr >> 16) & 0o777) == 0o644
+        assert ((cs_info.external_attr >> 16) & 0o777) == 0o644
+        assert stat.S_ISREG(q_info.external_attr >> 16)
+        assert stat.S_ISREG(cs_info.external_attr >> 16)
+        assert q_info.date_time == (1980, 1, 1, 0, 0, 0)
+        assert cs_info.date_time == (1980, 1, 1, 0, 0, 0)
     assert arc_comp.stat().st_size < arc_stored.stat().st_size
     res = bbpack.verify_bbpack(arc_comp, public_key_hex=pub, require_signature=True)
     assert res["ok"] is True and res["signatureVerified"] is True
@@ -2374,3 +2380,13 @@ def test_coreml_16slot_slim_v2_and_compress_qtts(
     obj_nh["subgraphs"] = [s for s in obj_nh["subgraphs"] if s != "head"]
     man_nh.write_text(json.dumps(obj_nh), encoding="utf-8")
     assert _pack(d_nonhybrid, "nonhybrid_no_head.bbpack")[0] == 1
+
+    # 129-char markov_asset rejected (128-char parity with Rust bundle.rs & compat_gate.py).
+    d_long_mk = _make_slim_v2_dir("slim_v2_long_mk")
+    long_mk = "a" * 125 + ".bin"
+    (d_long_mk / long_mk).write_bytes(b"ACMK0001")
+    man_lm = d_long_mk / "accel_bundle_manifest.json"
+    obj_lm = json.loads(man_lm.read_text(encoding="utf-8"))
+    obj_lm["ace_bundle"]["dspark"]["markov_asset"] = long_mk
+    man_lm.write_text(json.dumps(obj_lm), encoding="utf-8")
+    assert _pack(d_long_mk, "long_mk.bbpack")[0] == 1

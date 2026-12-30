@@ -837,7 +837,9 @@ fn dspark_align_attn_matches_serial_on_partial_accept_early_eos_and_cache_hit() 
     use crate::config::AlignAttnMeta;
     use crate::frontend::PreparedLyricsAlignment;
     use crate::pipeline::align::AlignAttnCollector;
-    use crate::pipeline::music::{generate_stateful_in_memory_with_align, shard_ids as serial_shard_ids};
+    use crate::pipeline::music::{
+        generate_stateful_in_memory_with_align, shard_ids as serial_shard_ids, FallbackLmHead,
+    };
     use voice_align::lyric_align::{LyricLineSpec, LyricWordSpec};
 
     const ALIGN_CAP: usize = 16;
@@ -955,7 +957,7 @@ fn dspark_align_attn_matches_serial_on_partial_accept_early_eos_and_cache_hit() 
     // Real serial LM collector baseline (prefix_len=12, 12 tokens -> frames from pos 11..=22).
     let mut serial_col = AlignAttnCollector::try_new(&cfg, &serial_flash, Some(&la)).unwrap().unwrap();
     let serial_toks = generate_stateful_in_memory_with_align(
-        &serial_flash, &assets, &cfg, &prefix_ids, 12, 7, params, None, Some(&mut serial_col), &CancelToken::new(),
+        &serial_flash, &assets, &cfg, &prefix_ids, 12, 7, params, FallbackLmHead::FusedHead, None, Some(&mut serial_col), &CancelToken::new(),
     ).unwrap();
     let serial_bits: Vec<u32> = serial_col.raw_probs().iter().map(|v| v.to_bits()).collect();
     let serial_tl = serial_col.finish(&la, &align_meta).unwrap();

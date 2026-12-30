@@ -2424,3 +2424,29 @@ def test_slim_v2_omit_head_markov_and_dit_lut6_contract(
     assert "dit_lut6" in reused_lut6_man["quant"]
     assert compat_gate.validate_16slot_bundle_static(out_lut6_reused) == []
 
+    # 7. Reuse without --dit-quant fails closed if source manifest lacks or has unknown DiT quant tag.
+    for bad_label, bad_quant in (("missing_quant", None), ("unknown_quant", "custom_mystery_quant")):
+        bad_src = tmp_path / f"src_{bad_label}"
+        shutil.copytree(out_lut6, bad_src)
+        bmp = bad_src / "accel_bundle_manifest.json"
+        bdoc = json.loads(bmp.read_text(encoding="utf-8"))
+        if bad_quant is None:
+            bdoc.pop("quant", None)
+        else:
+            bdoc["quant"] = bad_quant
+        bmp.write_text(json.dumps(bdoc), encoding="utf-8")
+        with pytest.raises(ValueError, match="quant"):
+            exp16.assemble_16slot_bundle(
+                gguf_path=fake_gguf,
+                out_dir=tmp_path / f"out_{bad_label}",
+                model_fp=fp,
+                reuse_coreml_dir=bad_src,
+                omit_head=True,
+                omit_markov_file=True,
+            )
+
+    # 8. manifest_gen.build_coreml_manifest shares the same strict markov_asset SSOT validation.
+    for bad_mk in ("../escape.bin", "my markov.bin", "markov.dat", "a" * 125 + ".bin"):
+        with pytest.raises(ValueError, match="markov_asset"):
+            mg.build_coreml_manifest(model_fp=fp, markov_asset=bad_mk)
+

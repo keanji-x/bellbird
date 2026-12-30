@@ -178,6 +178,7 @@ impl Drop for ActiveNpuDecoderBytesGuard<'_> {
 pub struct AceMusicPipeline {
     assets: Arc<AceAssets>,
     cfg: AceConfig,
+    fallback_lm_head: music::FallbackLmHead,
     runtime_dir: PathBuf,
     bundle_dir: PathBuf,
     decoder_backend: AceDecoderBackend,
@@ -236,9 +237,11 @@ impl AceMusicPipeline {
                 }
             }
         };
+        let fallback_lm_head = music::resolve_fallback_lm_head(&bundle_dir, &cfg);
         Ok(Self {
             assets,
             cfg,
+            fallback_lm_head,
             runtime_dir: runtime_dir.map(Path::to_path_buf).unwrap_or_default(),
             bundle_dir,
             decoder_backend,
@@ -256,19 +259,23 @@ impl AceMusicPipeline {
     }
 
     pub fn with_decoder(assets: Arc<AceAssets>, runtime_dir: PathBuf, bundle_dir: PathBuf, cfg: AceConfig, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir, bundle_dir, decoder_backend: AceDecoderBackend::External(decoder), backend_override: None, #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)), npu_cap: None }
+        let fallback_lm_head = music::resolve_fallback_lm_head(&bundle_dir, &cfg);
+        Self { assets, cfg, fallback_lm_head, runtime_dir, bundle_dir, decoder_backend: AceDecoderBackend::External(decoder), backend_override: None, #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)), npu_cap: None }
     }
 
     pub fn with_npu_decoder(assets: Arc<AceAssets>, runtime_dir: PathBuf, bundle_dir: PathBuf, cfg: AceConfig, meta: NpuDecoderMeta) -> Self {
-        Self { assets, cfg, runtime_dir, bundle_dir, decoder_backend: AceDecoderBackend::Npu(Box::new(meta)), backend_override: None, #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)), npu_cap: None }
+        let fallback_lm_head = music::resolve_fallback_lm_head(&bundle_dir, &cfg);
+        Self { assets, cfg, fallback_lm_head, runtime_dir, bundle_dir, decoder_backend: AceDecoderBackend::Npu(Box::new(meta)), backend_override: None, #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)), npu_cap: None }
     }
 
     pub fn with_backend_and_decoder(assets: Arc<AceAssets>, bundle_dir: PathBuf, cfg: AceConfig, backend: Arc<dyn AccelBackend>, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder_backend: AceDecoderBackend::External(decoder), backend_override: Some(backend), #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)), npu_cap: None }
+        let fallback_lm_head = music::resolve_fallback_lm_head(&bundle_dir, &cfg);
+        Self { assets, cfg, fallback_lm_head, runtime_dir: PathBuf::new(), bundle_dir, decoder_backend: AceDecoderBackend::External(decoder), backend_override: Some(backend), #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)), npu_cap: None }
     }
 
     pub fn with_backend_and_npu_decoder(assets: Arc<AceAssets>, bundle_dir: PathBuf, cfg: AceConfig, backend: Arc<dyn AccelBackend>, meta: NpuDecoderMeta) -> Self {
-        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder_backend: AceDecoderBackend::Npu(Box::new(meta)), backend_override: Some(backend), #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)), npu_cap: None }
+        let fallback_lm_head = music::resolve_fallback_lm_head(&bundle_dir, &cfg);
+        Self { assets, cfg, fallback_lm_head, runtime_dir: PathBuf::new(), bundle_dir, decoder_backend: AceDecoderBackend::Npu(Box::new(meta)), backend_override: Some(backend), #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)), npu_cap: None }
     }
 
     #[cfg(test)]
@@ -279,7 +286,8 @@ impl AceMusicPipeline {
         factory: Arc<dyn Fn() -> Arc<dyn AccelBackend> + Send + Sync>,
         decoder: Arc<dyn LatentDecoder>,
     ) -> Self {
-        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder_backend: AceDecoderBackend::External(decoder), backend_override: None, backend_factory: Some(factory), text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)), npu_cap: None }
+        let fallback_lm_head = music::resolve_fallback_lm_head(&bundle_dir, &cfg);
+        Self { assets, cfg, fallback_lm_head, runtime_dir: PathBuf::new(), bundle_dir, decoder_backend: AceDecoderBackend::External(decoder), backend_override: None, backend_factory: Some(factory), text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)), npu_cap: None }
     }
 
     pub fn uses_npu_decoder(&self) -> bool {
@@ -683,21 +691,6 @@ impl AceMusicPipeline {
         Ok(cfg)
     }
 
-    /// Select fallback stateful LM shards when DSpark cannot be used (e.g. `prefix_len + 8 > capacity`).
-    /// Slim DSpark bundles may omit the duplicate `head` subgraph and reuse `head_raw` with CPU RMSNorm.
-    pub(super) fn fallback_lm_shard_ids(&self, cfg: &AceConfig) -> &'static [&'static str] {
-        let has_head_audit = if cfg.flat_layout {
-            self.bundle_dir.join("head.audit.json").is_file()
-        } else {
-            self.bundle_dir.join("head").join("audit.json").is_file()
-        };
-        if cfg.dspark.is_some() && !has_head_audit {
-            music::shard_ids_raw()
-        } else {
-            music::shard_ids()
-        }
-    }
-
     /// Pre-warm Stage 1 text conditioning cache and resident LM/Flow NPU subgraph groups
     /// without executing LM, DiT, or Vulkan audio decoding. Emits 0 PCM.
     pub fn warmup(&self, req: &MusicRequest, cancel: &CancelToken) -> Result<(), TtsError> {
@@ -717,7 +710,7 @@ impl AceMusicPipeline {
         let lm_ids: &[&str] = if use_dspark {
             &dspark_flash::DSPARK_SHARD_IDS
         } else {
-            self.fallback_lm_shard_ids(&cfg)
+            self.fallback_lm_head.shard_ids()
         };
         let (_use_short_dit, flow_shards, _flow_frames, _dit_seq, _eff_text_budget) =
             choose_flow_group(&cfg, prepared.prompt_ids.len(), prepared.lyrics_ids.len(), None);

@@ -843,7 +843,6 @@ impl Flash {
         self
     }
     pub fn instance_id(&self) -> u64 { self.instance_id }
-    pub fn has_subgraph(&self, id: &str) -> bool { self.catalog.contains_key(id) }
     pub fn perf_hint(&self) -> PerfHint { perf_from_u8(self.perf.load(Ordering::Acquire)) }
     pub fn set_perf_hint(&self, perf: PerfHint) { self.perf.store(perf_to_u8(perf), Ordering::Release); }
     pub fn is_flat_layout(&self) -> bool { self.flat_layout || self.bound_fp.is_some() }

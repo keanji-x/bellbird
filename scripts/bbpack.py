@@ -567,7 +567,7 @@ def _validate_coreml_entry_path(rel: str) -> tuple[str, str]:
             if not _is_coreml_safe_id(stem):
                 raise BbpackError(f"Unsafe CoreML audit JSON name: {rel!r}")
             return ("audit", name)
-        if low.endswith(".bin") and len(name) <= 160:
+        if low.endswith(".bin") and len(name) <= 128:
             return ("bin", name)
         raise BbpackError(f"Disallowed top-level CoreML entry: {rel!r}")
 
@@ -1107,15 +1107,13 @@ def _validate_coreml_bundle_manifest(
         allowed_mlmodelc.add("dspark_append.mlmodelc")
         markov_asset = dspark.get("markov_asset")
         if markov_asset is not None:
-            if (
-                not isinstance(markov_asset, str)
-                or "/" in markov_asset
-                or "\\" in markov_asset
-                or ".." in markov_asset
-                or markov_asset.startswith(".")
-                or not markov_asset.lower().endswith(".bin")
-                or len(markov_asset) > 160
-            ):
+            try:
+                _is_safe_basename(markov_asset, f"{ACCEL_BUNDLE_MANIFEST_NAME} dspark.markov_asset")
+            except BbpackError as exc:
+                raise BbpackError(
+                    f"{ACCEL_BUNDLE_MANIFEST_NAME} invalid dspark.markov_asset: {markov_asset!r}"
+                ) from exc
+            if not markov_asset.lower().endswith(".bin"):
                 raise BbpackError(
                     f"{ACCEL_BUNDLE_MANIFEST_NAME} invalid dspark.markov_asset: {markov_asset!r}"
                 )
@@ -1636,12 +1634,24 @@ def _write_zip_entry_from_file(
     arc_path: str,
     src: Path,
     compress_type: int,
-    compresslevel: int | None = None,
+    use_zf_compresslevel: bool = False,
 ) -> None:
     _assert_regular_file_no_symlink(src)
+    if use_zf_compresslevel:
+        # Passing `str` to `ZipFile.open(..., "w")` uses the public `ZipFile.compression` and
+        # `ZipFile.compresslevel` settings without touching private `ZipInfo._compresslevel`,
+        # streaming chunks directly with a deterministic (1980, 1, 1) epoch timestamp.
+        with src.open("rb") as fin, zf.open(arc_path, mode="w", force_zip64=True) as fout:
+            while True:
+                chunk = fin.read(HASH_CHUNK_BYTES)
+                if not chunk:
+                    break
+                fout.write(chunk)
+        zf.getinfo(arc_path).external_attr = (stat.S_IFREG | 0o644) << 16
+        return
+
     info = zipfile.ZipInfo(filename=arc_path, date_time=ZIP_FIXED_DATE_TIME)
     info.compress_type = compress_type
-    info._compresslevel = compresslevel
     info.external_attr = (stat.S_IFREG | 0o644) << 16
     with src.open("rb") as fin, zf.open(info, mode="w", force_zip64=True) as fout:
         while True:
@@ -1746,9 +1756,9 @@ def cmd_pack(args: argparse.Namespace) -> int:
         raise BbpackError(f"modelFile must end in .qtts: {model_file!r}")
 
     compress_qtts = bool(getattr(args, "compress_qtts", False))
-    qtts_compress = (zipfile.ZIP_DEFLATED, 1) if compress_qtts else (zipfile.ZIP_STORED, None)
-    entries: list[tuple[str, Path, int, int | None]] = [
-        (model_file, model_path, qtts_compress[0], qtts_compress[1])
+    qtts_entry_spec = (zipfile.ZIP_DEFLATED, True) if compress_qtts else (zipfile.ZIP_STORED, False)
+    entries: list[tuple[str, Path, int, bool]] = [
+        (model_file, model_path, qtts_entry_spec[0], qtts_entry_spec[1])
     ]
 
     if args.accel_dir:
@@ -1759,9 +1769,9 @@ def cmd_pack(args: argparse.Namespace) -> int:
             raise BbpackError(f"No files found in --accel-dir: {args.accel_dir}")
         for arc_path, src in accel_files:
             if accel_backend == "coreml" and arc_path == f"accel/coreml/{COREML_CPU_STAGES_FILENAME}":
-                entries.append((arc_path, src, qtts_compress[0], qtts_compress[1]))
+                entries.append((arc_path, src, qtts_entry_spec[0], qtts_entry_spec[1]))
             else:
-                entries.append((arc_path, src, zipfile.ZIP_DEFLATED, None))
+                entries.append((arc_path, src, zipfile.ZIP_DEFLATED, False))
     elif accel_backend != "none":
         raise BbpackError(f"--accel-backend={accel_backend!r} requires --accel-dir")
 
@@ -1769,7 +1779,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
         if accel_backend == "coreml":
             raise BbpackError("--voices-dir is not allowed for CoreML .bbpack archives")
         for arc_path, src in _collect_dir_files(Path(args.voices_dir), "voices"):
-            entries.append((arc_path, src, zipfile.ZIP_DEFLATED, None))
+            entries.append((arc_path, src, zipfile.ZIP_DEFLATED, False))
 
     entries.sort(key=lambda item: item[0])
     seen: set[str] = set()
@@ -1871,12 +1881,18 @@ def cmd_pack(args: argparse.Namespace) -> int:
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
-        with zipfile.ZipFile(tmp_path, mode="w", allowZip64=True) as zf:
+        with zipfile.ZipFile(
+            tmp_path,
+            mode="w",
+            compression=zipfile.ZIP_DEFLATED,
+            allowZip64=True,
+            compresslevel=(1 if compress_qtts else None),
+        ) as zf:
             _write_zip_entry_from_bytes(zf, MANIFEST_NAME, manifest_bytes, zipfile.ZIP_DEFLATED)
             if sig_bytes is not None:
                 _write_zip_entry_from_bytes(zf, SIGNATURE_NAME, sig_bytes, zipfile.ZIP_DEFLATED)
-            for arc_path, src, compress_type, compress_level in entries:
-                _write_zip_entry_from_file(zf, arc_path, src, compress_type, compress_level)
+            for arc_path, src, compress_type, use_zf_level in entries:
+                _write_zip_entry_from_file(zf, arc_path, src, compress_type, use_zf_level)
         with tmp_path.open("rb") as f:
             os.fsync(f.fileno())
         os.replace(tmp_path, out_path)

@@ -996,6 +996,24 @@ pub fn resolve_vocoder_paths(
     Ok((v256_spec.map(|s| s.primary_path().to_path_buf()), v128))
 }
 
+/// Validate a CoreML DSpark Markov filename matching Python `bbpack.py` / `manifest_gen.py`:
+/// `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, no `".."`, and case-insensitive `.bin` suffix.
+fn validate_markov_asset_filename(name: &str) -> Result<(), TtsError> {
+    let bytes = name.as_bytes();
+    let ok = !bytes.is_empty()
+        && bytes.len() <= 128
+        && bytes[0].is_ascii_alphanumeric()
+        && !name.contains("..")
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && name.to_ascii_lowercase().ends_with(".bin");
+    if !ok {
+        return Err(invalid(format!("unsafe dspark markov_asset: {name:?}")));
+    }
+    Ok(())
+}
+
 /// Validate an entire CoreML ACE bundle directory strictly read-only.
 pub fn validate_coreml_bundle(bundle_dir: &Path) -> Result<ValidatedCoreMlBundle, TtsError> {
     validate_coreml_bundle_with_chain_limit(bundle_dir, DEFAULT_MAX_CHAIN_SHARDS)
@@ -1117,6 +1135,7 @@ pub fn validate_coreml_bundle_with_chain_limit(
         }
     }
 
+    let mut allowed_bin: Option<&str> = None;
     if let Some(ref ds) = cfg.dspark {
         let app_paths = resolve_subgraph_model_paths(bundle_dir, "dspark_append", 1)?;
         for p in app_paths {
@@ -1125,15 +1144,29 @@ pub fn validate_coreml_bundle_with_chain_limit(
             }
         }
         if let Some(ref markov_name) = ds.markov_asset {
-            if !is_safe_filename(markov_name) {
-                return Err(invalid(format!("unsafe dspark markov_asset: {markov_name:?}")));
-            }
+            validate_markov_asset_filename(markov_name)?;
             validate_non_empty_regular_file(&bundle_dir.join(markov_name), "dspark markov_asset")?;
+            allowed_bin = Some(markov_name.as_str());
         } else {
             let default_markov = bundle_dir.join("dspark_markov.bin");
             if std::fs::symlink_metadata(&default_markov).is_ok() {
                 validate_non_empty_regular_file(&default_markov, "dspark_markov.bin")?;
             }
+            allowed_bin = Some("dspark_markov.bin");
+        }
+    }
+    for entry in std::fs::read_dir(bundle_dir)
+        .map_err(|e| invalid(format!("cannot list CoreML bundle dir: {e}")))?
+    {
+        let entry =
+            entry.map_err(|e| invalid(format!("failed reading CoreML bundle dir: {e}")))?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.to_ascii_lowercase().ends_with(".bin") && Some(name.as_str()) != allowed_bin {
+            return Err(invalid(format!(
+                "CoreML bundle contains undeclared stray top-level `.bin` file `{name}`"
+            )));
         }
     }
 
@@ -1907,6 +1940,34 @@ mod tests {
 
         // Case-insensitive APFS safety: mixed-case Head.audit.json must also fail closed.
         std::fs::write(tmp.0.join("Head.audit.json"), br#"{"inputs":{},"outputs":{}}"#).unwrap();
+        assert!(validate_coreml_bundle(&tmp.0).is_err());
+        std::fs::remove_file(tmp.0.join("Head.audit.json")).unwrap();
+
+        // Markov filename parity with Python bbpack.py / compat_gate.py:
+        // reject >128-char, non-.bin, whitespace, and stray top-level .bin files; accept .BIN.
+        let orig_man = std::fs::read(&man_path).unwrap();
+        let long_name = format!("{}.bin", "a".repeat(125)); // 129 chars
+        for bad_mk in [long_name.as_str(), "markov.dat", "my markov.bin", "../evil.bin"] {
+            let mut d: serde_json::Value = serde_json::from_slice(&orig_man).unwrap();
+            d["ace_bundle"]["dspark"]["markov_asset"] = serde_json::json!(bad_mk);
+            std::fs::write(&man_path, serde_json::to_vec_pretty(&d).unwrap()).unwrap();
+            assert!(validate_coreml_bundle(&tmp.0).is_err(), "expected rejection for {bad_mk:?}");
+        }
+        let mut d_upper: serde_json::Value = serde_json::from_slice(&orig_man).unwrap();
+        d_upper["ace_bundle"]["dspark"]["markov_asset"] = serde_json::json!("CUSTOM_MARKOV.BIN");
+        std::fs::write(&man_path, serde_json::to_vec_pretty(&d_upper).unwrap()).unwrap();
+        std::fs::write(tmp.0.join("CUSTOM_MARKOV.BIN"), b"ACMK0001").unwrap();
+        assert!(validate_coreml_bundle(&tmp.0).is_ok());
+
+        // Coexisting stray dspark_markov.bin alongside CUSTOM_MARKOV.BIN must fail closed.
+        std::fs::write(tmp.0.join("dspark_markov.bin"), b"ACMK0001").unwrap();
+        assert!(validate_coreml_bundle(&tmp.0).is_err());
+        std::fs::remove_file(tmp.0.join("CUSTOM_MARKOV.BIN")).unwrap();
+        std::fs::remove_file(tmp.0.join("dspark_markov.bin")).unwrap();
+
+        // Undeclared stray .bin when markov_asset is omitted must fail closed.
+        std::fs::write(&man_path, &orig_man).unwrap();
+        std::fs::write(tmp.0.join("extra.bin"), b"junk").unwrap();
         assert!(validate_coreml_bundle(&tmp.0).is_err());
     }
 }

@@ -653,17 +653,26 @@ def _read_reuse_vocoder_spec(reuse_dir: Path) -> dict | None:
 _DIT_QUANT_TAG_RE = re.compile(r"dit_(?:bf16_)?(?:int8|lut6)")
 
 
-def _read_reuse_dit_tag(reuse_dir: Path) -> str | None:
+def _read_reuse_dit_tag(reuse_dir: Path) -> str:
+    """Fail-closed lookup of the source DiT quantization tag when reusing DiT shards."""
     man_path = reuse_dir / "accel_bundle_manifest.json"
     try:
         doc = json.loads(man_path.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
-        return None
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(
+            f"Cannot verify reused DiT quantization from {man_path}: {exc} (pass --dit-quant to re-export)"
+        ) from exc
     quant = doc.get("quant") if isinstance(doc, dict) else None
     if not isinstance(quant, str):
-        return None
+        raise ValueError(
+            f"--reuse-coreml-dir manifest {man_path} missing string `quant` field; pass --dit-quant to re-export"
+        )
     m = _DIT_QUANT_TAG_RE.search(quant)
-    return m.group(0) if m is not None else None
+    if m is None:
+        raise ValueError(
+            f"--reuse-coreml-dir manifest `quant` ({quant!r}) has unrecognized DiT quantization tag; pass --dit-quant to re-export"
+        )
+    return m.group(0)
 
 
 def assemble_16slot_bundle(
@@ -858,7 +867,7 @@ def assemble_16slot_bundle(
             **pack_kwargs,
         )
         if reuse_coreml_dir is not None and not reexport_dit:
-            dit_tag = _read_reuse_dit_tag(reuse_coreml_dir) or "dit_int8"
+            dit_tag = _read_reuse_dit_tag(reuse_coreml_dir)
         else:
             dit_q_tag = "lut6" if eff_dit_quant == "LUT6_g32" else "int8"
             dit_tag = f"dit_bf16_{dit_q_tag}" if dit_bf16_path is not None else f"dit_{dit_q_tag}"

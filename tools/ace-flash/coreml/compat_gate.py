@@ -50,6 +50,7 @@ from coreml.manifest_gen import (  # noqa: E402
     VOCODER_TOTAL_STEPS_256,
     build_vocoder_strip_plan,
     validate_bundle_dims,
+    validate_markov_asset_filename,
 )
 from coreml.pack_cpu_stages import CPU_STAGES_FILENAME, validate_model_fp_hex  # noqa: E402
 from coreml.quant_rules import (  # noqa: E402
@@ -825,16 +826,13 @@ def validate_16slot_bundle_static(bundle_dir: Path) -> list[str]:
     markov_asset = dspark_cfg.get("markov_asset") if isinstance(dspark_cfg, dict) else None
     allowed_bins: set[str] = set()
     if markov_asset is not None:
-        if (
-            not isinstance(markov_asset, str)
-            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", markov_asset)
-            or ".." in markov_asset
-            or not markov_asset.lower().endswith(".bin")
-        ):
-            errors.append(f"invalid dspark.markov_asset filename: {markov_asset!r}")
+        try:
+            validated_mk = validate_markov_asset_filename(markov_asset)
+        except ValueError as exc:
+            errors.append(str(exc))
         else:
-            allowed_bins.add(markov_asset)
-            mk = bundle_dir / markov_asset
+            allowed_bins.add(validated_mk)
+            mk = bundle_dir / validated_mk
             if mk.is_symlink() or not mk.is_file() or mk.stat().st_size == 0:
                 errors.append(f"missing, symlinked, or empty {mk.name}")
     else:

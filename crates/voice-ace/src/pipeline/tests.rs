@@ -4579,6 +4579,7 @@ fn triple_residency_propagates_unhealthy_on_dec_even_with_independent_backend() 
     let pipe = AceMusicPipeline {
         assets,
         cfg,
+        fallback_lm_head: music::FallbackLmHead::FusedHead,
         runtime_dir: PathBuf::new(),
         bundle_dir: tmp.0.clone(),
         decoder_backend: AceDecoderBackend::Npu(Box::new(meta)),

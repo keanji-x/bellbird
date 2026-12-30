@@ -1345,7 +1345,7 @@ impl AceMusicPipeline {
             (res.tokens, col)
         } else {
             self.clear_lm_prefix_cache();
-            let fallback_lm_ids = self.fallback_lm_shard_ids(&cfg);
+            let fallback_lm_ids = self.fallback_lm_head.shard_ids();
             self.with_resident_slot(&cfg, NpuGroupSlot::Lm, fallback_lm_ids, lm_perf, cancel, |m| {
                 let mut lm_prog = |cur, tot| on_progress(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
                 let mut align_col = super::align::AlignAttnCollector::try_new(
@@ -1355,7 +1355,7 @@ impl AceMusicPipeline {
                 )?;
                 let toks = music::generate_stateful_in_memory_with_align(
                     m, &self.assets, &cfg, &prepared.lm_prefix_ids, prepared.target_frames,
-                    req.seed, req.sample_params, Some(&mut lm_prog), align_col.as_mut(), cancel,
+                    req.seed, req.sample_params, self.fallback_lm_head, Some(&mut lm_prog), align_col.as_mut(), cancel,
                 )?;
                 Ok((toks, align_col))
             })?

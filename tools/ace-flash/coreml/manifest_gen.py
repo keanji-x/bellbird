@@ -19,6 +19,23 @@ from pathlib import Path
 from typing import Any
 
 MODEL_FP_RE = re.compile(r"^[0-9a-f]{32}$")
+MARKOV_ASSET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def validate_markov_asset_filename(name: object) -> str:
+    """Single source of truth for CoreML `dspark.markov_asset` filenames.
+
+    Matches `scripts/bbpack.py` (`SAFE_BASENAME_RE`, <=128 chars, case-insensitive `.bin`)
+    and `crates/voice-apple-coreml/src/bundle.rs`.
+    """
+    if (
+        not isinstance(name, str)
+        or not MARKOV_ASSET_NAME_RE.match(name)
+        or ".." in name
+        or not name.lower().endswith(".bin")
+    ):
+        raise ValueError(f"invalid dspark.markov_asset filename: {name!r}")
+    return name
 ZERO_SHA256 = "0" * 64
 MAX_BUNDLE_MANIFEST_BYTES = 64 * 1024
 MAX_AUDIT_JSON_BYTES = 64 * 1024
@@ -414,7 +431,7 @@ def build_coreml_manifest(
         "append_seqs": seqs,
     }
     if markov_asset is not None:
-        dspark_obj["markov_asset"] = markov_asset
+        dspark_obj["markov_asset"] = validate_markov_asset_filename(markov_asset)
     ace_bundle: dict[str, Any] = {
         "varlen": True,
         "capacity": int(capacity),
