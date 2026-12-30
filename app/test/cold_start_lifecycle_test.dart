@@ -140,7 +140,7 @@ void main() {
       expect(headerLoading.htpActive, isNull);
       expect(find.byType(ReadingWindow), findsNothing);
       expect(find.byKey(const Key('play_pause_btn')), findsNothing);
-      expect(find.text('Bellbird'), findsNothing);
+      expect(find.text('bellbird'), findsNothing);
       expect(find.text('温润女播音'), findsNothing);
       expect(find.byKey(const Key('header_backend_badge')), findsNothing);
       expect(find.text('NPU'), findsNothing);
@@ -310,7 +310,7 @@ void main() {
   );
 
   testWidgets(
-    'Missing model pack stays on neutral Slate Mist with Bellbird header, no Dusty Rose, no fake voices, and reachable settings',
+    'Missing model pack stays on neutral Slate Mist with bellbird header, no Dusty Rose, no fake voices, and reachable settings',
     (tester) async {
       _setZhLocale(tester);
 
@@ -329,7 +329,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byType(VoiceHeader), findsNothing);
-      expect(find.text('Bellbird'), findsOneWidget);
+      expect(find.text('bellbird'), findsOneWidget);
       expect(find.text('温润女播音'), findsNothing);
       expect(find.byKey(const Key('model_selection_page')), findsOneWidget);
       expect(find.byKey(const Key('play_pause_btn')), findsNothing);

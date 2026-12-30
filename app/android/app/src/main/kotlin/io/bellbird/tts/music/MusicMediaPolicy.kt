@@ -5,7 +5,7 @@ import java.lang.ref.WeakReference
 /** Immutable now-playing snapshot shared between `StereoMusicPlayer` and `MusicPlaybackService`. */
 internal data class MusicNowPlayingSnapshot(
     val title: String = "Infinity FM",
-    val subtitle: String = "Bellbird",
+    val subtitle: String = "bellbird",
     val state: String = "idle",
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
@@ -49,9 +49,9 @@ internal object MusicServiceSnapshotPolicy {
             else -> playerState
         }
         val subtitle = when (effectiveState) {
-            "generating" -> "Bellbird · Preparing"
-            "paused" -> "Bellbird · Paused"
-            else -> "Bellbird · Infinity FM"
+            "generating" -> "bellbird · Preparing"
+            "paused" -> "bellbird · Paused"
+            else -> "bellbird · Infinity FM"
         }
         return MusicNowPlayingSnapshot(
             title = title.ifBlank { "Infinity FM" },

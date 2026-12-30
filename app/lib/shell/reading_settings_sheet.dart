@@ -294,7 +294,7 @@ Future<ReadingSettingsAction?> showReadingSettings({
               const SizedBox(height: 18),
               Center(
                 child: Text(
-                  'Bellbird $kBellbirdDisplayVersion',
+                  'bellbird $kBellbirdDisplayVersion',
                   style: TextStyle(
                     color: palette.iconMuted,
                     fontSize: 11.5,

@@ -598,7 +598,7 @@ void main() {
         expect(find.byKey(const Key('fm_onboarding_load_btn')), findsOneWidget);
 
         // P2-1: eyebrow clears WCAG AA >= 4.5:1 on slateMist.surfaceTop.
-        final eyebrow = tester.widget<Text>(find.text('Bellbird · Infinity FM'));
+        final eyebrow = tester.widget<Text>(find.text('bellbird · Infinity FM'));
         expect(
           eyebrow.style?.color,
           equals(MorandiPalette.slateMist.inkSecondary),

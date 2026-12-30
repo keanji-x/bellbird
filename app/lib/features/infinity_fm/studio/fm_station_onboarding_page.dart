@@ -121,7 +121,7 @@ class _FirstTimeStationOnboardingPageState
                     children: [
                       Expanded(
                         child: Text(
-                          'Bellbird · Infinity FM',
+                          'bellbird · Infinity FM',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(

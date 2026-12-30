@@ -554,7 +554,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
             Padding(
               padding: const EdgeInsets.only(left: 10),
               child: Text(
-                'Bellbird',
+                'bellbird',
                 style: TextStyle(
                   color: pal.ink,
                   fontSize: 17,

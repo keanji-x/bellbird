@@ -111,7 +111,7 @@ class MusicThermalAndSessionTest {
         MusicMediaHost.unregister(cbB)
         assertFalse(MusicMediaHost.dispatchPause())
 
-        val snap = MusicNowPlayingSnapshot(title = "Rainy Jazz", subtitle = "Bellbird", state = "playing")
+        val snap = MusicNowPlayingSnapshot(title = "Rainy Jazz", subtitle = "bellbird", state = "playing")
         MusicMediaHost.updateSnapshot(snap)
         assertTrue(MusicMediaHost.currentSnapshot().isActive)
         assertEquals("Rainy Jazz", MusicMediaHost.currentSnapshot().title)

@@ -1446,7 +1446,7 @@ void main() {
           await tester.tap(find.byKey(const Key('open_settings')));
           await tester.pumpAndSettle();
           final versionColor = tester
-              .widget<Text>(find.text('Bellbird $kBellbirdDisplayVersion'))
+              .widget<Text>(find.text('bellbird $kBellbirdDisplayVersion'))
               .style!
               .color!;
           expect(versionColor, pal.iconMuted);

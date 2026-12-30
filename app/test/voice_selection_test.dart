@@ -91,7 +91,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       for (final (key, title) in [
-        ('open_tts_settings_btn', '让手机用 Bellbird 朗读'),
+        ('open_tts_settings_btn', '让手机用 bellbird 朗读'),
         ('voice_list_btn', '选择音色'),
         ('system_settings_btn', '语音设置'),
         ('excerpt_editor_trigger', '试听文本'),

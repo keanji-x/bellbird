@@ -134,7 +134,7 @@ void main() {
       await tester.tap(find.byKey(const Key('open_tts_settings_btn')));
       await tester.pumpAndSettle();
       expect(fake.openedTtsSettings, isFalse);
-      expect(find.text('让手机用 Bellbird 朗读'), findsOneWidget);
+      expect(find.text('让手机用 bellbird 朗读'), findsOneWidget);
       await tester.tap(find.text('前往系统设置'));
       await tester.pumpAndSettle();
       expect(fake.openedTtsSettings, isTrue);
@@ -247,7 +247,7 @@ void main() {
       expect(find.text('语音设置'), findsOneWidget);
       expect(find.text('电池设置'), findsOneWidget);
       expect(find.text('后台自启动'), findsOneWidget);
-      expect(find.text('Bellbird $kBellbirdDisplayVersion'), findsOneWidget);
+      expect(find.text('bellbird $kBellbirdDisplayVersion'), findsOneWidget);
 
       await tester.tap(find.text('电池设置'));
       await tester.pump();

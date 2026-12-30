@@ -232,8 +232,8 @@ function localize() {
     en ? "Switch sample category" : "切换试听类别",
   );
   $("#download").title = en
-    ? "Download the latest Bellbird release"
-    : "下载 Bellbird 最新版";
+    ? "Download the latest bellbird release"
+    : "下载 bellbird 最新版";
   for (const [el, value] of [
     [$("#download"), $("#download").title],
     [$("#music"), en ? "Music generation" : "音乐生成"],

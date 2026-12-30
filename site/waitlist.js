@@ -20,11 +20,11 @@ import { submitEmail } from "./radio/signup.js";
 
   const COPY = {
     trigger: tr("iOS 版预约", "iOS Waitlist"),
-    dialogTitle: "Bellbird for iOS",
+    dialogTitle: "bellbird for iOS",
     dialogSub: tr("TestFlight 预约", "TestFlight & early access"),
     dialogDesc: tr(
       "iPhone / Apple Silicon 版本即将开放 TestFlight，留下邮箱第一时间获取体验资格。",
-      "Bellbird for iPhone & Apple Silicon is coming next. Leave your email for TestFlight & early-bird access.",
+      "bellbird for iPhone & Apple Silicon is coming next. Leave your email for TestFlight & early-bird access.",
     ),
     dialogSubmit: tr("加入预约", "Join Waitlist"),
     dialogDone: tr("已加入预约 ✓", "You're on the list ✓"),
@@ -33,8 +33,8 @@ import { submitEmail } from "./radio/signup.js";
       "Using an iPhone? Join the iOS waitlist",
     ),
     downloadDesc: tr(
-      "Bellbird iOS 版即将开放 TestFlight，留下邮箱第一时间通知你。",
-      "Bellbird for iOS (iPhone / Apple Silicon) is coming next — get TestFlight & early-bird access.",
+      "bellbird iOS 版即将开放 TestFlight，留下邮箱第一时间通知你。",
+      "bellbird for iOS (iPhone / Apple Silicon) is coming next — get TestFlight & early-bird access.",
     ),
     inlineSubmit: tr("通知我 →", "Notify me →"),
     inlineDone: tr("已预约 ✓", "Joined ✓"),

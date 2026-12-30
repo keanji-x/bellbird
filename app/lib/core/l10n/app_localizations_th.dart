@@ -257,11 +257,11 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get modelUpdateRequiredNotice =>
-      'อัปเดตแอป Bellbird เพื่อใช้งานโมเดลนี้';
+      'อัปเดตแอป bellbird เพื่อใช้งานโมเดลนี้';
 
   @override
   String get modelVersionUnknownNotice =>
-      'ไม่สามารถตรวจสอบเวอร์ชันแอปได้ กรุณาตรวจสอบใหม่หรืออัปเดต Bellbird';
+      'ไม่สามารถตรวจสอบเวอร์ชันแอปได้ กรุณาตรวจสอบใหม่หรืออัปเดต bellbird';
 
   @override
   String get modelVersionRecheckBtn => 'ตรวจสอบเวอร์ชันแอปอีกครั้ง';
@@ -378,7 +378,7 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String chipUnsupportedGeneric(String chip) {
-    return 'ขณะนี้ Bellbird รองรับเฉพาะ Qualcomm Snapdragon NPU ที่เร่งความเร็ว W4A16 ในตัวเท่านั้น ไม่รองรับ $chip จึงปิดการดาวน์โหลดเพื่อป้องกันการเปลืองอินเทอร์เน็ตและพื้นที่ 1.6 GB';
+    return 'ขณะนี้ bellbird รองรับเฉพาะ Qualcomm Snapdragon NPU ที่เร่งความเร็ว W4A16 ในตัวเท่านั้น ไม่รองรับ $chip จึงปิดการดาวน์โหลดเพื่อป้องกันการเปลืองอินเทอร์เน็ตและพื้นที่ 1.6 GB';
   }
 
   @override
@@ -725,7 +725,7 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get systemTtsEnabledSemantics =>
-      'ตั้งค่า Bellbird เป็นเอนจิน TTS ของระบบแล้ว';
+      'ตั้งค่า bellbird เป็นเอนจิน TTS ของระบบแล้ว';
 
   @override
   String get setupPromptEnable => 'ตั้งเป็น TTS ของระบบ';
@@ -786,7 +786,7 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get openAppInfoFallbackSnack =>
-      'เปิดการตั้งค่าไม่ได้ กรุณาค้นหา Bellbird ในข้อมูลแอปของระบบ';
+      'เปิดการตั้งค่าไม่ได้ กรุณาค้นหา bellbird ในข้อมูลแอปของระบบ';
 
   @override
   String get systemTtsEngineTitle => 'เอนจิน TTS ของระบบ';
@@ -798,11 +798,11 @@ class AppLocalizationsTh extends AppLocalizations {
   String get systemTtsRecheckAction => 'ตรวจสอบใหม่';
 
   @override
-  String get systemTtsSubtitleEnabled => 'กำลังใช้งาน Bellbird';
+  String get systemTtsSubtitleEnabled => 'กำลังใช้งาน bellbird';
 
   @override
   String get systemTtsSubtitleDisabled =>
-      'เลือก Bellbird เพื่ออ่านออกเสียงในแอปอ่านหนังสือ';
+      'เลือก bellbird เพื่ออ่านออกเสียงในแอปอ่านหนังสือ';
 
   @override
   String get systemTtsSubtitleUnknown =>
@@ -825,7 +825,7 @@ class AppLocalizationsTh extends AppLocalizations {
   String get autoStartTitle => 'เริ่มทำงานอัตโนมัติ';
 
   @override
-  String get autoStartSubtitle => 'อนุญาตให้แอปอ่านหนังสือปลุก Bellbird';
+  String get autoStartSubtitle => 'อนุญาตให้แอปอ่านหนังสือปลุก bellbird';
 
   @override
   String get languageSectionTitle => 'ภาษา';
@@ -840,7 +840,7 @@ class AppLocalizationsTh extends AppLocalizations {
   String get guideTitleManual => 'ค้นหาตั้งค่า TTS ด้วยตนเอง';
 
   @override
-  String get guideTitleDefault => 'ใช้ Bellbird เป็น TTS ของระบบ';
+  String get guideTitleDefault => 'ใช้ bellbird เป็น TTS ของระบบ';
 
   @override
   String get guideSubtitleFailed =>
@@ -868,7 +868,7 @@ class AppLocalizationsTh extends AppLocalizations {
       'ในการตั้งค่าข้อความเป็นเสียงพูดของโทรศัพท์';
 
   @override
-  String get guideStepSelectTitle => 'เลือก Bellbird';
+  String get guideStepSelectTitle => 'เลือก bellbird';
 
   @override
   String get guideStepSelectDesc => 'ยืนยันคำถามที่ปรากฏ แล้วกลับมาที่นี่';
@@ -1645,7 +1645,7 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get radioShareDecoderHint =>
-      'ผู้รับสามารถเปิดภาพนี้ใน Bellbird เพื่อสร้างเพลงเดิมแบบออฟไลน์บน NPU';
+      'ผู้รับสามารถเปิดภาพนี้ใน bellbird เพื่อสร้างเพลงเดิมแบบออฟไลน์บน NPU';
 
   @override
   String get radioShareOverCapacityTitle =>
@@ -1703,7 +1703,7 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get radioImportFailedSnack =>
-      'ไม่พบสูตรคลื่นวิทยุ Bellbird ที่ถูกต้องในภาพนี้';
+      'ไม่พบสูตรคลื่นวิทยุ bellbird ที่ถูกต้องในภาพนี้';
 
   @override
   String get radioImportQueueBusySnack =>

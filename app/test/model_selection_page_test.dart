@@ -782,7 +782,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byKey(const Key('model_update_required_notice')), findsOneWidget);
-      expect(find.text('需更新 Bellbird 主程序后使用'), findsOneWidget);
+      expect(find.text('需更新 bellbird 主程序后使用'), findsOneWidget);
       final btn = tester.widget<InkWell>(
         find.descendant(
           of: find.byKey(const Key('model_primary_cta')),
@@ -832,7 +832,7 @@ void main() {
       const cases = [
         ('INSUFFICIENT_STORAGE', '存储空间不足，请清理空间后重试'),
         ('UNTRUSTED_SIGNATURE', '模型包签名校验未通过'),
-        ('APP_UPDATE_REQUIRED', '需更新 Bellbird 主程序后使用'),
+        ('APP_UPDATE_REQUIRED', '需更新 bellbird 主程序后使用'),
         ('ARCH_INCOMPATIBLE', '该模型与本机芯片架构不匹配'),
       ];
       for (final (code, expectedMsg) in cases) {

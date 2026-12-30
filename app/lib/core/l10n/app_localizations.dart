@@ -564,13 +564,13 @@ abstract class AppLocalizations {
   /// No description provided for @modelUpdateRequiredNotice.
   ///
   /// In en, this message translates to:
-  /// **'Update Bellbird app to use this model'**
+  /// **'Update bellbird app to use this model'**
   String get modelUpdateRequiredNotice;
 
   /// No description provided for @modelVersionUnknownNotice.
   ///
   /// In en, this message translates to:
-  /// **'Unable to verify app version. Recheck or update Bellbird.'**
+  /// **'Unable to verify app version. Recheck or update bellbird.'**
   String get modelVersionUnknownNotice;
 
   /// No description provided for @modelVersionRecheckBtn.
@@ -768,7 +768,7 @@ abstract class AppLocalizations {
   /// No description provided for @chipUnsupportedGeneric.
   ///
   /// In en, this message translates to:
-  /// **'Bellbird currently supports only Qualcomm Snapdragon NPUs with native W4A16 acceleration, not {chip}. Downloads are disabled to avoid wasting 1.6 GB of data and storage.'**
+  /// **'bellbird currently supports only Qualcomm Snapdragon NPUs with native W4A16 acceleration, not {chip}. Downloads are disabled to avoid wasting 1.6 GB of data and storage.'**
   String chipUnsupportedGeneric(String chip);
 
   /// No description provided for @chipDetectedLabel.
@@ -1404,7 +1404,7 @@ abstract class AppLocalizations {
   /// No description provided for @systemTtsEnabledSemantics.
   ///
   /// In en, this message translates to:
-  /// **'Bellbird is set as system TTS engine'**
+  /// **'bellbird is set as system TTS engine'**
   String get systemTtsEnabledSemantics;
 
   /// No description provided for @setupPromptEnable.
@@ -1524,7 +1524,7 @@ abstract class AppLocalizations {
   /// No description provided for @openAppInfoFallbackSnack.
   ///
   /// In en, this message translates to:
-  /// **'Couldn\'t open settings. Find Bellbird in system App Info.'**
+  /// **'Couldn\'t open settings. Find bellbird in system App Info.'**
   String get openAppInfoFallbackSnack;
 
   /// No description provided for @systemTtsEngineTitle.
@@ -1548,13 +1548,13 @@ abstract class AppLocalizations {
   /// No description provided for @systemTtsSubtitleEnabled.
   ///
   /// In en, this message translates to:
-  /// **'Currently using Bellbird'**
+  /// **'Currently using bellbird'**
   String get systemTtsSubtitleEnabled;
 
   /// No description provided for @systemTtsSubtitleDisabled.
   ///
   /// In en, this message translates to:
-  /// **'Select Bellbird to read in reader apps'**
+  /// **'Select bellbird to read in reader apps'**
   String get systemTtsSubtitleDisabled;
 
   /// No description provided for @systemTtsSubtitleUnknown.
@@ -1596,7 +1596,7 @@ abstract class AppLocalizations {
   /// No description provided for @autoStartSubtitle.
   ///
   /// In en, this message translates to:
-  /// **'Allow reader apps to wake Bellbird'**
+  /// **'Allow reader apps to wake bellbird'**
   String get autoStartSubtitle;
 
   /// No description provided for @languageSectionTitle.
@@ -1626,7 +1626,7 @@ abstract class AppLocalizations {
   /// No description provided for @guideTitleDefault.
   ///
   /// In en, this message translates to:
-  /// **'Use Bellbird for system TTS'**
+  /// **'Use bellbird for system TTS'**
   String get guideTitleDefault;
 
   /// No description provided for @guideSubtitleFailed.
@@ -1674,7 +1674,7 @@ abstract class AppLocalizations {
   /// No description provided for @guideStepSelectTitle.
   ///
   /// In en, this message translates to:
-  /// **'Select Bellbird'**
+  /// **'Select bellbird'**
   String get guideStepSelectTitle;
 
   /// No description provided for @guideStepSelectDesc.
@@ -3114,7 +3114,7 @@ abstract class AppLocalizations {
   /// No description provided for @radioShareDecoderHint.
   ///
   /// In en, this message translates to:
-  /// **'Recipients can open this image in Bellbird to replay the exact recipe offline on NPU.'**
+  /// **'Recipients can open this image in bellbird to replay the exact recipe offline on NPU.'**
   String get radioShareDecoderHint;
 
   /// No description provided for @radioShareOverCapacityTitle.
@@ -3208,7 +3208,7 @@ abstract class AppLocalizations {
   /// No description provided for @radioImportFailedSnack.
   ///
   /// In en, this message translates to:
-  /// **'No valid Bellbird radio grille found in that image'**
+  /// **'No valid bellbird radio grille found in that image'**
   String get radioImportFailedSnack;
 
   /// No description provided for @radioImportQueueBusySnack.
