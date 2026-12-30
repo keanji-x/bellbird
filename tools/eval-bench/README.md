@@ -1,6 +1,6 @@
-# 端侧 TTS 吞字与播放审计
+# On-Device TTS Drop-Word & Playback Audit <a name="&#x7AEF;&#x4FA7;-tts-&#x541E;&#x5B57;&#x4E0E;&#x64AD;&#x653E;&#x5BA1;&#x8BA1;"></a>
 
-使用 Python 3.11+ 和 uv。在仓库根目录执行以下本机检查。
+Use Python 3.11+ and `uv`. Run the following local checks from the repository root.
 
 ```bash
 cd tools/eval-bench
@@ -10,14 +10,14 @@ uv run python -m eval_bench.runner tokenizer-diff
 uv run python -m eval_bench.runner audit-wavs
 ```
 
-- 默认读取仓库下的 `target/models/Qwen3-TTS-12Hz-1.7B-CustomVoice/{vocab.json,merges.txt}` 和 `target/models/qwen3_tts_1.7b_customvoice.qtts`。可通过 `tokenizer-diff --hf-dir DIR --qtts PATH` 替换。
-- 第一次识别从 [SenseVoice ONNX 仓库](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17) 下载固定版本的模型和词表，校验 SHA-256 后缓存在 `target/eval-models/sensevoice/`。已有正确缓存时全程本地运行。音频和原文均留在本机。
-- `audit-wavs` 默认使用 [audit.py](eval_bench/audit.py) 的十个回归文件及其参考文本，缺文件会报错。集成测试仅在缺失本地历史 WAV 或 Qwen 资产时跳过相应项。识别器不读取标注。支持 PCM WAV 的 8/16/24/32 位整数、多通道和任意采样率。
-- 结果位于仓库 `target/eval-reports/`，同名报告会覆盖。查看 `tokenizer_diff`、`wav_audit`、`logcat_audit`、`ablation_report` 的 Markdown 和 JSON。JSON 保留逐项数据。
+- By default, reads `target/models/Qwen3-TTS-12Hz-1.7B-CustomVoice/{vocab.json,merges.txt}` and `target/models/qwen3_tts_1.7b_customvoice.qtts` under the repository root. Override with `tokenizer-diff --hf-dir DIR --qtts PATH`.
+- On first recognition run, downloads the pinned model and vocabulary from the [SenseVoice ONNX repo](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17), verifies SHA-256, and caches them in `target/eval-models/sensevoice/`. When a valid cache already exists, everything runs locally. Audio and source text never leave the machine.
+- `audit-wavs` defaults to the ten regression files and reference texts in [audit.py](eval_bench/audit.py); missing files fail. Integration tests skip only corresponding items when local historical WAVs or Qwen assets are absent. The recognizer never sees annotations. Supports 8/16/24/32-bit integer PCM WAV, multi-channel, and arbitrary sample rates.
+- Outputs go to `target/eval-reports/`, overwriting reports of the same name. Check Markdown and JSON for `tokenizer_diff`, `wav_audit`, `logcat_audit`, and `ablation_report`. JSON retains per-item data.
 
-## 额外音频与日志
+## Extra Audio & Logs <a name="&#x989D;&#x5916;&#x97F3;&#x9891;&#x4E0E;&#x65E5;&#x5FD7;"></a>
 
-在本目录执行。输入可以是单文件、多个文件或包含 WAV 的目录。文件名可用语料 ID 或 `语料ID_125x.wav`，也可提供同名 `.txt` 原文或显式 JSON 映射。没有参考文本时会报错。
+Run inside this directory. Inputs can be a single file, multiple files, or a directory containing WAVs. Filenames may use the corpus ID or `<corpus_id>_125x.wav`, or you can supply sibling `.txt` references or an explicit JSON mapping. Missing reference text fails.
 
 ```bash
 uv run python -m eval_bench.runner audit-wavs ../../target/m72_autumn_125x.wav
@@ -25,31 +25,31 @@ uv run python -m eval_bench.runner audit-wavs /path/to/wavs --manifest /path/to/
 uv run python -m eval_bench.runner audit-logcat --file ../../target/eval-reports/playback.log
 ```
 
-`refs.json` 按文件名查找。相同 id、group、原文的 1× 文件用作时长和删除增量基线，group 应区分模型、音色、版本、推理路径和采样设置。
+`refs.json` looks up by filename. A 1× file sharing the same `id`, `group`, and reference text serves as the baseline for duration and deletion deltas; `group` should distinguish model, voice, version, inference path, and sampling settings.
 
 ```json
 {
-  "base.wav": {"id":"a", "group":"qwen_m72", "rate":1, "text":"风吹过老屋。"},
-  "fast.wav": {"id":"a", "group":"qwen_m72", "rate":1.5, "text":"风吹过老屋。"},
-  "example.wav": "窗外的银杏叶又落了一层"
+  "base.wav": {"id":"a", "group":"qwen_m72", "rate":1, "text":"\u98ce\u5439\u8fc7\u8001\u5c4b\u3002"},
+  "fast.wav": {"id":"a", "group":"qwen_m72", "rate":1.5, "text":"\u98ce\u5439\u8fc7\u8001\u5c4b\u3002"},
+  "example.wav": "\u7a97\u5916\u7684\u94f6\u674f\u53f6\u53c8\u843d\u4e86\u4e00\u5c42"
 }
 ```
 
-`--numbers zh` 默认将阿拉伯数字转换为中文，`arabic` 做反向转换，`keep` 保留数字体系。日志支持 epoch 或标准 threadtime 行。若 AudioTrack 行未附包名，可提供同目录 `playback.pids.json`，形如 `{"123":"io.bellbird.tts"}`。
+`--numbers zh` converts Arabic numerals to Chinese by default, `arabic` converts the reverse direction, and `keep` preserves the original numeral system. Logs accept epoch or standard `threadtime` lines. If `AudioTrack` lines omit package names, provide a sibling `playback.pids.json` shaped like `{"123":"io.bellbird.tts"}`.
 
-## 本机合成与设备验收
+## Host Synthesis & Device Acceptance <a name="&#x672C;&#x673A;&#x5408;&#x6210;&#x4E0E;&#x8BBE;&#x5907;&#x9A8C;&#x6536;"></a>
 
 ```bash
 uv run python -m eval_bench.runner ablation --target host --quick
 ```
 
-本机默认用 Cargo 锁定依赖，在 `.venv/host-check` 构建 Release 版 voice-cli。可用 `--cli /path/to/voice-cli` 指定已构建版本。需要两个真实模型包，包括 `target/models/voxcpm_1.5.qtts`。x86 标量推理可能非常慢，`--timeout` 是每个合成进程的秒数，默认 1800。host 模式只评估本机模拟时序，不访问设备。
+Host mode defaults to building Release `voice-cli` in `.venv/host-check` with Cargo locked dependencies. Pass `--cli /path/to/voice-cli` to reuse a prebuilt binary. Requires both real model packs, including `target/models/voxcpm_1.5.qtts`. Scalar x86 inference can be very slow; `--timeout` sets per-process seconds (default 1800). Host mode evaluates simulated local timing only and never touches a device.
 
-仅在连接并授权测试手机后，在仓库根目录执行 `./scripts/eval-xiaomi15.sh --full`。快跑用 `--quick`。收到提示后依次手动触发 Bellbird 和阅读播放，脚本负责采集，不自动操作应用界面。设备已准备好时也可直接从本目录执行以下命令。
+Only after connecting and authorizing the test phone, run `./scripts/eval-xiaomi15.sh --full` from the repository root (use `--quick` for a quick run). When prompted, manually trigger Bellbird and Legado playback in turn; the script only collects logs and never drives the app UI. When the device is already prepared, you can also invoke the commands below directly from this directory.
 
 ```bash
 uv run python -m eval_bench.runner ablation --target adb --adb-cmd 'adb -s SERIAL' --full
 uv run python -m eval_bench.runner audit-logcat --live-seconds 90 --adb-cmd 'adb -s SERIAL'
 ```
 
-命令返回 0 表示所测范围通过，1 表示门禁失败或执行错误，2 表示证据不全或参数错误。快跑和 host 不签发 Release PASS。详见[五层设计与执行手册](../../docs/BENCHMARK_DESIGN.md)。
+Exit code `0` means the tested scope passed, `1` means gate failure or execution error, and `2` means incomplete evidence or invalid arguments. Quick and host runs never issue a Release PASS. See the [five-layer design and runbook](../../docs/BENCHMARK_DESIGN.md).

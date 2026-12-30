@@ -1,63 +1,63 @@
-# Bellbird 端侧异构工程 Know-How 与芯片避坑录
+# Bellbird On-Device Heterogeneous Engineering Know-How & Chipset Pitfall Guide <a name="bellbird-&#x7AEF;&#x4FA7;&#x5F02;&#x6784;&#x5DE5;&#x7A0B;-know-how-&#x4E0E;&#x82AF;&#x7247;&#x907F;&#x5751;&#x5F55;"></a>
 
-> **文档定位**：只沉淀 Bellbird 在 **VoxCPM2 / Ming / ACE-Step** 多轮手机真机调优中用真实数据与血泪踩出来的硬核经验。
-> **写作纪律**：严格区分**跨模型通用的反直觉系统原理（Part I）**、**移动 UMA 内存墙实战基建（Part II）**与**特定厂商 SDK 避坑表（Part III）**——不把常规工程常识强行包装成“反直觉”，也不把某家厂商的私有怪癖伪装成通用原理。Apple Silicon / CoreML ANE 专项踩坑与工程 Know-How 另见 [APPLE_ANE_KNOWHOW.md](APPLE_ANE_KNOWHOW.md)。
-
----
-
-## Part I · 跨模型通用的反直觉异构 Know-How
-
-以下 3 条规律在桌面 CUDA 教程与单引擎开源推理框架（如纯 CPU/纯 GPU 的 LLM 引擎）中极少提及，但对所有手机端多模态音频/生成式模型高度通用：
-
-### 1. 移动 GPU 调优反 CUDA 直觉：「拆小 Dispatch 锁 L2」×「音频解码前直卷、后 Winograd」
-
-- **常规直觉**：桌面 CUDA 调优的核心是合并大 batch（如 `gz=16`）减少 kernel launch 开销，且只要 Winograd 能加速 3×3 卷积就全网络替换。
-- **手机真机真相**（小米 15 Adreno 830 实测，PR `#207` / `#209`）：
-  1. **拆小 Dispatch 换 L2 驻留**：Winograd `F(2×2, 3×3)` 有 16 个频域位置 `p = 0..15`。一次性 `gz = 16` 派发时，16 份权重切片 `U[0..15]` 同时冲垮 Adreno 有限的 L2 Cache，全部退化成 LPDDR 随机读。反过来在 [vk_decoder_lib.cpp](../tools/ace-flash/npu/vk_decoder/vk_decoder_lib.cpp) 中**故意拆成 `for (p = 0..15)` + `gz = 1` 串行派发，前 15 趟不插 barrier（输出切片互斥），仅末尾 `p = 15` 插 1 次 barrier**，让每片 `U[p]`（64–512 KB）死锁在 L2 中命中，实测轰出 **1.83–1.92 TFLOPS FP32**。
-  2. **音频多级上采样的精度-算力分割点**：音频 VAE/Decoder 前半段（`block.0..3`）分辨率低但特征动态范围大，FP16 Winograd 误差会被后续多层上采样指数级放大导致 SNR 崩盘；后半段（`block.4..7`）空间尺寸高达 `512–2048` 吞掉 85%+ 算力与显存往返。**前 4 块坚持直卷保精度、后 4 块才启用融合 Winograd（融合 bias + snake + pad / 融合 1D `F(2,3)` + `f16vec4 pixel_shuffle`，并先 round 回 FP16 再加残差对齐基线）**，同时拿到 **2.56× 端到端提速**（`4.35 s → 2.37 s`）与 **56–58 dB 无损听感 SNR**。
-  3. **跨厂商防特化护栏**：上述最优调度与具体 GPU L2/subgroup 微架构强绑定，必须通过 [vk_kernel_plan.h](../tools/ace-flash/npu/vk_decoder/vk_kernel_plan.h) 按硬件能力声明式派发（Adreno FP32 自动启用 `AdrenoFastWinograd`，Mali/PowerVR/未知 GPU 自动安全降级 `PortableDirect`，并保留 `BELLBIRD_VK_KERNEL_PROFILE` 免重编译诊断开关）。
-
-### 2. NPU + GPU 双异构流式管线：「不能首帧立播」×「未开闸后台段急切提拔消气泡」
-
-- **常规直觉**：① 流式音频只要吐出第一块就立刻起播（最低 TTFA）；② 后台预缓冲段必须完全就绪（开闸）才能切入前台，未就绪就老实留在后台槽等。
-- **手机真机真相**（PR `#164` / `#200` / `#208` / `#211`）：
-  1. **离散多窗到达门控防欠载**：当 NPU 按 256 帧重叠窗批量产出特征、GPU 按 128 帧（步长 96）异步解码时，PCM 到达是锯齿阶梯状的。盲目首帧立播会在 NPU 窗口边界必然欠载断音；而拿第 1 块耗时去估 GPU 速度又因混入首窗 NPU 等待，导致 TTFA 虚高十几秒。正确解法是在 [StreamingStartGate.kt](../app/android/app/src/main/kotlin/io/bellbird/tts/music/StreamingStartGate.kt) 中剔除首窗 NPU 停顿、建立**离散多窗到达时间表**，在严格保证零欠载的前提下求解最早安全开闸点。
-  2. **急切提拔（Eager Buffering Promotion）消灭 6–13 s NPU 空转气泡**：前一段自然播到 EOF 时，如果后台预缓冲段 B **已经释放 NPU**、仅剩 GPU 解码仍在等 `StreamingStartGate` 开闸（6–13 秒），让 B 死守在后台槽会卡死下一段 C 无法启动，导致整颗 NPU 白白空转 6–13 秒。打破直觉通过 [DualSlotPlaybackCoordinator.kt](../app/android/app/src/main/kotlin/io/bellbird/tts/music/DualSlotPlaybackCoordinator.kt) **将“已放 NPU 但未开闸”的 B 立刻原子提拔进前台缓冲态**，毫秒级腾空后台槽让 NPU 无缝起跑算 C，全链路流水线气泡瞬间清零。
-
-### 3. 打破“100% 算子全上 NPU”执念：「小算子留 CPU，藏进 NPU 异步等待窗口变成 0 ms 净开销」
-
-- **常规直觉**：既然接入了 NPU，就应该追求 100% 算子全部塞进 NPU 图，避免任何 CPU 计算。
-- **手机真机真相**（PR `#186` / `#212` / `#220`）：
-  1. **FastRPC 往返成本账本**：对于几十微秒级、小体量的控制或状态回滚算子（如 `ortho_inject`、GDN rollback），跨进程/核走一次 FastRPC 去 Hexagon HTP 的固定同步开销比 ARM 大核 NEON 直接算还慢，还会把静态融合图切碎。
-  2. **异构重叠隐藏 CPU 延迟**：将这些微小算子留在 L0 [ops.rs](../crates/voice-hal/src/cpu/ops.rs) / [f16_kernels.rs](../crates/voice-hal/src/cpu/f16_kernels.rs)，通过 [OverlappedWorkerPool](../crates/voice-hal/src/runtime/overlapped_pool.rs) **与主 NPU 子图调用并发重叠**（worker 跑 CPU 状态更新、调用线程跑 NPU `append_kv`），CPU 计算时间被完全藏进 NPU 延迟窗口，净耗时接近 **0 ms**。
-  3. **多核绑核与热墙稳态纪律**：① 绑核掩码**绝不退化为单核**（`plan_big_core_worker_masks` 强制去重后保留 ≥2 物理核，防止一次 OS 调度抢占拖死屏障）；② 带宽受限 `B=1` CPU 解码（如 Ming）封顶 4 Perf 大核 + 去忙等、NPU 协同场景优先稳态电压轨（Balanced / PerfSteady），持续吞吐远胜满血 Boost 撞热墙腰斩。
+> **Scope**: Captures only battle-tested lessons backed by real phone measurements across multiple tuning rounds of **VoxCPM2 / Ming / ACE-Step**.
+> **Editorial discipline**: Strictly separates **cross-model counter-intuitive systems principles (Part I)**, **mobile UMA memory-wall fundamentals (Part II)**, and **vendor-specific SDK errata (Part III)**—never dressing up routine engineering hygiene as "counter-intuitive", and never disguising one vendor's quirks as universal laws. Dedicated Apple Silicon / CoreML ANE notes live in [APPLE_ANE_KNOWHOW.md](APPLE_ANE_KNOWHOW.md).
 
 ---
 
-## Part II · 手机 UMA 统一内存「数据为中心」实战检查单
+## Part I · Cross-Model Counter-Intuitive Heterogeneous Know-How <a name="part-i--&#x8DE8;&#x6A21;&#x578B;&#x901A;&#x7528;&#x7684;&#x53CD;&#x76F4;&#x89C9;&#x5F02;&#x6784;-know-how"></a>
 
-> 以下属于正统 OS 与图形学基建（非奇技淫巧），但在手机 CPU/GPU/NPU 共用同一条 LPDDR 总线时极易因疏忽多吃 300–500 MiB 物理内存并触发 LMKD 杀后台：
+The 3 laws below rarely show up in desktop CUDA guides or single-engine open-source inference runtimes (e.g., CPU-only or GPU-only LLM engines), yet generalize broadly across multimodal audio and generative models on phones:
 
-1. **静态生命周期 Arena + Vulkan Memory Aliasing（Checked LCM 对齐）**
-   - 任何静态计算图都应按张量闭区间 `[birth, death]` 由 [vk_memory_arena.h](../tools/ace-flash/npu/vk_decoder/vk_memory_arena.h) 统一规划偏移并经 `vkBindBufferMemory` 复用同一块 `VkDeviceMemory`（对 `req.align` 与硬件 `mr.alignment` 必须用防溢出 **LCM** 而非 `max` 合并）。
-   - ACE Vulkan 解码器实测将设备侧中间内存从 **`616 MiB` 压至 `378 MiB`（Winograd）/ `370 MiB`（Direct）**，直省 **~39%（238–246 MiB）** 且零性能损耗。
-2. **只读文件映射上传后主动回收 Page Cache（严格防误伤匿名堆与跨页）**
-   - `mmap` 文件权重拷贝到 Vulkan/NPU 设备内存后，干净文件页仍驻留在 Linux Page Cache，造成手机 RAM 里“权重双份常驻”。
-   - 正确做法是经 [WeightPackage::advise_dontneed_tensor](../crates/voice-runtime/src/package.rs) 仅对**确认只读文件映射**调用 `MADV_DONTNEED` 回收 Page Cache（可立省 ~200+ MiB RSS）。
-   - **两条致命红线**：① **绝不可对来源不明或匿名堆内存调用 `MADV_DONTNEED`**（Linux 会直接零填充销毁匿名堆数据）；② **必须按实际虚拟地址 `base_addr + offset` 向内对齐完整 OS 页（兼容 Android 4 KB / 16 KB 页）**，不能只对齐相对偏移——否则非页对齐的 APK `MemoryMappedFd` 会被 `madvise` 向下取整跨页波及邻近张量。
-3. **跨边界搬运体检习惯**
-   - 每次新增跨核/跨语言边界（NPU↔CPU、GPU↔CPU、Rust↔JNI↔Kotlin），先算清单次字节量：对几十 MB 级高频缓冲（如 33.5 MB 频谱）优先消灭无谓拷贝或走 `DirectByteBuffer` / `QnnHtpShared` / 未来 `AHardwareBuffer` 句柄传递；对控制面小数 KB 对象则严守反过度优化护栏，绝不牺牲清晰度与线程安全。
+### 1. Mobile GPU Tuning Flips CUDA Intuition: "Split Dispatches to Pin L2" × "Direct Conv Early, Winograd Late" in Audio Decoders <a name="1-&#x79FB;&#x52A8;-gpu-&#x8C03;&#x4F18;&#x53CD;-cuda-&#x76F4;&#x89C9;&#x62C6;&#x5C0F;-dispatch-&#x9501;-l2&#x97F3;&#x9891;&#x89E3;&#x7801;&#x524D;&#x76F4;&#x5377;&#x540E;-winograd"></a>
+
+- **Conventional intuition**: Desktop CUDA tuning merges work into large batches (e.g., `gz=16`) to amortize kernel launch overhead, and replaces every 3×3 convolution with Winograd wherever it speeds up math.
+- **On-device reality** (Xiaomi 15 Adreno 830 measurements, PR `#207` / `#209`):
+  1. **Split dispatches to earn L2 residency**: Winograd `F(2×2, 3×3)` has 16 frequency positions `p = 0..15`. Dispatching `gz = 16` at once pushes all 16 weight slices `U[0..15]` through Adreno's modest L2 cache simultaneously, thrashing it into random LPDDR reads. In [vk_decoder_lib.cpp](../tools/ace-flash/npu/vk_decoder/vk_decoder_lib.cpp), **deliberately splitting into `for (p = 0..15)` + `gz = 1` serial dispatches—with no barrier on the first 15 passes (disjoint output slices) and a single barrier only after `p = 15`**—pins each `U[p]` slice (64–512 KB) inside L2, sustaining **1.83–1.92 TFLOPS FP32**.
+  2. **Accuracy-vs-compute split point in multi-stage audio upsampling**: Early audio VAE/Decoder blocks (`block.0..3`) run at low spatial resolution with wide feature dynamic range; FP16 Winograd error gets exponentially amplified through downstream upsampling and craters SNR. Late blocks (`block.4..7`) expand to spatial sizes `512–2048` and consume 85%+ of compute and memory traffic. **Keep the first 4 blocks on direct convolution for fidelity and enable fused Winograd only on the last 4 blocks (fused bias + snake + pad / fused 1D `F(2,3)` + `f16vec4 pixel_shuffle`, rounding back to FP16 before residual add to match baseline)** to achieve both a **2.56× end-to-end speedup** (`4.35 s → 2.37 s`) and **56–58 dB transparent SNR**.
+  3. **Cross-vendor anti-specialization guardrails**: Because optimal dispatch scheduling binds tightly to GPU L2/subgroup microarchitecture, dispatch must flow declaratively through [vk_kernel_plan.h](../tools/ace-flash/npu/vk_decoder/vk_kernel_plan.h) by hardware capability (Adreno FP32 auto-selects `AdrenoFastWinograd`; Mali/PowerVR/unknown GPUs safely fall back to `PortableDirect`, with `BELLBIRD_VK_KERNEL_PROFILE` kept as a zero-recompile diagnostic override).
+
+### 2. Dual-Heterogeneous NPU + GPU Streaming: "Don't Play the First Frame Immediately" × "Eagerly Promote Un-Gated Background Segments to Kill Bubbles" <a name="2-npu--gpu-&#x53CC;&#x5F02;&#x6784;&#x6D41;&#x5F0F;&#x7BA1;&#x7EBF;&#x4E0D;&#x80FD;&#x9996;&#x5E27;&#x7ACB;&#x64AD;&#x672A;&#x5F00;&#x95F8;&#x540E;&#x53F0;&#x6BB5;&#x6025;&#x5207;&#x63D0;&#x62D4;&#x6D88;&#x6C14;&#x6CE1;"></a>
+
+- **Conventional intuition**: (1) Start audio playback the instant the first chunk arrives (lowest TTFA); (2) keep a pre-buffered background segment in its background slot until it is fully ready (gate open) before promoting it to foreground.
+- **On-device reality** (PR `#164` / `#200` / `#208` / `#211`):
+  1. **Discrete multi-window arrival gating prevents underruns**: When the NPU emits features in 256-frame overlapped bursts and the GPU decodes 128-frame chunks (stride 96) asynchronously, PCM arrives in a sawtooth staircase. Blindly starting on frame 1 guarantees underrun dropouts at NPU window boundaries; conversely, estimating GPU throughput from chunk 1 mixes in the first NPU stall and inflates TTFA by a dozen+ seconds. The right fix in [StreamingStartGate.kt](../app/android/app/src/main/kotlin/io/bellbird/tts/music/StreamingStartGate.kt) strips out the first NPU stall, builds a **discrete multi-window arrival schedule**, and solves for the earliest gate-open point that strictly guarantees zero underruns.
+  2. **Eager Buffering Promotion eliminates 6–13 s NPU idle bubbles**: When the foreground segment reaches EOF naturally, if pre-buffered segment B **has already released the NPU** and is only waiting on GPU decoding for `StreamingStartGate` to open (6–13 s), leaving B pinned in the background slot blocks segment C from starting—idling the entire NPU for 6–13 s. Counter-intuitively, [DualSlotPlaybackCoordinator.kt](../app/android/app/src/main/kotlin/io/bellbird/tts/music/DualSlotPlaybackCoordinator.kt) **atomically promotes "NPU-released but not yet gate-open" B into foreground buffering state**, freeing the background slot in milliseconds so the NPU immediately starts C and pipeline bubbles drop to zero.
+
+### 3. Drop the "100% Ops on NPU" Dogma: "Leave Tiny Ops on CPU and Hide Them Inside Async NPU Wait Windows for 0 ms Net Cost" <a name="3-&#x6253;&#x7834;100-&#x7B97;&#x5B50;&#x5168;&#x4E0A;-npu&#x6267;&#x5FF5;&#x5C0F;&#x7B97;&#x5B50;&#x7559;-cpu&#x85CF;&#x8FDB;-npu-&#x5F02;&#x6B65;&#x7B49;&#x5F85;&#x7A97;&#x53E3;&#x53D8;&#x6210;-0-ms-&#x51C0;&#x5F00;&#x9500;"></a>
+
+- **Conventional intuition**: Once you have an NPU backend, cram 100% of all operators onto the NPU graph to avoid any CPU compute.
+- **On-device reality** (PR `#186` / `#212` / `#220`):
+  1. **FastRPC round-trip ledger**: For tens-of-microseconds, small control or state-rollback ops (e.g., `ortho_inject`, GDN rollback), crossing FastRPC to Hexagon HTP costs more fixed sync overhead than running directly on ARM big-core NEON, while also fragmenting static fused graphs.
+  2. **Heterogeneous overlap hides CPU latency**: Keeping these tiny ops in L0 [ops.rs](../crates/voice-hal/src/cpu/ops.rs) / [f16_kernels.rs](../crates/voice-hal/src/cpu/f16_kernels.rs) and running them via [OverlappedWorkerPool](../crates/voice-hal/src/runtime/overlapped_pool.rs) **overlapped concurrently with the main NPU subgraph call** (worker runs CPU state updates while the calling thread executes NPU `append_kv`) buries CPU compute completely inside the NPU latency window for near-**0 ms** net overhead.
+  3. **Multi-core pinning & thermal steady-state discipline**: (1) Affinity masks must **never collapse to a single core** (`plan_big_core_worker_masks` enforces ≥2 distinct physical cores after dedup so one OS preemption cannot stall the barrier); (2) bandwidth-bound `B=1` CPU decode (e.g., Ming) caps at 4 Perf big cores with spin-wait disabled, while NPU-coupled workloads favor steady voltage rails (Balanced / PerfSteady)—sustained throughput far beats max Boost slamming into the thermal wall and halving speed.
 
 ---
 
-## Part III · 高通 QNN / ORT 私有生态避坑录（Vendor Errata）
+## Part II · Mobile UMA Unified Memory "Data-Oriented" Practical Checklist <a name="part-ii--&#x624B;&#x673A;-uma-&#x7EDF;&#x4E00;&#x5185;&#x5B58;&#x6570;&#x636E;&#x4E3A;&#x4E2D;&#x5FC3;&#x5B9E;&#x6218;&#x68C0;&#x67E5;&#x5355;"></a>
 
-> 以下条目属于**高通 QNN / ONNX Runtime QNN EP 的私有运行时特性与真实踩坑**，仅在维护 QNN 插件或接入新一代 Hexagon HTP 时适用，不作为通用跨厂商架构原则：
+> The items below are classic OS and graphics fundamentals (not clever hacks), yet on phones where CPU/GPU/NPU share one LPDDR bus, carelessness easily wastes 300–500 MiB of physical RAM and triggers LMKD kills:
 
-| # | 踩坑现象 / 风险 | 实锤根因 | Bellbird 强制解法 |
+1. **Static Lifetime Arena + Vulkan Memory Aliasing (Checked LCM Alignment)**
+   - Any static compute graph should plan tensor offsets over closed intervals `[birth, death]` via [vk_memory_arena.h](../tools/ace-flash/npu/vk_decoder/vk_memory_arena.h) and reuse one `VkDeviceMemory` allocation through `vkBindBufferMemory` (combining `req.align` and hardware `mr.alignment` via overflow-checked **LCM**, never `max`).
+   - On the ACE Vulkan decoder this cuts device-side intermediate memory from **`616 MiB` down to `378 MiB` (Winograd) / `370 MiB` (Direct)**—saving **~39% (238–246 MiB)** with zero performance penalty.
+2. **Reclaim Page Cache After Uploading Read-Only File Mappings (Guard Against Anonymous Heap & Cross-Page Collateral)**
+   - After copying `mmap`ped file weights into Vulkan/NPU device memory, clean file pages stay resident in the Linux page cache, leaving "double-resident weights" in phone RAM.
+   - The right move is calling `MADV_DONTNEED` via [WeightPackage::advise_dontneed_tensor](../crates/voice-runtime/src/package.rs) strictly on **confirmed read-only file mappings** to drop clean page cache (~200+ MiB RSS saved).
+   - **Two fatal red lines**: (1) **Never call `MADV_DONTNEED` on anonymous heap memory or memory of unknown provenance** (Linux zero-fills and destroys anonymous heap data immediately); (2) **align inward on the actual virtual address `base_addr + offset` to full OS page boundaries (supporting Android 4 KB / 16 KB pages)**, not just the relative offset—otherwise a non-page-aligned APK `MemoryMappedFd` causes `madvise` to round down and clobber adjacent tensors.
+3. **Cross-Boundary Copy Hygiene**
+   - Every time you add a cross-core or cross-language boundary (NPU↔CPU, GPU↔CPU, Rust↔JNI↔Kotlin), compute bytes moved per call first: eliminate needless copies or pass `DirectByteBuffer` / `QnnHtpShared` / future `AHardwareBuffer` handles on tens-of-MB hot buffers (e.g., 33.5 MB spectrograms); for tiny multi-KB control-plane structs, obey anti-overengineering guardrails and never trade clarity or thread safety for nothing.
+
+---
+
+## Part III · Qualcomm QNN / ORT Vendor-Specific Errata <a name="part-iii--&#x9AD8;&#x901A;-qnn--ort-&#x79C1;&#x6709;&#x751F;&#x6001;&#x907F;&#x5751;&#x5F55;vendor-errata"></a>
+
+> The entries below describe **private runtime behaviors and real bugs in Qualcomm QNN / ONNX Runtime QNN EP**—applicable only when maintaining the QNN plugin or onboarding a new Hexagon HTP generation, not universal cross-vendor architecture laws:
+
+| # | Symptom / Risk | Proven Root Cause | Mandatory Bellbird Fix |
 | :-: | :--- | :--- | :--- |
-| **Q1** | 二次打开 NPU 插件或进程退出时 `SIGSEGV` | QNN / FastRPC 在进程内注册全局析构回调与线程局部状态，`dlclose` 卸载 `.so` 后回调悬空 | 加载插件强制 `dlopen(..., RTLD_NOW \| RTLD_LOCAL \| RTLD_NODELETE)` 钉死进程期驻留（[plugin_abi.rs](../crates/voice-hal/src/abi/plugin_abi.rs)） |
-| **Q2** | 共享权重上下文组加载中途失败后重试，引发静默内存泄漏或崩溃 | 末尾 sibling 失败导致 `ep.stop_share_ep_contexts=1` 未确认送达，ORT 内部共享上下文池进入悬空态 | **纯 Fail-Closed**：绝不重开 Primary 重试，销毁当次会话并置进程级悬空标志阻断后续共享打开（[graph_plan.h](../plugins/voice-plugin-qnn/graph_plan.h)） |
-| **Q3** | 极小会话（~31 KB `kv_pair` append）偶发 `rope_in` 数据污染 | 极小张量混用 `QnnHtpShared` 共享缓冲与 CPU 缓冲触发底层复用/对齐异常 | 对总 I/O 仅数十 KB 的轻量 append 会话**强制统一走标准 CPU I/O**，零可测开销且 100% 免疫污染（PR `#186`） |
-| **Q4** | 单步偶发 HTP `NaN/Inf` 永久毒死整段音频或污染跨段前缀缓存 | 直接原地写入持久化 KV / GDN 缓存导致单步数值异常跨步扩散 | **数据库级事务提交 + RAII 回滚**：写入持久化状态前校验全部输出张量有限性；前缀回退清零 KV 尾前先备份，异常通过 `RecurrentKvTailGuard` 自动还原（[exec_recurrent.cpp](../plugins/voice-plugin-qnn/src/exec_recurrent.cpp)） |
-| **Q5** | 高通不同代际芯片或未知驱动上硬走激进优化导致异常 | HTP 上下文绑定精确 `soc_model` / `hexagon_arch` / SDK 签名，且非旗舰 SoC 能力差异大 | 芯片真源统一收口至 [soc_registry.toml](../crates/voice-hal/soc_registry.toml)（新芯片一律 `detect_only` 起步），签名前强校验 `.ctx.onnx` 外部权重与顶层 `compile_options`，运行期异常一律 fail-closed 回退 Arm KleidiAI CPU |
+| **Q1** | `SIGSEGV` on second NPU plugin open or process exit | QNN / FastRPC register process-global destructors and TLS state; unloading the `.so` via `dlclose` leaves dangling callbacks | Always load plugins with `dlopen(..., RTLD_NOW \| RTLD_LOCAL \| RTLD_NODELETE)` to pin them for process lifetime ([plugin_abi.rs](../crates/voice-hal/src/abi/plugin_abi.rs)) |
+| **Q2** | Silent memory leak or crash on retry after a partial shared-weight context group load failure | If the final sibling fails to open, delivery of `ep.stop_share_ep_contexts=1` is unconfirmed. Treat the shared ORT context pool as dangling | **Pure fail-closed**: never reopen Primary to retry; destroy the session and set a process-wide poisoned flag blocking subsequent shared opens ([graph_plan.h](../plugins/voice-plugin-qnn/graph_plan.h)) |
+| **Q3** | Occasional `rope_in` data corruption on tiny sessions (~31 KB `kv_pair` append) | Mixing `QnnHtpShared` buffers with CPU buffers on tiny tensors triggers low-level reuse/alignment bugs | Force **standard CPU I/O** on lightweight append sessions whose total I/O is only tens of KB—zero measurable overhead, 100% immune to corruption (PR `#186`) |
+| **Q4** | A single transient HTP `NaN/Inf` permanently poisons the whole utterance or cross-segment prefix cache | Writing directly in-place into persistent KV / GDN caches lets one bad step propagate across all later steps | **DB-grade transactional commit + RAII rollback**: verify finiteness across all output tensors before committing persistent state; back up KV tails before prefix-rollback clearing and restore automatically via `RecurrentKvTailGuard` on error ([exec_recurrent.cpp](../plugins/voice-plugin-qnn/src/exec_recurrent.cpp)) |
+| **Q5** | Aggressive optimizations misbehave on other Qualcomm generations or unknown drivers | HTP contexts bind to exact `soc_model` / `hexagon_arch` / SDK signatures, and non-flagship SoC capabilities vary widely | Centralize chipset truth in [soc_registry.toml](../crates/voice-hal/soc_registry.toml) (new chips always start at `detect_only`); strictly validate `.ctx.onnx` external weights and top-level `compile_options` before signing; fail closed to Arm KleidiAI CPU on any runtime error |

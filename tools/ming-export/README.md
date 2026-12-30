@@ -78,7 +78,7 @@ and the verified compiled bundle in GRAPH_DIR, run on the phone with the
 loader and DSP search paths set to the plugin directory. Use a new PCM file.
 
 ```sh
-./ming_read "$PLUGIN_DIR" "$GRAPH_DIR" ming.qtts sample.pcm '小米手机正在朗读这段新文字。'
+./ming_read "$PLUGIN_DIR" "$GRAPH_DIR" ming.qtts sample.pcm "$(printf '\345\260\217\347\261\263\346\211\213\346\234\272\346\255\243\345\234\250\346\234\227\350\257\273\350\277\231\346\256\265\346\226\260\346\226\207\345\255\227\343\200\202')" # "Xiaomi phone is reading this new text."
 ```
 
 The example requests 24 kHz mono PCM16, verifies exclusive ownership and

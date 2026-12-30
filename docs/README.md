@@ -1,28 +1,28 @@
-# Bellbird 开发文档导航
+# Bellbird Developer Documentation Index <a name="bellbird-&#x5F00;&#x53D1;&#x6587;&#x6863;&#x5BFC;&#x822A;"></a>
 
-Bellbird 当前聚焦于 **VoxCPM2 2.0B（48 kHz）**、**Ming 3.0 TTS 0.5B**、**ACE Music Flash** 与可选 **0.6B 情感导演模型**的端侧 NPU 离线推理优化，核心原生库 `libvoice_engine.so`（`~1.8 MB`）严守零厂商 SDK 污染，通过 ABI v3 按需加载独立加速器插件，异常时 fail-closed 回退至 Arm KleidiAI CPU。
+Bellbird currently focuses on offline on-device NPU inference optimization for **VoxCPM2 2.0B (48 kHz)**, **Ming 3.0 TTS 0.5B**, **ACE Music Flash**, and an optional **0.6B emotion director model**. The core native library `libvoice_engine.so` (`~1.8 MB`) strictly maintains zero vendor SDK pollution, lazily loading standalone accelerator plugins via ABI v3 and failing closed to Arm KleidiAI CPU on any fault.
 
-## 文档索引
+## Documentation Index <a name="&#x6587;&#x6863;&#x7D22;&#x5F15;"></a>
 
-| 主题 | 文档 | 说明 |
+| Topic | Document | Description |
 | :--- | :--- | :--- |
-| **目录与分层导航** | [Rust Crates 说明](../crates/README.md) · [离线工具说明](../tools/README.md) | 14-crate 沙漏分层职责，以及导出/打包/探测/评测工具目录地图 |
-| **手机适配（AI 领航 / 小白向）** | [AI 领航手册（中文）](AI_ONBOARDING.zh-CN.md) · [AI Playbook (EN)](AI_ONBOARDING.md) | 直接交给任意 AI，一步步完成手机检测、ADB 排障、硬件上报或 12 行 SoC PR |
-| **NPU 贡献与插件开发** | [NPU 贡献指南（中文）](CONTRIBUTING_NPU.zh-CN.md) · [Contributing NPU (EN)](CONTRIBUTING_NPU.md) | Level 0 硬件报告、Level 1 真机升格（`scripts/contrib-npu-verify.sh`）、Level 2 ABI v3 独立插件与 `verify-plugin` |
-| **配置化打包 APK** | [APK 打包指南（中文）](BUILD_APK.zh-CN.md) · [APK Build Guide (EN)](BUILD_APK.md) | `scripts/build-apk.py` + `build/profiles/`，默认 Full-NPU 精简打包，支持 `--bundle-prosody` 内嵌导演 |
-| **真机性能与功耗实测** | [真机基准表](BENCHMARKS.md) · [盲测吞字评测手册](BENCHMARK_DESIGN.md) | 小米 15 / 红米 K60 实测数据与 32 句 SenseVoice 零脑补盲测门禁 |
-| **异构 NPU 加速架构** | [异构加速架构](HETEROGENEOUS_ARCHITECTURE.md) | 粗粒度 Stage Trait、ABI v3 契约、`ExecutionProfile`、故障隔离与功耗策略 |
-| **端侧工程 Know-How 与避坑录** | [工程 Know-How 与芯片避坑录](ENGINEERING_KNOWHOW.md) · [Apple Silicon / ANE 避坑录](APPLE_ANE_KNOWHOW.md) | 移动 GPU/NPU+GPU 反直觉调优、UMA 内存墙检查单、高通 QNN/ORT 与 Apple Silicon CoreML ANE 实战避坑录 |
-| **配置架构与构建档位** | [配置架构文档](CONFIG_ARCHITECTURE.md) | `soc_registry.toml` 真源、`build/profiles/` 分层配置与运行时 `ExecutionProfile` |
-| **模型容器与打包规范** | [`.qtts` 容器规范](QTTS_FORMAT.md) · [打包器说明](../tools/qtts-packer/README.md) | 设备无关量化权重布局、64 B 对齐零拷贝 `mmap` 与本机 `.repack` 缓存 |
-| **发布与签名流程** | [发布指南](RELEASING.md) | Core APK + 签名 `.bbpack` 发布、`release_catalog.py` 校验与回滚策略 |
-| **诊断与回放** | [诊断 v2 规范](DIAGNOSTICS_V2.md) · [播放收口文档](VOICE_CONSOLIDATION.md) | 脱敏诊断报告、自检协议、24/48 kHz 输出与 AIDL 契约 |
-| **产品与 UI/UX 架构** | [产品与交互设计](PRODUCT_UX_ARCHITECTURE.md) | 功能主导 UI/UX、能力驱动插槽与分阶段落地计划 |
-| **Android 应用与 C-ABI 契约** | [Android 应用说明](../app/README.md) · [冻结 C 头文件](../crates/voice-contract/include/voice_engine.h) | 纯原生 `BellbirdTtsService`、单页 Flutter 界面、角色编辑器与冻结 6-API 契约 |
+| **Directory & Layering Guide** | [Rust Crates Guide](../crates/README.md) · [Offline Tools Guide](../tools/README.md) | 14-crate hourglass layer responsibilities, plus a directory map of export/packing/probe/eval tools |
+| **Device Onboarding (AI-Guided / Beginner-Friendly)** | [AI Onboarding Playbook (ZH)](AI_ONBOARDING.zh-CN.md) · [AI Playbook (EN)](AI_ONBOARDING.md) | Hand directly to any AI to walk through device detection, ADB troubleshooting, hardware reporting, or a 12-line SoC PR |
+| **NPU Contributions & Plugin Dev** | [Contributing NPU (ZH)](CONTRIBUTING_NPU.zh-CN.md) · [Contributing NPU (EN)](CONTRIBUTING_NPU.md) | Level 0 hardware reports, Level 1 real-device promotion (`scripts/contrib-npu-verify.sh`), Level 2 standalone ABI v3 plugins and `verify-plugin` |
+| **Profile-Driven APK Packaging** | [APK Build Guide (ZH)](BUILD_APK.zh-CN.md) · [APK Build Guide (EN)](BUILD_APK.md) | `scripts/build-apk.py` + `build/profiles/`, defaulting to Full-NPU slim builds with `--bundle-prosody` for embedded director support |
+| **Real-Device Perf & Power** | [Device Benchmarks](BENCHMARKS.md) · [Blind Drop-Word Eval Playbook](BENCHMARK_DESIGN.md) | Xiaomi 15 / Redmi K60 measurements and the 32-sentence SenseVoice zero-hallucination blind gate |
+| **Heterogeneous NPU Architecture** | [Heterogeneous Architecture](HETEROGENEOUS_ARCHITECTURE.md) | Coarse-grained Stage traits, ABI v3 contract, `ExecutionProfile`, fault isolation, and power policy |
+| **On-Device Engineering Know-How & Pitfalls** | [Engineering Know-How & SoC Pitfalls](ENGINEERING_KNOWHOW.md) · [Apple Silicon / ANE Pitfalls](APPLE_ANE_KNOWHOW.md) | Counter-intuitive mobile GPU/NPU+GPU tuning, UMA memory-wall checklist, Qualcomm QNN/ORT, and Apple Silicon CoreML ANE field notes |
+| **Config Architecture & Build Profiles** | [Config Architecture](CONFIG_ARCHITECTURE.md) | `soc_registry.toml` single source of truth, layered `build/profiles/` configs, and runtime `ExecutionProfile` |
+| **Model Container & Packing Spec** | [`.qtts` Format Spec](QTTS_FORMAT.md) · [Packer Guide](../tools/qtts-packer/README.md) | Device-agnostic quantized weight layout, 64 B-aligned zero-copy `mmap`, and local `.repack` cache |
+| **Release & Signing Flow** | [Releasing Guide](RELEASING.md) | Core APK + signed `.bbpack` releases, `release_catalog.py` checks, and rollback policy |
+| **Diagnostics & Playback** | [Diagnostics v2 Spec](DIAGNOSTICS_V2.md) · [Playback Consolidation](VOICE_CONSOLIDATION.md) | Redacted diagnostic reports, self-test protocol, 24/48 kHz output, and AIDL contract |
+| **Product & UI/UX Architecture** | [Product & UX Design](PRODUCT_UX_ARCHITECTURE.md) | Function-led UI/UX, capability-driven slots, and phased rollout plan |
+| **Android App & C-ABI Contract** | [Android App Guide](../app/README.md) · [Frozen C Header](../crates/voice-contract/include/voice_engine.h) | Pure native `BellbirdTtsService`, single-page Flutter UI, persona editor, and frozen 6-API contract |
 
-## 无模型权重快速本地检查
+## Fast Local Checks Without Model Weights <a name="&#x65E0;&#x6A21;&#x578B;&#x6743;&#x91CD;&#x5FEB;&#x901F;&#x672C;&#x5730;&#x68C0;&#x67E5;"></a>
 
-在仓库根目录执行以下命令即可验证 Rust 内核、芯片注册表同步与最小 ABI v3 模板插件（无需下载大模型权重）：
+Run the following commands from the repository root to verify the Rust core, SoC registry sync, and minimal ABI v3 template plugin (no large model weight downloads required):
 
 ```bash
 git diff --exit-code -- crates/voice-contract/
@@ -44,7 +44,7 @@ PYTHONPATH=tools/qtts-packer pytest -q \
   tools/ace-flash/npu/tests/test_vk_decoder.py
 ```
 
-交叉编译 Android `arm64-v8a` 真实推理库（需提前安装 Rust `aarch64-linux-android` 目标与 Android NDK r29）：
+Cross-compile the real Android `arm64-v8a` inference library (requires the Rust `aarch64-linux-android` target and Android NDK r29):
 
 ```bash
 VOICE_BACKEND=kleidiai-backend bash scripts/build-android.sh

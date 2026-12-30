@@ -1,18 +1,14 @@
-# Security Policy / 安全政策
+# Security Policy <a name="security-policy--&#x5B89;&#x5168;&#x653F;&#x7B56;"></a>
 
-## Supported Versions / 支持范围
+## Supported Versions <a name="supported-versions--&#x652F;&#x6301;&#x8303;&#x56F4;"></a>
 
 Security fixes are maintained on the `main` branch and the latest published releases (including `Bellbird-Detect.apk`).
 
-安全修复持续维护在 `main` 分支以及最新发布的正式 Release（包括 `Bellbird-Detect.apk`）。
-
 ---
 
-## Reporting a Vulnerability / 漏洞报告方式
+## Reporting a Vulnerability <a name="reporting-a-vulnerability--&#x6F0F;&#x6D1E;&#x62A5;&#x544A;&#x65B9;&#x5F0F;"></a>
 
 **Please do NOT report security vulnerabilities through public GitHub Issues or Pull Requests.**
-
-**请勿通过公开 GitHub Issue 或 Pull Request 披露安全漏洞。**
 
 Instead, use GitHub's built-in **Private Vulnerability Reporting** (Security Advisories):
 
@@ -28,7 +24,7 @@ We aim to acknowledge reports within **72 hours** and coordinate disclosure once
 
 ---
 
-## Security Boundaries & Threat Model / 安全边界说明
+## Security Boundaries & Threat Model <a name="security-boundaries--threat-model--&#x5B89;&#x5168;&#x8FB9;&#x754C;&#x8BF4;&#x660E;"></a>
 
 1. **Zero-permission `Bellbird-Detect.apk`**:
    - Built with zero Android permissions (no `INTERNET`) and runs native hardware probes in a non-exported `:probe` process.
