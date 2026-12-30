@@ -2264,6 +2264,51 @@ def test_coreml_16slot_two_shard_vocoder_roundtrip_and_guards(
         assert rc == 1 and "must not be declared in logical 'subgraphs'" in err, f"{reserved_id}: {err}"
 
 
+def _raw_deflate_len(data: bytes, level: int) -> int:
+    c = zlib.compressobj(level, zlib.DEFLATED, -zlib.MAX_WBITS)
+    return len(c.compress(data) + c.flush())
+
+
+def _make_slim_v2_coreml_dir(
+    root: Path,
+    *,
+    qtts_bytes: bytes,
+    sized_mlc_payloads: dict[str, int] | None = None,
+) -> Path:
+    import shutil
+
+    d = _make_16slot_coreml_accel_dir(
+        root,
+        cpu_stages_bytes=qtts_bytes,
+        vocoders=("vocoder_256_a", "vocoder_256_b"),
+        extra_manifest={
+            "coreml_vocoder_256": {
+                "mode": "two_shard",
+                "front": "vocoder_256_a.mlmodelc",
+                "tail": "vocoder_256_b.mlmodelc",
+                "strip_steps": 160,
+                "strip_halo": 16,
+            }
+        },
+    )
+    shutil.rmtree(d / "head.mlmodelc")
+    (d / "head.audit.json").unlink()
+    (d / "dspark_markov.bin").unlink()
+    man_path = d / "accel_bundle_manifest.json"
+    man_obj = json.loads(man_path.read_text(encoding="utf-8"))
+    man_obj["subgraphs"] = [s for s in man_obj["subgraphs"] if s != "head"]
+    man_obj["ace_bundle"]["dspark"].pop("markov_asset", None)
+    man_path.write_text(json.dumps(man_obj), encoding="utf-8")
+    if sized_mlc_payloads:
+        import random
+
+        rng_w = random.Random(42)
+        for mlc_dir, size in sorted(sized_mlc_payloads.items()):
+            wpath = d / mlc_dir / "weights" / "weight.bin"
+            wpath.write_bytes(rng_w.randbytes(size))
+    return d
+
+
 def test_coreml_16slot_slim_v2_and_compress_qtts(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ):
@@ -2286,38 +2331,12 @@ def test_coreml_16slot_slim_v2_and_compress_qtts(
     qtts = tmp_path / "ace.qtts"
     qtts.write_bytes(qtts_bytes)
 
-    def _raw_deflate_len(data: bytes, level: int) -> int:
-        c = zlib.compressobj(level, zlib.DEFLATED, -zlib.MAX_WBITS)
-        return len(c.compress(data) + c.flush())
-
     l1_len = _raw_deflate_len(qtts_bytes, 1)
     l6_len = _raw_deflate_len(qtts_bytes, 6)
     assert l1_len != l6_len
 
     def _make_slim_v2_dir(name: str) -> Path:
-        d = _make_16slot_coreml_accel_dir(
-            tmp_path / name,
-            cpu_stages_bytes=qtts_bytes,
-            vocoders=("vocoder_256_a", "vocoder_256_b"),
-            extra_manifest={
-                "coreml_vocoder_256": {
-                    "mode": "two_shard",
-                    "front": "vocoder_256_a.mlmodelc",
-                    "tail": "vocoder_256_b.mlmodelc",
-                    "strip_steps": 160,
-                    "strip_halo": 16,
-                }
-            },
-        )
-        shutil.rmtree(d / "head.mlmodelc")
-        (d / "head.audit.json").unlink()
-        (d / "dspark_markov.bin").unlink()
-        man_path = d / "accel_bundle_manifest.json"
-        man_obj = json.loads(man_path.read_text(encoding="utf-8"))
-        man_obj["subgraphs"] = [s for s in man_obj["subgraphs"] if s != "head"]
-        man_obj["ace_bundle"]["dspark"].pop("markov_asset", None)
-        man_path.write_text(json.dumps(man_obj), encoding="utf-8")
-        return d
+        return _make_slim_v2_coreml_dir(tmp_path / name, qtts_bytes=qtts_bytes)
 
     def _pack(accel_dir: Path, name: str, extra_args: list[str] | None = None) -> tuple[int, Path, str]:
         capsys.readouterr()
@@ -2397,46 +2416,6 @@ def test_coreml_16slot_slim_v2_and_compress_qtts(
     assert _pack(d_stray_mk, "stray_mk.bbpack")[0] == 1
 
 
-def _make_slim_v2_coreml_dir(
-    root: Path,
-    *,
-    qtts_bytes: bytes,
-    sized_mlc_payloads: dict[str, int] | None = None,
-) -> Path:
-    import shutil
-
-    d = _make_16slot_coreml_accel_dir(
-        root,
-        cpu_stages_bytes=qtts_bytes,
-        vocoders=("vocoder_256_a", "vocoder_256_b"),
-        extra_manifest={
-            "coreml_vocoder_256": {
-                "mode": "two_shard",
-                "front": "vocoder_256_a.mlmodelc",
-                "tail": "vocoder_256_b.mlmodelc",
-                "strip_steps": 160,
-                "strip_halo": 16,
-            }
-        },
-    )
-    shutil.rmtree(d / "head.mlmodelc")
-    (d / "head.audit.json").unlink()
-    (d / "dspark_markov.bin").unlink()
-    man_path = d / "accel_bundle_manifest.json"
-    man_obj = json.loads(man_path.read_text(encoding="utf-8"))
-    man_obj["subgraphs"] = [s for s in man_obj["subgraphs"] if s != "head"]
-    man_obj["ace_bundle"]["dspark"].pop("markov_asset", None)
-    man_path.write_text(json.dumps(man_obj), encoding="utf-8")
-    if sized_mlc_payloads:
-        import random
-
-        rng_w = random.Random(42)
-        for mlc_dir, size in sorted(sized_mlc_payloads.items()):
-            wpath = d / mlc_dir / "weights" / "weight.bin"
-            wpath.write_bytes(rng_w.randbytes(size))
-    return d
-
-
 def test_pack_shards_slim_v2_roundtrip_and_descending_peak(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ):
@@ -2459,10 +2438,6 @@ def test_pack_shards_slim_v2_roundtrip_and_descending_peak(
     qtts = tmp_path / "ace_flash.qtts"
     qtts.write_bytes(qtts_bytes)
 
-    def _raw_deflate_len(data: bytes, level: int) -> int:
-        c = zlib.compressobj(level, zlib.DEFLATED, -zlib.MAX_WBITS)
-        return len(c.compress(data) + c.flush())
-
     l1_len = _raw_deflate_len(qtts_bytes, 1)
     l6_len = _raw_deflate_len(qtts_bytes, 6)
     assert l1_len != l6_len
@@ -2484,11 +2459,11 @@ def test_pack_shards_slim_v2_roundtrip_and_descending_peak(
         "music3.mlmodelc": 3700,
         "music4.mlmodelc": 3700,
         "music5.mlmodelc": 3700,
-        "vocoder_256_a.mlmodelc": 7000,
+        "vocoder_256_a.mlmodelc": 8200,
         "vocoder_256_b.mlmodelc": 700,
-        "dspark_draft.mlmodelc": 4200,
-        "dspark_append.mlmodelc": 1200,
-        "head_raw.mlmodelc": 1300,
+        "dspark_draft.mlmodelc": 6800,
+        "dspark_append.mlmodelc": 900,
+        "head_raw.mlmodelc": 1000,
     }
     accel_dir = _make_slim_v2_coreml_dir(
         tmp_path / "slim_v2_accel",
@@ -2544,6 +2519,8 @@ def test_pack_shards_slim_v2_roundtrip_and_descending_peak(
     assert manifest["warmupTransientBytes"] == bbpack.DEFAULT_WARMUP_TRANSIENT_BYTES
     assert manifest["totalDownloadBytes"] == sum(s["downloadBytes"] for s in manifest["shards"])
     assert manifest["totalUnpackedBytes"] == sum(s["unpackedBytes"] for s in manifest["shards"])
+    dls = [s["downloadBytes"] for s in manifest["shards"]]
+    assert dls == sorted(dls, reverse=True)
     assert manifest["installPeakBytes"] == bbpack.compute_install_peak_bytes(manifest["shards"])
     assert manifest["installPeakBytes"] < manifest["totalDownloadBytes"] + manifest["totalUnpackedBytes"]
 
@@ -2567,13 +2544,12 @@ def test_pack_shards_slim_v2_roundtrip_and_descending_peak(
     with zipfile.ZipFile(out_dir / "09_core_meta.bbshard.zip", "r") as zf:
         assert "accel/coreml/accel_bundle_manifest.json" in zf.namelist()
 
-    # CLI verify-shards + Python API verify (signature always enforced).
+    # CLI verify-shards + Python API verify (signature always unconditionally enforced).
     capsys.readouterr()
     rc_v = bbpack.main([
         "verify-shards",
         str(man_path),
         "--public-key", pub,
-        "--require-signature",
     ])
     out_v = capsys.readouterr()
     assert rc_v == 0, out_v.err
@@ -2582,6 +2558,12 @@ def test_pack_shards_slim_v2_roundtrip_and_descending_peak(
     assert res_v["signatureVerified"] is True
     assert res_v["shardCount"] == 9
     assert res_v["fileCount"] == pack_summary["fileCount"]
+
+    # Dead `--require-signature` flag is absent from `verify-shards` (signature is unconditional).
+    with pytest.raises(SystemExit):
+        bbpack.build_parser().parse_args(["verify-shards", str(man_path), "--public-key", pub, "--require-signature"])
+    with pytest.raises(SystemExit):
+        bbpack.build_parser().parse_args(["verify-shards", str(man_path)])
 
     # Signed CPU-only pack-shards round-trip (warmupTransientBytes=0 allowed when accelBackend == none).
     cpu_dir = tmp_path / "cpu_shards"
@@ -2635,6 +2617,53 @@ def test_pack_shards_slim_v2_roundtrip_and_descending_peak(
     swapped = list(opt_man["shards"])
     swapped[idx_cs], swapped[idx_af] = swapped[idx_af], swapped[idx_cs]
     assert opt_man["installPeakBytes"] < bbpack.compute_install_peak_bytes(swapped)
+
+    # Global descending optimality across ALL shards (no forced `core_meta` tail):
+    # (unpacked~100KB, zip~1KB) ace_flash vs (unpacked~80KB, zip~70KB) core_meta ->
+    # `core_meta` MUST precede `ace_flash` so peak is ~181 KB instead of ~250 KB!
+    qtts_100k_zeros = tmp_path / "ace_zeros.qtts"
+    qtts_100k_zeros.write_bytes(_make_qtts_bytes(fp=fp_ok, body=b"\x00" * 100_000))
+    voices_70k = tmp_path / "voices_incomp"
+    voices_70k.mkdir()
+    (voices_70k / "v0.bin").write_bytes(rng.randbytes(75_000))
+    glob_out = tmp_path / "global_opt_shards"
+    assert bbpack.main([
+        "pack-shards",
+        "--output-dir", str(glob_out),
+        "--pack-id", "global_opt",
+        "--model-id", "ming_tts",
+        "--pack-version", "1.0.0",
+        "--target-arch", "arm64",
+        "--accel-backend", "none",
+        "--warmup-transient-bytes", "0",
+        "--model", str(qtts_100k_zeros),
+        "--voices-dir", str(voices_70k),
+        "--signing-key", str(priv),
+        "--compress-qtts",
+    ]) == 0
+    gman = json.loads((glob_out / "global_opt.shards.json").read_text(encoding="utf-8"))
+    assert [s["id"] for s in gman["shards"]] == ["01_core_meta", "02_ace_zeros"]
+    forced_tail = [gman["shards"][1], gman["shards"][0]]
+    assert gman["installPeakBytes"] < bbpack.compute_install_peak_bytes(forced_tail)
+    assert gman["installPeakBytes"] < 190_000
+    assert bbpack.compute_install_peak_bytes(forced_tail) > 240_000
+
+    # Metadata exceeding tail_max_bytes fails closed cleanly.
+    capsys.readouterr()
+    rc_meta_over = bbpack.main([
+        "pack-shards",
+        "--output-dir", str(tmp_path / "meta_over"),
+        "--pack-id", "ace_meta_over",
+        "--model-id", "music_gen",
+        "--pack-version", "2.0.0",
+        "--target-arch", "ane",
+        "--accel-backend", "coreml",
+        "--model", str(qtts),
+        "--accel-dir", str(accel_dir),
+        "--signing-key", str(priv),
+        "--tail-max-bytes", "100",
+    ])
+    assert rc_meta_over == 1 and "exceed tail shard budget" in capsys.readouterr().err
 
 
 def test_verify_shards_fail_closed_security_invariants(
@@ -2702,13 +2731,13 @@ def test_verify_shards_fail_closed_security_invariants(
     for p in d_sig_first.glob("*.bbshard.zip"):
         p.unlink()
     with pytest.raises(bbpack.BbpackError, match="signature verification failed"):
-        bbpack.verify_bbpack_shards(man_sf, public_key_hex=pub2, require_signature=True)
+        bbpack.verify_bbpack_shards(man_sf, public_key_hex=pub2)
     sig_sf.write_bytes(b"0" * 128)
     with pytest.raises(bbpack.BbpackError, match="signature verification failed"):
-        bbpack.verify_bbpack_shards(man_sf, public_key_hex=pub, require_signature=True)
+        bbpack.verify_bbpack_shards(man_sf, public_key_hex=pub)
     sig_sf.unlink()
     with pytest.raises(bbpack.BbpackError, match="Missing required shard signature"):
-        bbpack.verify_bbpack_shards(man_sf, public_key_hex=pub, require_signature=True)
+        bbpack.verify_bbpack_shards(man_sf, public_key_hex=pub)
 
     # 2. Tampered manifest bytes without re-signing fails signature.
     _, man_tm, _ = _clone("tamper_manifest")
@@ -2716,7 +2745,7 @@ def test_verify_shards_fail_closed_security_invariants(
     obj_tm["warmupTransientBytes"] += 1
     man_tm.write_bytes(bbpack._canonical_manifest_bytes(obj_tm))
     with pytest.raises(bbpack.BbpackError, match="signature verification failed"):
-        bbpack.verify_bbpack_shards(man_tm, public_key_hex=pub, require_signature=True)
+        bbpack.verify_bbpack_shards(man_tm, public_key_hex=pub)
 
     # 3. Wrong installPeakBytes / totalDownloadBytes / totalUnpackedBytes (even re-signed).
     for field, pattern in (
@@ -2729,7 +2758,7 @@ def test_verify_shards_fail_closed_security_invariants(
         obj[field] += 1
         _resign(m_p, s_p, obj)
         with pytest.raises(bbpack.BbpackError, match=pattern):
-            bbpack.verify_bbpack_shards(m_p, public_key_hex=pub, require_signature=True)
+            bbpack.verify_bbpack_shards(m_p, public_key_hex=pub)
 
     base_manifest = json.loads((base_out / "ace_sec.shards.json").read_text(encoding="utf-8"))
     first_fname = base_manifest["shards"][0]["fileName"]
@@ -2740,7 +2769,7 @@ def test_verify_shards_fail_closed_security_invariants(
     d_miss, m_miss, _ = _clone("missing_shard")
     (d_miss / first_fname).unlink()
     with pytest.raises(bbpack.BbpackError):
-        bbpack.verify_bbpack_shards(m_miss, public_key_hex=pub, require_signature=True)
+        bbpack.verify_bbpack_shards(m_miss, public_key_hex=pub)
 
     # 5. Tampered shard content (same byte length -> SHA-256 mismatch) and size mismatch.
     d_corrupt, m_corrupt, _ = _clone("corrupt_shard")
@@ -2749,10 +2778,10 @@ def test_verify_shards_fail_closed_security_invariants(
     raw_s0[-1] ^= 0xFF
     s0.write_bytes(bytes(raw_s0))
     with pytest.raises(bbpack.BbpackError, match="SHA-256 mismatch"):
-        bbpack.verify_bbpack_shards(m_corrupt, public_key_hex=pub, require_signature=True)
+        bbpack.verify_bbpack_shards(m_corrupt, public_key_hex=pub)
     s0.write_bytes(bytes(raw_s0) + b"\x00")
     with pytest.raises(bbpack.BbpackError, match="size mismatch"):
-        bbpack.verify_bbpack_shards(m_corrupt, public_key_hex=pub, require_signature=True)
+        bbpack.verify_bbpack_shards(m_corrupt, public_key_hex=pub)
 
     # Helper to rebuild one shard ZIP and re-sign consistent manifest metadata.
     def _rewrite_shard_and_resign(
@@ -2761,6 +2790,8 @@ def test_verify_shards_fail_closed_security_invariants(
         sig_path: Path,
         shard_idx: int,
         extra_entries: list[tuple[str, bytes, int]],
+        *,
+        compression: int = zipfile.ZIP_DEFLATED,
     ) -> None:
         obj = json.loads(man_path.read_text(encoding="utf-8"))
         shard_meta = obj["shards"][shard_idx]
@@ -2769,12 +2800,15 @@ def test_verify_shards_fail_closed_security_invariants(
         with zipfile.ZipFile(sp, "r") as zin:
             for info in zin.infolist():
                 existing.append((info, zin.read(info)))
-        with zipfile.ZipFile(sp, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        with zipfile.ZipFile(sp, "w", compression=compression) as zout:
             for info, data in existing:
-                zout.writestr(info, data)
+                zi = zipfile.ZipInfo(info.filename, date_time=bbpack.SHARD_FIXED_DATE_TIME)
+                zi.compress_type = compression
+                zi.external_attr = info.external_attr
+                zout.writestr(zi, data)
             for rel, data, ext_attr in extra_entries:
-                zi = zipfile.ZipInfo(rel, date_time=bbpack.ZIP_FIXED_DATE_TIME)
-                zi.compress_type = zipfile.ZIP_DEFLATED
+                zi = zipfile.ZipInfo(rel, date_time=bbpack.SHARD_FIXED_DATE_TIME)
+                zi.compress_type = compression
                 zi.external_attr = ext_attr
                 zout.writestr(zi, data)
         shard_meta["sha256"] = bbpack._sha256_file(sp)
@@ -2792,19 +2826,19 @@ def test_verify_shards_fail_closed_security_invariants(
     d_dup, m_dup, s_dup = _clone("cross_shard_dup")
     _rewrite_shard_and_resign(d_dup, m_dup, s_dup, other_idx, [("ace_flash.qtts", qtts_bytes, reg_0644)])
     with pytest.raises(bbpack.BbpackError, match="Duplicate entry path across shards"):
-        bbpack.verify_bbpack_shards(m_dup, public_key_hex=pub, require_signature=True)
+        bbpack.verify_bbpack_shards(m_dup, public_key_hex=pub)
 
     # 7. Path traversal entry inside shard rejected even when re-signed.
     d_trav, m_trav, s_trav = _clone("shard_traversal")
     _rewrite_shard_and_resign(d_trav, m_trav, s_trav, -1, [("../escape.bin", b"boom", reg_0644)])
     with pytest.raises(bbpack.BbpackError, match="Path traversal|Unsafe archive path"):
-        bbpack.verify_bbpack_shards(m_trav, public_key_hex=pub, require_signature=True)
+        bbpack.verify_bbpack_shards(m_trav, public_key_hex=pub)
 
     # 8. Undeclared extra .bin (dspark_markov.bin) inside shard rejected via slim-v2 union check.
     d_bin, m_bin, s_bin = _clone("shard_stray_bin")
     _rewrite_shard_and_resign(d_bin, m_bin, s_bin, -1, [("accel/coreml/dspark_markov.bin", b"ACMK0001", reg_0644)])
     with pytest.raises(bbpack.BbpackError, match="Undeclared stray top-level CoreML .bin"):
-        bbpack.verify_bbpack_shards(m_bin, public_key_hex=pub, require_signature=True)
+        bbpack.verify_bbpack_shards(m_bin, public_key_hex=pub)
 
     # 9. Executable permission bit or Mach-O binary inside CoreML shard rejected.
     d_exec, m_exec, s_exec = _clone("shard_exec_bit")
@@ -2812,20 +2846,20 @@ def test_verify_shards_fail_closed_security_invariants(
         d_exec, m_exec, s_exec, -1, [("accel/coreml/dspark_append.mlmodelc/extra.bin", b"data", (stat.S_IFREG | 0o755) << 16)]
     )
     with pytest.raises(bbpack.BbpackError, match="Executable permission bit rejected"):
-        bbpack.verify_bbpack_shards(m_exec, public_key_hex=pub, require_signature=True)
+        bbpack.verify_bbpack_shards(m_exec, public_key_hex=pub)
 
     d_macho, m_macho, s_macho = _clone("shard_macho")
     _rewrite_shard_and_resign(
         d_macho, m_macho, s_macho, -1, [("accel/coreml/dspark_append.mlmodelc/bad.bin", b"\xcf\xfa\xed\xfe\x00\x00", reg_0644)]
     )
     with pytest.raises(bbpack.BbpackError, match="Mach-O/ELF"):
-        bbpack.verify_bbpack_shards(m_macho, public_key_hex=pub, require_signature=True)
+        bbpack.verify_bbpack_shards(m_macho, public_key_hex=pub)
 
     # 10. Reserved pack_manifest.json inside shard rejected.
     d_resv, m_resv, s_resv = _clone("shard_reserved_manifest")
     _rewrite_shard_and_resign(d_resv, m_resv, s_resv, -1, [(bbpack.MANIFEST_NAME, b"{}", reg_0644)])
     with pytest.raises(bbpack.BbpackError, match="Reserved manifest/sig entry"):
-        bbpack.verify_bbpack_shards(m_resv, public_key_hex=pub, require_signature=True)
+        bbpack.verify_bbpack_shards(m_resv, public_key_hex=pub)
 
     # 11. Symlink shard rejected.
     d_sym, m_sym, _ = _clone("shard_symlink")
@@ -2833,7 +2867,7 @@ def test_verify_shards_fail_closed_security_invariants(
     shutil.move(str(d_sym / first_fname), str(target))
     (d_sym / first_fname).symlink_to(target)
     with pytest.raises(bbpack.BbpackError, match="[Ss]ymlink"):
-        bbpack.verify_bbpack_shards(m_sym, public_key_hex=pub, require_signature=True)
+        bbpack.verify_bbpack_shards(m_sym, public_key_hex=pub)
 
     # 12. Unsafe fileName in shard manifest (traversal) rejected even when re-signed.
     _, m_badfn, s_badfn = _clone("shard_bad_filename")
@@ -2841,7 +2875,7 @@ def test_verify_shards_fail_closed_security_invariants(
     obj_bf["shards"][0]["fileName"] = f"../{first_fname}"
     _resign(m_badfn, s_badfn, obj_bf)
     with pytest.raises(bbpack.BbpackError, match="Invalid shards\\[0\\]\\.fileName"):
-        bbpack.verify_bbpack_shards(m_badfn, public_key_hex=pub, require_signature=True)
+        bbpack.verify_bbpack_shards(m_badfn, public_key_hex=pub)
 
     # 13. Shard entryCount / unpackedBytes mismatch rejected even when re-signed.
     _, m_ec, s_ec = _clone("shard_bad_entrycount")
@@ -2849,7 +2883,7 @@ def test_verify_shards_fail_closed_security_invariants(
     obj_ec["shards"][0]["entryCount"] += 1
     _resign(m_ec, s_ec, obj_ec)
     with pytest.raises(bbpack.BbpackError, match="entryCount mismatch"):
-        bbpack.verify_bbpack_shards(m_ec, public_key_hex=pub, require_signature=True)
+        bbpack.verify_bbpack_shards(m_ec, public_key_hex=pub)
 
     _, m_unp, s_unp = _clone("shard_bad_unpacked")
     obj_unp = json.loads(m_unp.read_text(encoding="utf-8"))
@@ -2858,7 +2892,7 @@ def test_verify_shards_fail_closed_security_invariants(
     obj_unp["installPeakBytes"] = bbpack.compute_install_peak_bytes(obj_unp["shards"])
     _resign(m_unp, s_unp, obj_unp)
     with pytest.raises(bbpack.BbpackError, match="unpackedBytes mismatch"):
-        bbpack.verify_bbpack_shards(m_unp, public_key_hex=pub, require_signature=True)
+        bbpack.verify_bbpack_shards(m_unp, public_key_hex=pub)
 
     # 14. Missing modelFile across shard union (ace_flash shard removed from manifest & re-signed).
     _, m_nomodel, s_nomodel = _clone("shard_missing_model")
@@ -2869,9 +2903,16 @@ def test_verify_shards_fail_closed_security_invariants(
     obj_nm["installPeakBytes"] = bbpack.compute_install_peak_bytes(obj_nm["shards"])
     _resign(m_nomodel, s_nomodel, obj_nm)
     with pytest.raises(bbpack.BbpackError, match="Shards union missing modelFile"):
-        bbpack.verify_bbpack_shards(m_nomodel, public_key_hex=pub, require_signature=True)
+        bbpack.verify_bbpack_shards(m_nomodel, public_key_hex=pub)
 
-    # 15. P0 regression: Downgrade attack (rewrite accelBackend="none", delete .sig, omit require_signature)
+    # 14b. Non-0/8 ZIP compression methods (BZIP2 / LZMA) rejected even when re-signed (AppleModelStore parity).
+    for cname, ctype in (("bzip2", zipfile.ZIP_BZIP2), ("lzma", zipfile.ZIP_LZMA)):
+        d_cm, m_cm, s_cm = _clone(f"shard_bad_comp_{cname}")
+        _rewrite_shard_and_resign(d_cm, m_cm, s_cm, ace_idx, [], compression=ctype)
+        with pytest.raises(bbpack.BbpackError, match="Unsupported ZIP compression method"):
+            bbpack.verify_bbpack_shards(m_cm, public_key_hex=pub)
+
+    # 15. P0 regression: Downgrade attack (rewrite accelBackend="none", delete .sig)
     # MUST fail signature check BEFORE parsing untrusted JSON.
     d_down, m_down, s_down = _clone("downgrade_accel_none")
     obj_down = json.loads(m_down.read_text(encoding="utf-8"))
@@ -2883,7 +2924,7 @@ def test_verify_shards_fail_closed_security_invariants(
     m_down.write_bytes(bbpack._canonical_manifest_bytes(obj_down))
     s_down.unlink()
     with pytest.raises(bbpack.BbpackError, match="Missing required shard signature"):
-        bbpack.verify_bbpack_shards(m_down, public_key_hex=pub, require_signature=False)
+        bbpack.verify_bbpack_shards(m_down, public_key_hex=pub)
     # Malformed JSON + invalid signature fails on signature BEFORE JSON parse.
     m_down.write_bytes(b"{not valid json")
     s_down.write_bytes(b"0" * 128)

@@ -1865,6 +1865,22 @@ def _verify_ed25519_signature(manifest_bytes: bytes, sig_bytes: bytes, pubkey_he
         raise BbpackError("Ed25519 signature verification backend error") from exc
 
 
+class _HashingCountingWriter:
+    """Thin stream wrapper so `shutil.copyfileobj` verifies exact bytes & SHA-256 on the fly."""
+
+    def __init__(self, fout: Any, *, compute_sha256: bool) -> None:
+        self._fout = fout
+        self.written = 0
+        self.hasher = hashlib.sha256() if compute_sha256 else None
+
+    def write(self, data: bytes) -> int:
+        n = self._fout.write(data)
+        self.written += len(data)
+        if self.hasher is not None:
+            self.hasher.update(data)
+        return n
+
+
 def _write_zip_entry_from_file(
     zf: zipfile.ZipFile,
     arc_path: str,
@@ -1886,26 +1902,18 @@ def _write_zip_entry_from_file(
         info.compress_type = compress_type
         info.external_attr = (stat.S_IFREG | 0o644) << 16
         open_target = info
-    h = hashlib.sha256() if expected_sha256 is not None else None
-    written = 0
     with fin, zf.open(open_target, mode="w", force_zip64=True) as fout:
-        while True:
-            chunk = fin.read(HASH_CHUNK_BYTES)
-            if not chunk:
-                break
-            fout.write(chunk)
-            written += len(chunk)
-            if h is not None:
-                h.update(chunk)
+        writer = _HashingCountingWriter(fout, compute_sha256=(expected_sha256 is not None))
+        shutil.copyfileobj(fin, writer, length=HASH_CHUNK_BYTES)
     if use_zf_compresslevel:
         zf.getinfo(arc_path).external_attr = (stat.S_IFREG | 0o644) << 16
-    if expected_size is not None and written != expected_size:
+    if expected_size is not None and writer.written != expected_size:
         raise BbpackError(
-            f"Source file changed while packing {arc_path!r}: expected {expected_size} bytes, wrote {written}"
+            f"Source file changed while packing {arc_path!r}: expected {expected_size} bytes, wrote {writer.written}"
         )
-    if h is not None and h.hexdigest() != expected_sha256:
+    if writer.hasher is not None and writer.hasher.hexdigest() != expected_sha256:
         raise BbpackError(
-            f"Source file digest changed while packing {arc_path!r}: expected {expected_sha256}, wrote {h.hexdigest()}"
+            f"Source file digest changed while packing {arc_path!r}: expected {expected_sha256}, wrote {writer.hasher.hexdigest()}"
         )
 
 
@@ -2275,11 +2283,12 @@ def _plan_logical_shards(
     accel_backend: str,
     max_shard_bytes: int = DEFAULT_SHARD_MAX_BYTES,
     tail_max_bytes: int = DEFAULT_SHARD_TAIL_MAX_BYTES,
-) -> list[tuple[str, bool, bool, list[tuple[str, Path, int, bool]]]]:
+) -> list[tuple[str, bool, list[tuple[str, Path, int, bool]]]]:
     """Group pack entries into deterministic descending-peak logical shards.
 
     Each `.qtts` payload gets its own shard; each `.mlmodelc` directory stays atomic;
-    small tail models + metadata/audits land in the final `core_meta` shard to minimize
+    small models + metadata/audits group into `core_meta`; `cmd_pack_shards` then sorts ALL
+    shards globally descending by measured `downloadBytes` to minimize
     `installPeakBytes = max_i (sum_{j<i} unpacked[j] + zip[i] + unpacked[i])`.
     """
     if max_shard_bytes <= 0:
@@ -2348,9 +2357,13 @@ def _plan_logical_shards(
             label = fam if len(bins) == 1 else f"{fam}_{_alpha_suffix(idx)}"
             regular_bins.append((label, fam_max if len(bins) > 1 else b_bytes, idx, b_entries))
 
-    # Pack small `.mlmodelc` units into the final `core_meta` tail shard while respecting tail_cap;
-    # any overflow small units become regular bins sorted before `core_meta`.
+    # Pack small `.mlmodelc` units with metadata into `core_meta` while respecting `tail_cap`;
+    # fail closed if loose CoreML metadata itself exceeds `tail_cap` (or peel non-manifest files on non-CoreML).
     meta_bytes = sum(file_sizes[e[0]] for e in meta_entries)
+    if accel_backend == "coreml" and meta_bytes > tail_cap:
+        raise BbpackError(
+            f"CoreML metadata entries ({meta_bytes} bytes) exceed tail shard budget ({tail_cap} bytes)"
+        )
     tail_entries: list[tuple[str, Path, int, bool]] = list(meta_entries)
     tail_bytes = meta_bytes
     overflow_entries: list[tuple[str, Path, int, bool]] = []
@@ -2373,9 +2386,9 @@ def _plan_logical_shards(
         label = "core_aux" if len(overflow_bins) == 1 else f"core_aux_{_alpha_suffix(idx)}"
         regular_bins.append((label, ob_bytes, idx, ob_entries))
 
-    # If non-CoreML meta_entries alone exceed max_shard_bytes, keep accel_bundle_manifest.json in
-    # `core_meta` and peel larger non-manifest files into preceding bins.
-    if accel_backend != "coreml" and tail_bytes > max_shard_bytes and len(tail_entries) > 1:
+    # If non-CoreML meta_entries alone exceed tail_cap, keep accel_bundle_manifest.json in
+    # `core_meta` and peel larger non-manifest files into separate bins.
+    if accel_backend != "coreml" and tail_bytes > tail_cap and len(tail_entries) > 1:
         bm_rel = f"accel/{accel_backend}/{ACCEL_BUNDLE_MANIFEST_NAME}" if accel_backend != "none" else ""
         kept: list[tuple[str, Path, int, bool]] = []
         peeled: list[tuple[str, Path, int, bool]] = []
@@ -2402,12 +2415,17 @@ def _plan_logical_shards(
             label = "assets" if len(p_bins) == 1 else f"assets_{_alpha_suffix(idx)}"
             regular_bins.append((label, pb, idx, pe))
         tail_entries = kept
+        tail_bytes = sum(file_sizes[e[0]] for e in tail_entries)
+    if tail_entries and tail_bytes > tail_cap:
+        raise BbpackError(
+            f"Metadata entries ({tail_bytes} bytes) exceed tail shard budget ({tail_cap} bytes)"
+        )
 
-    # Return unnumbered `(base_family, is_multi_bin, is_tail, sorted_entries)` groups;
-    # `cmd_pack_shards` builds each shard ZIP in a staging dir, measures actual `downloadBytes`,
-    # sorts non-tail shards strictly descending by `downloadBytes` (provably minimal peak), and
+    # Return unnumbered `(base_family, is_multi_bin, sorted_entries)` groups;
+    # `cmd_pack_shards` builds every shard ZIP in a staging dir, measures actual `downloadBytes`,
+    # sorts ALL shards globally descending by `downloadBytes` (provably minimal peak), and
     # then assigns deterministic `01_..NN_` IDs and `_a/_b` family suffixes.
-    raw_groups: list[tuple[str, bool, bool, list[tuple[str, Path, int, bool]]]] = []
+    raw_groups: list[tuple[str, bool, list[tuple[str, Path, int, bool]]]] = []
     label_counts: dict[str, int] = {}
     for label, _, _, b_entries in regular_bins:
         base_fam = label.rsplit("_", 1)[0] if re.search(r"_[a-z]{1,2}\Z", label) and any(
@@ -2417,9 +2435,9 @@ def _plan_logical_shards(
         label_counts[base_fam] = label_counts.get(base_fam, 0) + 1
     for label, _, _, b_entries in regular_bins:
         base_fam = label.rsplit("_", 1)[0] if re.search(r"_[a-z]{1,2}\Z", label) and label_counts.get(label.rsplit("_", 1)[0], 0) > 1 else label
-        raw_groups.append((base_fam, label_counts.get(base_fam, 0) > 1, False, sorted(b_entries, key=lambda e: e[0])))
+        raw_groups.append((base_fam, label_counts.get(base_fam, 0) > 1, sorted(b_entries, key=lambda e: e[0])))
     if tail_entries:
-        raw_groups.append(("core_meta", False, True, sorted(tail_entries, key=lambda e: e[0])))
+        raw_groups.append(("core_meta", False, sorted(tail_entries, key=lambda e: e[0])))
 
     if len(raw_groups) > MAX_SHARDS_COUNT:
         raise BbpackError(
@@ -2494,7 +2512,7 @@ def cmd_pack_shards(args: argparse.Namespace) -> int:
     try:
         os.chmod(stage_dir, 0o755)
         built_bins: list[dict[str, Any]] = []
-        for idx, (base_fam, is_multi, is_tail, shard_entries) in enumerate(raw_groups):
+        for idx, (base_fam, is_multi, shard_entries) in enumerate(raw_groups):
             tmp_shard = stage_dir / f".bin_{idx:03d}{SHARD_FILE_SUFFIX}"
             _write_zip_archive_atomic(
                 tmp_shard,
@@ -2509,7 +2527,6 @@ def cmd_pack_shards(args: argparse.Namespace) -> int:
                 {
                     "base_fam": base_fam,
                     "is_multi": is_multi,
-                    "is_tail": is_tail,
                     "tmp_path": tmp_shard,
                     "sha256": _sha256_file(tmp_shard),
                     "downloadBytes": tmp_shard.stat().st_size,
@@ -2519,12 +2536,12 @@ def cmd_pack_shards(args: argparse.Namespace) -> int:
                 }
             )
 
-        # Optimal descending-peak ordering by actual measured `downloadBytes` (exchange theorem):
-        # strictly minimizes `max_i (sum_{j<=i} unpacked[j] + download[i])`; `core_meta` stays last.
-        non_tail = [b for b in built_bins if not b["is_tail"]]
-        tail_bins = [b for b in built_bins if b["is_tail"]]
-        non_tail.sort(key=lambda b: (-b["downloadBytes"], -b["unpackedBytes"], b["base_fam"], b["tie_key"]))
-        ordered_bins = non_tail + tail_bins
+        # Globally optimal descending-peak ordering across ALL shards by actual measured
+        # `downloadBytes` (exchange argument: minimizes `max_i (sum_{j<=i} unpacked[j] + download[i])`).
+        ordered_bins = sorted(
+            built_bins,
+            key=lambda b: (-b["downloadBytes"], -b["unpackedBytes"], b["base_fam"], b["tie_key"]),
+        )
 
         width = 2 if len(ordered_bins) < 100 else 3
         fam_seen: dict[str, int] = {}
@@ -2587,7 +2604,6 @@ def cmd_pack_shards(args: argparse.Namespace) -> int:
             signature_path=stage_sig_path,
             shards_dir=stage_dir,
             public_key_hex=pub_hex,
-            require_signature=True,
         )
 
         # Atomic directory publish (works both when out_dir is absent and when out_dir is empty).
@@ -2922,19 +2938,39 @@ def _default_shard_sig_path(manifest_path: Path) -> Path:
     return manifest_path.with_suffix(".sig")
 
 
+def _hash_open_file_exact(
+    fh: Any, expected_size: int, expected_sha256: str, *, err_prefix: str
+) -> None:
+    """Rewind an open file handle, enforce exact byte length, and verify its SHA-256."""
+    fh.seek(0)
+    hasher = hashlib.sha256()
+    read_bytes = 0
+    while True:
+        chunk = fh.read(HASH_CHUNK_BYTES)
+        if not chunk:
+            break
+        read_bytes += len(chunk)
+        if read_bytes > expected_size:
+            raise BbpackError(f"{err_prefix} size mismatch (exceeded {expected_size} bytes)")
+        hasher.update(chunk)
+    if read_bytes != expected_size:
+        raise BbpackError(f"{err_prefix} size mismatch: expected {expected_size}, got {read_bytes}")
+    actual_sha = hasher.hexdigest()
+    if actual_sha != expected_sha256:
+        raise BbpackError(f"{err_prefix} SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}")
+
+
 def verify_bbpack_shards(
     manifest_path: Path,
     *,
     signature_path: Path | None = None,
     shards_dir: Path | None = None,
     public_key_hex: str | None = None,
-    require_signature: bool = True,
 ) -> dict[str, Any]:
     """Fail-closed verifier for Signed Logical Shards (`<name>.shards.json` + `.shards.sig` + shards).
 
-    Always verifies Ed25519 signature over raw manifest bytes BEFORE parsing JSON or reading any shard.
+    Unconditionally verifies Ed25519 signature over raw manifest bytes BEFORE parsing JSON or reading any shard.
     """
-    _ = require_signature  # Signed Logical Shards unconditionally enforce Ed25519 signature verification.
     man_fh, st_man = _open_regular_file_no_symlink(manifest_path)
     with man_fh:
         if st_man.st_size <= 0 or st_man.st_size > MAX_MANIFEST_BYTES:
@@ -2999,27 +3035,12 @@ def verify_bbpack_shards(
                 raise BbpackError(
                     f"Shard {sid!r} size mismatch: expected {shard['downloadBytes']}, got {st_shard.st_size}"
                 )
-            h_shard = hashlib.sha256()
-            hashed_bytes = 0
-            while True:
-                chunk = shard_fh.read(HASH_CHUNK_BYTES)
-                if not chunk:
-                    break
-                hashed_bytes += len(chunk)
-                if hashed_bytes > shard["downloadBytes"]:
-                    raise BbpackError(
-                        f"Shard {sid!r} size grew during verification (expected {shard['downloadBytes']})"
-                    )
-                h_shard.update(chunk)
-            if hashed_bytes != shard["downloadBytes"]:
-                raise BbpackError(
-                    f"Shard {sid!r} size mismatch: expected {shard['downloadBytes']}, got {hashed_bytes}"
-                )
-            actual_shard_sha = h_shard.hexdigest()
-            if actual_shard_sha != shard["sha256"]:
-                raise BbpackError(
-                    f"Shard {sid!r} SHA-256 mismatch: expected {shard['sha256']}, got {actual_shard_sha}"
-                )
+            _hash_open_file_exact(
+                shard_fh,
+                shard["downloadBytes"],
+                shard["sha256"],
+                err_prefix=f"Shard {sid!r}",
+            )
 
             shard_fh.seek(0)
             try:
@@ -3044,6 +3065,11 @@ def verify_bbpack_shards(
                 shard_unpacked_actual = 0
                 for info in infos:
                     rel = _check_zip_entry_safety(info, shard_seen)
+                    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                        raise BbpackError(
+                            f"Unsupported ZIP compression method {info.compress_type} for {rel!r} in shard {sid!r} "
+                            "(only ZIP_STORED=0 and ZIP_DEFLATED=8 are supported)"
+                        )
                     if rel in (MANIFEST_NAME, SIGNATURE_NAME):
                         raise BbpackError(
                             f"Reserved manifest/sig entry not allowed inside shard {sid!r}: {rel!r}"
@@ -3098,19 +3124,12 @@ def verify_bbpack_shards(
                 or st_after.st_ctime_ns != st_shard.st_ctime_ns
             ):
                 raise BbpackError(f"Shard {sid!r} modified concurrently during verification")
-            shard_fh.seek(0)
-            h_post = hashlib.sha256()
-            post_bytes = 0
-            while True:
-                chunk = shard_fh.read(HASH_CHUNK_BYTES)
-                if not chunk:
-                    break
-                post_bytes += len(chunk)
-                if post_bytes > shard["downloadBytes"]:
-                    raise BbpackError(f"Shard {sid!r} modified concurrently during verification")
-                h_post.update(chunk)
-            if post_bytes != shard["downloadBytes"] or h_post.hexdigest() != shard["sha256"]:
-                raise BbpackError(f"Shard {sid!r} modified concurrently during verification")
+            _hash_open_file_exact(
+                shard_fh,
+                shard["downloadBytes"],
+                shard["sha256"],
+                err_prefix=f"Shard {sid!r} modified concurrently during verification:",
+            )
 
     _check_case_insensitive_path_conflicts(global_files_map.keys(), "shards union")
     if total_bytes_read != manifest["totalUnpackedBytes"]:
@@ -3167,7 +3186,6 @@ def cmd_verify_shards(args: argparse.Namespace) -> int:
         signature_path=Path(args.signature) if args.signature else None,
         shards_dir=Path(args.shards_dir) if args.shards_dir else None,
         public_key_hex=args.public_key,
-        require_signature=bool(args.require_signature),
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0
@@ -3280,7 +3298,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--tail-max-bytes",
         type=int,
         default=DEFAULT_SHARD_TAIL_MAX_BYTES,
-        help="Maximum unpacked bytes for the final core_meta tail shard (default: 160 MiB)",
+        help="Maximum unpacked bytes for the core_meta metadata/small-model shard (default: 160 MiB)",
     )
     p_ps.add_argument(
         "--warmup-transient-bytes",
@@ -3300,8 +3318,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vs.add_argument("manifest", help="Path to <name>.shards.json manifest")
     p_vs.add_argument("--signature", help="Optional detached .shards.sig path (defaults to sibling .shards.sig)")
     p_vs.add_argument("--shards-dir", help="Optional directory containing .bbshard.zip files (defaults to manifest dir)")
-    p_vs.add_argument("--public-key", help="64-char lowercase hex Ed25519 public key")
-    p_vs.add_argument("--require-signature", action="store_true")
+    p_vs.add_argument("--public-key", required=True, help="64-char lowercase hex Ed25519 public key")
     p_vs.set_defaults(func=cmd_verify_shards)
 
     p_ins = sub.add_parser("inspect", help="Inspect .bbpack manifest JSON")
