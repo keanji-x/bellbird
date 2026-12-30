@@ -302,17 +302,57 @@ pub(crate) mod tests {
 
     fn q4_b(d: &[f32], r: usize, k: usize) -> Vec<u8> { CanonicalQ4G32::quantize_from_f32(d, r, k, 32).to_payload_bytes() }
     fn q8_b(d: &[f32], r: usize, k: usize) -> Vec<u8> { CanonicalQ8G32::quantize_from_f32(d, r, k, 32).to_payload_bytes() }
-    fn text_emb_b(dt: u16, d: &[f32], r: usize, k: usize) -> (u16, Vec<u8>) {
+    fn text_emb_b(dt: QuantDType, d: &[f32], r: usize, k: usize) -> (u16, u16, Vec<u8>) {
         match dt {
-            4 => (32, q4_b(d, r, k)),
-            3 => (32, q8_b(d, r, k)),
-            1 => (0, f16_b(d)),
-            _ => (0, f32_b(d)),
+            QuantDType::Q4_0G32 => (dt as u16, 32, q4_b(d, r, k)),
+            QuantDType::Q8_0G32 => (dt as u16, 32, q8_b(d, r, k)),
+            QuantDType::F16 => (dt as u16, 0, f16_b(d)),
+            _ => (dt as u16, 0, f32_b(d)),
         }
     }
     fn f16_b(d: &[f32]) -> Vec<u8> { d.iter().flat_map(|&v| f16_from_f32(v).to_le_bytes()).collect() }
     fn f32_b(d: &[f32]) -> Vec<u8> { d.iter().flat_map(|&v| v.to_le_bytes()).collect() }
     type ST<'a> = (&'a str, u16, u16, Vec<u64>, Vec<u8>);
+
+    struct SynthFixture<'a> {
+        arch: &'a str,
+        bad_vk: bool,
+        include_vk: bool,
+        fp: [u8; 16],
+        sp: [u32; 5],
+        text_dt: QuantDType,
+        mus_dt: u16,
+        mask_dt: u16,
+        capacity: usize,
+        frames: usize,
+        prompt_max: usize,
+        lyrics_max: usize,
+        text_budget: usize,
+        markov: Option<&'a [u8]>,
+        time_rows: usize,
+    }
+
+    impl Default for SynthFixture<'_> {
+        fn default() -> Self {
+            Self {
+                arch: ACE_ARCH,
+                bad_vk: false,
+                include_vk: true,
+                fp: [0xAB; 16],
+                sp: [256, 257, 258, 259, 260],
+                text_dt: QuantDType::Q8_0G32,
+                mus_dt: 1,
+                mask_dt: 0,
+                capacity: 8,
+                frames: 4,
+                prompt_max: 16,
+                lyrics_max: 16,
+                text_budget: 24,
+                markov: None,
+                time_rows: 16,
+            }
+        }
+    }
 
     pub(crate) fn open_synth_assets(path: &std::path::Path, capacity: usize, frames: usize, prompt_max: usize, lyrics_max: usize, text_budget: usize, fp: [u8; 16]) -> AceAssets {
         open_synth_assets_with_markov(path, capacity, frames, prompt_max, lyrics_max, text_budget, fp, None)
@@ -320,25 +360,34 @@ pub(crate) mod tests {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_synth_assets_with_markov(path: &std::path::Path, capacity: usize, frames: usize, prompt_max: usize, lyrics_max: usize, text_budget: usize, fp: [u8; 16], markov: Option<&[u8]>) -> AceAssets {
-        let time_rows = (frames / 5 + 2).max(16);
-        let (s, _) = write_synth_ex_with_time_rows(path, ACE_ARCH, false, true, fp, [256, 257, 258, 259, 260], 1, 0, capacity, frames, prompt_max, lyrics_max, text_budget, markov, time_rows);
+        let (s, _) = write_synth(
+            path,
+            &SynthFixture {
+                fp,
+                capacity,
+                frames,
+                prompt_max,
+                lyrics_max,
+                text_budget,
+                markov,
+                time_rows: (frames / 5 + 2).max(16),
+                ..SynthFixture::default()
+            },
+        );
         AceAssets::from_container_with_shapes(Arc::new(QttsContainer::open(&ModelSource::FilePath(path.to_string_lossy().into())).unwrap()), s, false).unwrap()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn write_synth_ex(path: &std::path::Path, arch: &str, bad_vk: bool, fp: [u8; 16], sp: [u32; 5], mus_dt: u16, mask_dt: u16, capacity: usize, frames: usize, prompt_max: usize, lyrics_max: usize, text_budget: usize, markov: Option<&[u8]>) -> (ExpectedShapes, Vec<u8>) {
-        write_synth_ex_with_time_rows(path, arch, bad_vk, true, fp, sp, mus_dt, mask_dt, capacity, frames, prompt_max, lyrics_max, text_budget, markov, 16)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn write_synth_ex_with_time_rows(path: &std::path::Path, arch: &str, bad_vk: bool, include_vk: bool, fp: [u8; 16], sp: [u32; 5], mus_dt: u16, mask_dt: u16, capacity: usize, frames: usize, prompt_max: usize, lyrics_max: usize, text_budget: usize, markov: Option<&[u8]>, time_rows: usize) -> (ExpectedShapes, Vec<u8>) {
-        write_synth_ex_with_text_dt(path, arch, bad_vk, include_vk, fp, sp, 3, mus_dt, mask_dt, capacity, frames, prompt_max, lyrics_max, text_budget, markov, time_rows)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn write_synth_ex_with_text_dt(path: &std::path::Path, arch: &str, bad_vk: bool, include_vk: bool, fp: [u8; 16], sp: [u32; 5], text_dt: u16, mus_dt: u16, mask_dt: u16, capacity: usize, frames: usize, prompt_max: usize, lyrics_max: usize, text_budget: usize, markov: Option<&[u8]>, time_rows: usize) -> (ExpectedShapes, Vec<u8>) {
-        let s = ExpectedShapes { text_rows: 268, lm_text_rows: 264, music_rows: 4, time_rows, silence_rows: 8, capacity };
-        let meta = serde_json::json!({"model_arch":arch,"model_id":"t","preset":"v1","sample_rate":48000,"frame_rate_hz":25.0,"model_config":{"eos":sp[0],"im_start":sp[1],"im_end":sp[2],"think_start":sp[3],"think_end":sp[4],"music_first":264,"music_count":4,"capacity":capacity,"frames":frames,"prompt_max":prompt_max,"lyrics_max":lyrics_max,"text_budget":text_budget}}).to_string().into_bytes();
+    fn write_synth(path: &std::path::Path, cfg: &SynthFixture<'_>) -> (ExpectedShapes, Vec<u8>) {
+        let s = ExpectedShapes {
+            text_rows: 268,
+            lm_text_rows: 264,
+            music_rows: 4,
+            time_rows: cfg.time_rows,
+            silence_rows: 8,
+            capacity: cfg.capacity,
+        };
+        let sp = cfg.sp;
+        let meta = serde_json::json!({"model_arch":cfg.arch,"model_id":"t","preset":"v1","sample_rate":48000,"frame_rate_hz":25.0,"model_config":{"eos":sp[0],"im_start":sp[1],"im_end":sp[2],"think_start":sp[3],"think_end":sp[4],"music_first":264,"music_count":4,"capacity":cfg.capacity,"frames":cfg.frames,"prompt_max":cfg.prompt_max,"lyrics_max":cfg.lyrics_max,"text_budget":cfg.text_budget}}).to_string().into_bytes();
         let tok = mini_tokenizer_json();
         let mut vocab = [256u32, 256, tok.len() as u32, 0].into_iter().chain(0..256).flat_map(u32::to_le_bytes).collect::<Vec<_>>();
         vocab.extend_from_slice(&tok);
@@ -347,30 +396,30 @@ pub(crate) mod tests {
         let mut sil = vec![0.0f32; s.silence_rows * LATENT_DIM];
         for r in 0..s.silence_rows { sil[r * LATENT_DIM..(r + 1) * LATENT_DIM].fill(r as f32); }
         let mut vk = vec![0u8; 256];
-        vk[..8].copy_from_slice(if bad_vk { b"BADMAGIC" } else { VK_DECODER_MAGIC });
-        let mus_bytes = if mus_dt == 1 { f16_b(&lm_mus) } else { f32_b(&lm_mus) };
-        let mask_bytes = if mask_dt == 0 { f32_b(&vec![0.0; 2 * DIT_HIDDEN_DIM]) } else { f16_b(&vec![0.0; 2 * DIT_HIDDEN_DIM]) };
-        let (p_gs, p_bytes) = text_emb_b(text_dt, &p_emb, s.text_rows, TEXT_DIM);
-        let (l_gs, l_bytes) = text_emb_b(text_dt, &vec![0.5; s.text_rows * TEXT_DIM], s.text_rows, TEXT_DIM);
-        let (lm_gs, lm_bytes) = text_emb_b(text_dt, &lm_txt, s.lm_text_rows, LM_WIDTH);
+        vk[..8].copy_from_slice(if cfg.bad_vk { b"BADMAGIC" } else { VK_DECODER_MAGIC });
+        let mus_bytes = if cfg.mus_dt == 1 { f16_b(&lm_mus) } else { f32_b(&lm_mus) };
+        let mask_bytes = if cfg.mask_dt == 0 { f32_b(&vec![0.0; 2 * DIT_HIDDEN_DIM]) } else { f16_b(&vec![0.0; 2 * DIT_HIDDEN_DIM]) };
+        let (p_dt, p_gs, p_bytes) = text_emb_b(cfg.text_dt, &p_emb, s.text_rows, TEXT_DIM);
+        let (l_dt, l_gs, l_bytes) = text_emb_b(cfg.text_dt, &vec![0.5; s.text_rows * TEXT_DIM], s.text_rows, TEXT_DIM);
+        let (lm_dt, lm_gs, lm_bytes) = text_emb_b(cfg.text_dt, &lm_txt, s.lm_text_rows, LM_WIDTH);
         let mut tensors: Vec<ST<'_>> = vec![
-            ("ace.prompt.embed_tokens", text_dt, p_gs, vec![s.text_rows as u64, TEXT_DIM as u64], p_bytes),
-            ("ace.lyrics.embed_tokens", text_dt, l_gs, vec![s.text_rows as u64, TEXT_DIM as u64], l_bytes),
-            ("ace.lm.text_embed_tokens", text_dt, lm_gs, vec![s.lm_text_rows as u64, LM_WIDTH as u64], lm_bytes),
-            ("ace.lm.music_embed_tokens", mus_dt, 0, vec![s.music_rows as u64, LM_WIDTH as u64], mus_bytes),
+            ("ace.prompt.embed_tokens", p_dt, p_gs, vec![s.text_rows as u64, TEXT_DIM as u64], p_bytes),
+            ("ace.lyrics.embed_tokens", l_dt, l_gs, vec![s.text_rows as u64, TEXT_DIM as u64], l_bytes),
+            ("ace.lm.text_embed_tokens", lm_dt, lm_gs, vec![s.lm_text_rows as u64, LM_WIDTH as u64], lm_bytes),
+            ("ace.lm.music_embed_tokens", cfg.mus_dt, 0, vec![s.music_rows as u64, LM_WIDTH as u64], mus_bytes),
             ("ace.lm.norm.weight", 0, 0, vec![LM_WIDTH as u64], f32_b(&vec![0.0; LM_WIDTH])),
             ("ace.lm.loop_initial", 1, 0, vec![s.capacity as u64, LM_WIDTH as u64], f16_b(&vec![1.0; s.capacity * LM_WIDTH])),
             ("ace.lm.loop_decay", 0, 0, vec![LM_WIDTH as u64], f32_b(&vec![0.9; LM_WIDTH])),
             ("ace.dit.music_token_embed", 1, 0, vec![s.music_rows as u64, MUSIC_EMB_DIM as u64], f16_b(&vec![0.25; s.music_rows * MUSIC_EMB_DIM])),
-            ("ace.dit.mask_embed", mask_dt, 0, vec![2, DIT_HIDDEN_DIM as u64], mask_bytes),
+            ("ace.dit.mask_embed", cfg.mask_dt, 0, vec![2, DIT_HIDDEN_DIM as u64], mask_bytes),
             ("ace.dit.time_embed", 1, 0, vec![s.time_rows as u64, DIT_HIDDEN_DIM as u64], f16_b(&vec![0.5; s.time_rows * DIT_HIDDEN_DIM])),
             ("ace.dit.null_token", 0, 0, vec![DIT_HIDDEN_DIM as u64], f32_b(&vec![0.1; DIT_HIDDEN_DIM])),
             ("ace.dit.silence_latents", 0, 0, vec![s.silence_rows as u64, LATENT_DIM as u64], f32_b(&sil)),
         ];
-        if include_vk {
+        if cfg.include_vk {
             tensors.push(("ace.decoder.vk_blob", 1, 0, vec![(vk.len() / 2) as u64], vk.clone()));
         }
-        if let Some(mb) = markov {
+        if let Some(mb) = cfg.markov {
             tensors.push(("ace.dspark.markov_blob", 1, 0, vec![(mb.len() / 2) as u64], mb.to_vec()));
         }
         let a64 = |v: u64| v.div_ceil(64) * 64;
@@ -385,7 +434,7 @@ pub(crate) mod tests {
             rel.push((d_off as usize, p.as_slice())); d_off = a64(d_off + p.len() as u64);
         }
         let mut buf = vec![0u8; d_off as usize];
-        buf[..8].copy_from_slice(QTTS_MAGIC); buf[8..12].copy_from_slice(&QTTS_VERSION.to_le_bytes()); buf[16..32].copy_from_slice(&fp);
+        buf[..8].copy_from_slice(QTTS_MAGIC); buf[8..12].copy_from_slice(&QTTS_VERSION.to_le_bytes()); buf[16..32].copy_from_slice(&cfg.fp);
         for (o, v) in [(32, meta_off), (40, meta.len() as u64), (48, vocab_off), (56, vocab.len() as u64), (80, idx_off), (88, idx.len() as u64)] { buf[o..o + 8].copy_from_slice(&v.to_le_bytes()); }
         buf[96..100].copy_from_slice(&(tensors.len() as u32).to_le_bytes());
         buf[meta_off as usize..meta_off as usize + meta.len()].copy_from_slice(&meta);
@@ -403,15 +452,15 @@ pub(crate) mod tests {
         let tmp = crate::TempTestDir::new("assets");
         let open = |p: &std::path::Path| Arc::new(QttsContainer::open(&ModelSource::FilePath(p.to_string_lossy().into())).unwrap());
         let ok_p = tmp.0.join("ok.qtts");
-        let (s, vk) = write_synth_ex(&ok_p, ACE_ARCH, false, [0xAB; 16], [256, 257, 258, 259, 260], 1, 0, 8, 4, 16, 16, 24, None);
+        let (s, vk) = write_synth(&ok_p, &SynthFixture::default());
         let a = AceAssets::from_container_with_shapes(open(&ok_p), s, false).unwrap();
         assert!(a.dspark_markov().is_none());
         let good_m = [crate::dspark::MARKOV_MAGIC.as_slice(), &4u32.to_le_bytes(), &2u32.to_le_bytes(), &[0u8; 32]].concat();
         let mk_p = tmp.0.join("mk.qtts");
-        let (sm, _) = write_synth_ex(&mk_p, ACE_ARCH, false, [0xAB; 16], [256, 257, 258, 259, 260], 1, 0, 8, 4, 16, 16, 24, Some(&good_m));
+        let (sm, _) = write_synth(&mk_p, &SynthFixture { markov: Some(&good_m), ..SynthFixture::default() });
         assert_eq!(AceAssets::from_container_with_shapes(open(&mk_p), sm, false).unwrap().dspark_markov().unwrap().vocab(), 4);
         let bad_mk_p = tmp.0.join("bad_mk.qtts");
-        let (sb, _) = write_synth_ex(&bad_mk_p, ACE_ARCH, false, [0xAB; 16], [256, 257, 258, 259, 260], 1, 0, 8, 4, 16, 16, 24, Some(&good_m[..good_m.len() - 2]));
+        let (sb, _) = write_synth(&bad_mk_p, &SynthFixture { markov: Some(&good_m[..good_m.len() - 2]), ..SynthFixture::default() });
         assert!(AceAssets::from_container_with_shapes(open(&bad_mk_p), sb, false).is_err());
         assert_eq!((a.model_fp(), a.vk_decoder_blob().unwrap()), ([0xAB; 16], vk.as_slice()));
         let pe = a.embed_prompt(&[65], 3).unwrap();
@@ -421,29 +470,29 @@ pub(crate) mod tests {
         let (eos, im_end) = a.eos_embeddings().unwrap();
         assert!((eos[0] - 2.0).abs() < 0.05 && (im_end[0] + 3.0).abs() < 0.05);
 
-        for (tag, arch, bad_vk, sp, mus_dt, mask_dt) in [
-            ("arch", "voxcpm15", false, [256, 257, 258, 259, 260], 1, 0),
-            ("vk", ACE_ARCH, true, [256, 257, 258, 259, 260], 1, 0),
-            ("mus_dt", ACE_ARCH, false, [256, 257, 258, 259, 260], 0, 0),
-            ("mask_dt", ACE_ARCH, false, [256, 257, 258, 259, 260], 1, 1),
-            ("dup_sp", ACE_ARCH, false, [256, 256, 258, 259, 260], 1, 0),
-            ("vocab_col", ACE_ARCH, false, [65, 257, 258, 259, 260], 1, 0),
+        for (tag, cfg) in [
+            ("arch", SynthFixture { arch: "voxcpm15", ..SynthFixture::default() }),
+            ("vk", SynthFixture { bad_vk: true, ..SynthFixture::default() }),
+            ("mus_dt", SynthFixture { mus_dt: 0, ..SynthFixture::default() }),
+            ("mask_dt", SynthFixture { mask_dt: 1, ..SynthFixture::default() }),
+            ("dup_sp", SynthFixture { sp: [256, 256, 258, 259, 260], ..SynthFixture::default() }),
+            ("vocab_col", SynthFixture { sp: [65, 257, 258, 259, 260], ..SynthFixture::default() }),
         ] {
             let p = tmp.0.join(format!("{tag}.qtts"));
-            let (sx, _) = write_synth_ex(&p, arch, bad_vk, [0xAB; 16], sp, mus_dt, mask_dt, 8, 4, 16, 16, 24, None);
+            let (sx, _) = write_synth(&p, &cfg);
             assert!(AceAssets::from_container_with_shapes(open(&p), sx, false).is_err(), "{tag}");
         }
 
         // Future slim NPU-only .qtts without ace.decoder.vk_blob opens cleanly.
         let no_vk_p = tmp.0.join("no_vk.qtts");
-        let (sn, _) = write_synth_ex_with_time_rows(&no_vk_p, ACE_ARCH, false, false, [0xCD; 16], [256, 257, 258, 259, 260], 1, 0, 8, 4, 16, 16, 24, None, 16);
+        let (sn, _) = write_synth(&no_vk_p, &SynthFixture { include_vk: false, fp: [0xCD; 16], ..SynthFixture::default() });
         let a_no_vk = AceAssets::from_container_with_shapes(open(&no_vk_p), sn, false).unwrap();
         assert!(!a_no_vk.has_vk_decoder_blob());
         assert!(a_no_vk.vk_decoder_blob().is_err());
 
         // Q4_0_G32 text embeddings open cleanly alongside legacy Q8_0_G32 and decode accurately.
         let q4_p = tmp.0.join("q4_vocab.qtts");
-        let (sq4, _) = write_synth_ex_with_text_dt(&q4_p, ACE_ARCH, false, false, [0xEF; 16], [256, 257, 258, 259, 260], 4, 1, 0, 8, 4, 16, 16, 24, None, 16);
+        let (sq4, _) = write_synth(&q4_p, &SynthFixture { include_vk: false, fp: [0xEF; 16], text_dt: QuantDType::Q4_0G32, ..SynthFixture::default() });
         let a_q4 = AceAssets::from_container_with_shapes(open(&q4_p), sq4, false).unwrap();
         let pe4 = a_q4.embed_prompt(&[65], 3).unwrap();
         assert!((pe4[0] - 1.5).abs() < 0.05 && pe4[TEXT_DIM..].iter().all(|&v| v == 0.0));
@@ -456,7 +505,7 @@ pub(crate) mod tests {
 
         // Unsupported F32 text embedding dtype is rejected fail-closed.
         let f32_p = tmp.0.join("bad_text_f32.qtts");
-        let (sf32, _) = write_synth_ex_with_text_dt(&f32_p, ACE_ARCH, false, false, [0x11; 16], [256, 257, 258, 259, 260], 0, 1, 0, 8, 4, 16, 16, 24, None, 16);
+        let (sf32, _) = write_synth(&f32_p, &SynthFixture { include_vk: false, fp: [0x11; 16], text_dt: QuantDType::F32, ..SynthFixture::default() });
         assert!(AceAssets::from_container_with_shapes(open(&f32_p), sf32, false).is_err());
     }
 }

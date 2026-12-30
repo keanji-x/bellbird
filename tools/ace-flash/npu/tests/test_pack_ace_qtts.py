@@ -160,7 +160,7 @@ def test_build_ace_qtts_embed_quant_q4_and_q8_parity(tmp_path: Path):
         _build_minimal(tmp_path, "bad_quant.qtts", None, embed_quant="q2")
 
 
-def test_quantize_q4_0_g32_chunked_matches_canonical_and_rejects_bad():
+def test_quantize_q4_0_g32_chunked_matches_canonical_and_rejects_bad(monkeypatch: pytest.MonkeyPatch):
     rng = np.random.default_rng(123)
     arr = rng.normal(scale=1.2, size=(13, 64)).astype(np.float32)
     arr[0, :32] = 0.0  # zero-scale group edge case
@@ -193,17 +193,10 @@ def test_quantize_q4_0_g32_chunked_matches_canonical_and_rejects_bad():
         tensor_type = 0
         data = np.zeros((2, 32), dtype=np.float32)
 
-    orig_dequant = getattr(paq.gguf, "dequantize", None)
-    paq.gguf.dequantize = lambda data, _tt: data
-    try:
-        for fn in (paq._quantize_q4_0_g32_chunked, paq._quantize_q8_0_g32_chunked):
-            with pytest.raises(ValueError, match="decoded slice"):
-                fn(_MismatchDecodedTensor(), (2, 64), "bad_decoded", row_chunk=2)
-    finally:
-        if orig_dequant is None:
-            delattr(paq.gguf, "dequantize")
-        else:
-            paq.gguf.dequantize = orig_dequant
+    monkeypatch.setattr(paq.gguf, "dequantize", lambda data, _tt: data, raising=False)
+    for fn in (paq._quantize_q4_0_g32_chunked, paq._quantize_q8_0_g32_chunked):
+        with pytest.raises(ValueError, match="decoded slice"):
+            fn(_MismatchDecodedTensor(), (2, 64), "bad_decoded", row_chunk=2)
 
 
 def test_pack_ace_gguf_to_qtts_dispatches_embed_quant_q4(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
