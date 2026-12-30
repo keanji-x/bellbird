@@ -67,18 +67,19 @@ MAX_ENTRY_BYTES = 6 * 1024 * 1024 * 1024
 # Keep parity with Android `BbpackInstaller.kt` (`MAX_TOTAL_BYTES = 12 GiB`).
 MAX_TOTAL_BYTES = 12 * 1024 * 1024 * 1024
 ZIP_FIXED_DATE_TIME = (2026, 1, 1, 0, 0, 0)
+SHARD_FIXED_DATE_TIME = (1980, 1, 1, 0, 0, 0)
 HASH_CHUNK_BYTES = 1024 * 1024
 
-SAFE_PACK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-SAFE_SHARD_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-SAFE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-SAFE_ARCH_RE = re.compile(r"^[a-z0-9_]{1,24}$")
-SAFE_BACKEND_RE = re.compile(r"^[a-z0-9_]{1,23}$")
-SAFE_BASENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-MODEL_FP_HEX_RE = re.compile(r"^[0-9a-f]{32}$")
-ED25519_PUBKEY_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-ED25519_SIG_HEX_RE = re.compile(r"^[0-9a-f]{128}$")
+SAFE_PACK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
+SAFE_SHARD_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
+SAFE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")
+SAFE_ARCH_RE = re.compile(r"^[a-z0-9_]{1,24}\Z")
+SAFE_BACKEND_RE = re.compile(r"^[a-z0-9_]{1,23}\Z")
+SAFE_BASENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
+MODEL_FP_HEX_RE = re.compile(r"^[0-9a-f]{32}\Z")
+ED25519_PUBKEY_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
+ED25519_SIG_HEX_RE = re.compile(r"^[0-9a-f]{128}\Z")
 
 REQUIRED_MANIFEST_KEYS = {
     "packSchemaVersion",
@@ -267,13 +268,62 @@ def _strict_parse_manifest_bytes(raw: bytes) -> dict[str, Any]:
     return parsed
 
 
-def _validate_common_pack_metadata(manifest: Mapping[str, Any]) -> dict[str, Any]:
+def _open_regular_file_no_symlink(
+    path: Path, *, boundary: Path | None = None
+) -> tuple[Any, os.stat_result]:
+    """Safely open a regular non-symlink file once (O_NOFOLLOW) to prevent TOCTOU races."""
+    _assert_no_symlink_ancestors(path.parent, boundary=boundary)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise BbpackError(f"Cannot safely open regular file {path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BbpackError(f"Expected regular file: {path}")
+        return os.fdopen(fd, "rb"), st
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _check_case_insensitive_path_conflicts(paths: Any, context: str) -> None:
+    """Reject ASCII case-insensitive duplicate paths and file/directory prefix conflicts (APFS parity)."""
+    seen_lower: dict[str, str] = {}
+    lower_set: set[str] = set()
+    for rel in paths:
+        low = rel.lower()
+        prev = seen_lower.get(low)
+        if prev is not None:
+            raise BbpackError(
+                f"Case-insensitive path collision in {context}: {prev!r} vs {rel!r}"
+            )
+        seen_lower[low] = rel
+        lower_set.add(low)
+    dir_prefixes = {
+        "/".join(parts[:i])
+        for low in lower_set
+        for parts in (low.split("/"),)
+        for i in range(1, len(parts))
+    }
+    if conflicts := sorted(lower_set & dir_prefixes):
+        raise BbpackError(
+            f"Case-insensitive file/directory prefix conflict in {context}: {[seen_lower[c] for c in conflicts]}"
+        )
+
+
+def _validate_common_pack_metadata(
+    manifest: Mapping[str, Any], *, strict_pack_version: bool = False
+) -> dict[str, Any]:
     pack_id = _is_safe_pack_id(manifest["packId"])
     model_id = _is_safe_slug(manifest["modelId"], "modelId")
 
     pack_version = manifest["packVersion"]
     if not isinstance(pack_version, str) or not pack_version.strip() or len(pack_version) > 64:
         raise BbpackError(f"Invalid packVersion: {pack_version!r}")
+    if strict_pack_version:
+        _is_safe_basename(pack_version, "packVersion")
 
     target_arch = manifest["targetArch"]
     if not isinstance(target_arch, str) or not SAFE_ARCH_RE.match(target_arch):
@@ -401,7 +451,7 @@ def validate_shard_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
     if type(fmt_ver) is not int or fmt_ver != SHARD_FORMAT_VERSION:
         raise BbpackError(f"Unsupported shard manifest formatVersion: {fmt_ver!r}")
 
-    common = _validate_common_pack_metadata(manifest)
+    common = _validate_common_pack_metadata(manifest, strict_pack_version=True)
     max_zip_entries = (
         MAX_COREML_ZIP_ENTRIES if common["accelBackend"] == "coreml" else MAX_ZIP_ENTRIES
     )
@@ -413,7 +463,7 @@ def validate_shard_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
         )
 
     seen_ids: set[str] = set()
-    seen_files: set[str] = set()
+    seen_files_lower: set[str] = set()
     shards: list[dict[str, Any]] = []
     sum_download = 0
     sum_unpacked = 0
@@ -440,9 +490,10 @@ def validate_shard_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
             raise BbpackError(
                 f"Shard fileName must end with {SHARD_FILE_SUFFIX!r}: {fname!r}"
             )
-        if fname in seen_files:
+        fname_low = fname.lower()
+        if fname_low in seen_files_lower:
             raise BbpackError(f"Duplicate shard fileName: {fname!r}")
-        seen_files.add(fname)
+        seen_files_lower.add(fname_low)
 
         sha = item["sha256"]
         if not isinstance(sha, str) or not SHA256_HEX_RE.match(sha):
@@ -505,6 +556,10 @@ def validate_shard_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
     warmup_bytes = manifest["warmupTransientBytes"]
     if type(warmup_bytes) is not int or warmup_bytes < 0 or warmup_bytes > MAX_ENTRY_BYTES:
         raise BbpackError(f"Invalid warmupTransientBytes: {warmup_bytes!r}")
+    if common["accelBackend"] == "coreml" and warmup_bytes < DEFAULT_WARMUP_TRANSIENT_BYTES:
+        raise BbpackError(
+            f"CoreML shard manifest warmupTransientBytes ({warmup_bytes}) must be >= {DEFAULT_WARMUP_TRANSIENT_BYTES}"
+        )
 
     return {
         "formatVersion": fmt_ver,
@@ -616,8 +671,8 @@ _ACE_MAX_TENSOR_LEN = 16 * 1024 * 1024
 _ACE_TEXT_DIM = 1024
 _ACE_DIT_HIDDEN_DIM = 2048
 _ACE_MAX_DIT_STEPS = 64
-_COREML_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_COREML_SHARD_RE = re.compile(r"^([A-Za-z0-9._-]+)_([a-z])\.mlmodelc$")
+_COREML_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_COREML_SHARD_RE = re.compile(r"^([A-Za-z0-9._-]+)_([a-z])\.mlmodelc\Z")
 _INT64_MIN = -(1 << 63)
 _INT64_MAX = (1 << 63) - 1
 _MAX_BUNDLE_JSON_DEPTH = 16
@@ -1094,9 +1149,7 @@ def _validate_coreml_bundle_manifest(
 
     # Classify all `accel/coreml/` entries and enforce per-.mlmodelc depth & entry-count bounds.
     prefix = "accel/coreml/"
-    dir_prefixes = {"/".join(parts[:i]) for rel in files_map for parts in (rel.split("/"),) for i in range(1, len(parts))}
-    if conflicts := sorted(set(files_map) & dir_prefixes):
-        raise BbpackError(f"CoreML archive file/directory prefix conflict: {conflicts}")
+    _check_case_insensitive_path_conflicts(files_map.keys(), "CoreML archive")
     has_cpu_stages = f"{prefix}{COREML_CPU_STAGES_FILENAME}" in files_map
 
     dspark = ace_bundle.get("dspark")
@@ -1818,29 +1871,107 @@ def _write_zip_entry_from_file(
     src: Path,
     compress_type: int,
     use_zf_compresslevel: bool = False,
+    *,
+    date_time: tuple[int, int, int, int, int, int] = ZIP_FIXED_DATE_TIME,
+    expected_sha256: str | None = None,
+    expected_size: int | None = None,
 ) -> None:
-    _assert_regular_file_no_symlink(src)
+    fin, _ = _open_regular_file_no_symlink(src)
     if use_zf_compresslevel:
         # Passing `str` to `ZipFile.open(..., "w")` uses the public `ZipFile.compression` and
         # `ZipFile.compresslevel` settings with a deterministic (1980, 1, 1) epoch timestamp.
         open_target: str | zipfile.ZipInfo = arc_path
     else:
-        info = zipfile.ZipInfo(filename=arc_path, date_time=ZIP_FIXED_DATE_TIME)
+        info = zipfile.ZipInfo(filename=arc_path, date_time=date_time)
         info.compress_type = compress_type
         info.external_attr = (stat.S_IFREG | 0o644) << 16
         open_target = info
-    with src.open("rb") as fin, zf.open(open_target, mode="w", force_zip64=True) as fout:
-        shutil.copyfileobj(fin, fout, length=HASH_CHUNK_BYTES)
+    h = hashlib.sha256() if expected_sha256 is not None else None
+    written = 0
+    with fin, zf.open(open_target, mode="w", force_zip64=True) as fout:
+        while True:
+            chunk = fin.read(HASH_CHUNK_BYTES)
+            if not chunk:
+                break
+            fout.write(chunk)
+            written += len(chunk)
+            if h is not None:
+                h.update(chunk)
     if use_zf_compresslevel:
         zf.getinfo(arc_path).external_attr = (stat.S_IFREG | 0o644) << 16
+    if expected_size is not None and written != expected_size:
+        raise BbpackError(
+            f"Source file changed while packing {arc_path!r}: expected {expected_size} bytes, wrote {written}"
+        )
+    if h is not None and h.hexdigest() != expected_sha256:
+        raise BbpackError(
+            f"Source file digest changed while packing {arc_path!r}: expected {expected_sha256}, wrote {h.hexdigest()}"
+        )
 
 
-def _write_zip_entry_from_bytes(zf: zipfile.ZipFile, arc_path: str, data: bytes, compress_type: int) -> None:
-    info = zipfile.ZipInfo(filename=arc_path, date_time=ZIP_FIXED_DATE_TIME)
+def _write_zip_entry_from_bytes(
+    zf: zipfile.ZipFile,
+    arc_path: str,
+    data: bytes,
+    compress_type: int,
+    *,
+    date_time: tuple[int, int, int, int, int, int] = ZIP_FIXED_DATE_TIME,
+) -> None:
+    info = zipfile.ZipInfo(filename=arc_path, date_time=date_time)
     info.compress_type = compress_type
     info.external_attr = (stat.S_IFREG | 0o644) << 16
     with zf.open(info, mode="w") as fout:
         fout.write(data)
+
+
+def _write_zip_archive_atomic(
+    out_path: Path,
+    entries: list[tuple[str, Path, int, bool]],
+    *,
+    compresslevel: int | None,
+    date_time: tuple[int, int, int, int, int, int] = ZIP_FIXED_DATE_TIME,
+    pre_entries: list[tuple[str, bytes, int]] | None = None,
+    mode: int | None = None,
+    expected_hashes: Mapping[str, str] | None = None,
+    expected_sizes: Mapping[str, int] | None = None,
+) -> None:
+    """Atomically write a ZIP archive (shared by `cmd_pack` and `cmd_pack_shards`)."""
+    if out_path.is_symlink():
+        raise BbpackError(f"Refusing to write to symlink {out_path}")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _assert_no_symlink_ancestors(out_path.parent)
+    fd, tmp_name = tempfile.mkstemp(prefix=".bbpack_out_", suffix=".tmp", dir=out_path.parent)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        if mode is not None:
+            os.chmod(tmp_path, mode)
+        with zipfile.ZipFile(
+            tmp_path,
+            mode="w",
+            compression=zipfile.ZIP_DEFLATED,
+            allowZip64=True,
+            compresslevel=compresslevel,
+        ) as zf:
+            for arc_path, data, ctype in pre_entries or ():
+                _write_zip_entry_from_bytes(zf, arc_path, data, ctype, date_time=date_time)
+            for arc_path, src, compress_type, use_zf_level in entries:
+                _write_zip_entry_from_file(
+                    zf,
+                    arc_path,
+                    src,
+                    compress_type,
+                    use_zf_level,
+                    date_time=date_time,
+                    expected_sha256=(expected_hashes.get(arc_path) if expected_hashes else None),
+                    expected_size=(expected_sizes.get(arc_path) if expected_sizes else None),
+                )
+        with tmp_path.open("rb") as f:
+            os.fsync(f.fileno())
+        os.replace(tmp_path, out_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def cmd_keygen(args: argparse.Namespace) -> int:
@@ -1911,7 +2042,13 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
-def _collect_and_validate_pack_inputs(args: argparse.Namespace) -> dict[str, Any]:
+def _collect_and_validate_pack_inputs(
+    args: argparse.Namespace,
+    *,
+    strict_pack_version: bool = False,
+    require_signing: bool = False,
+    enforce_case_insensitive: bool = False,
+) -> dict[str, Any]:
     qnn_sdk_version = getattr(args, "qnn_sdk_version", "") or ""
     if len(qnn_sdk_version) > 64:
         raise BbpackError(f"Invalid qnnSdkVersion: {qnn_sdk_version!r}")
@@ -1929,7 +2066,8 @@ def _collect_and_validate_pack_inputs(args: argparse.Namespace) -> dict[str, Any
             "minAppVersionCode": int(args.min_app_version_code),
             "modelFile": model_file,
             "modelFp": model_fp,
-        }
+        },
+        strict_pack_version=strict_pack_version,
     )
     accel_backend = common["accelBackend"]
 
@@ -1999,6 +2137,9 @@ def _collect_and_validate_pack_inputs(args: argparse.Namespace) -> dict[str, Any
                     _validate_cpu_stages_meta_bytes(raw_meta, model_fp, arc_path)
         files_map[arc_path] = _sha256_file(src)
 
+    if enforce_case_insensitive or accel_backend == "coreml":
+        _check_case_insensitive_path_conflicts(files_map.keys(), "pack inputs")
+
     manifest = validate_manifest(
         {
             "packSchemaVersion": PACK_SCHEMA_VERSION,
@@ -2023,6 +2164,10 @@ def _collect_and_validate_pack_inputs(args: argparse.Namespace) -> dict[str, Any
 
     signing_key_arg = args.signing_key or os.environ.get("BELLBIRD_BBPACK_SIGNING_KEY")
     has_accel = accel_backend != "none" or any(p.startswith("accel/") for p in files_map)
+    if require_signing and not signing_key_arg:
+        raise BbpackError(
+            "Signed logical shards require --signing-key or BELLBIRD_BBPACK_SIGNING_KEY"
+        )
     if has_accel and not signing_key_arg and not bool(getattr(args, "allow_unsigned_accel", False)):
         raise BbpackError(
             "Accelerated .bbpack requires --signing-key or BELLBIRD_BBPACK_SIGNING_KEY "
@@ -2046,6 +2191,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
     manifest = prepared["manifest"]
     entries = prepared["entries"]
     files_map = prepared["files_map"]
+    file_sizes = prepared["file_sizes"]
     signing_key_arg = prepared["signing_key_arg"]
     compress_qtts = prepared["compress_qtts"]
 
@@ -2066,34 +2212,22 @@ def cmd_pack(args: argparse.Namespace) -> int:
             f"Archive entry count ({total_archive_entries}) exceeds limit ({max_zip_entries})"
         )
 
-    out_path = Path(args.output)
-    if out_path.is_symlink():
-        raise BbpackError(f"Refusing to write to symlink {out_path}")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    _assert_no_symlink_ancestors(out_path.parent)
+    pre_entries: list[tuple[str, bytes, int]] = [
+        (MANIFEST_NAME, manifest_bytes, zipfile.ZIP_DEFLATED)
+    ]
+    if sig_bytes is not None:
+        pre_entries.append((SIGNATURE_NAME, sig_bytes, zipfile.ZIP_DEFLATED))
 
-    fd, tmp_name = tempfile.mkstemp(prefix=".bbpack_out_", suffix=".tmp", dir=out_path.parent)
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        with zipfile.ZipFile(
-            tmp_path,
-            mode="w",
-            compression=zipfile.ZIP_DEFLATED,
-            allowZip64=True,
-            compresslevel=(1 if compress_qtts else None),
-        ) as zf:
-            _write_zip_entry_from_bytes(zf, MANIFEST_NAME, manifest_bytes, zipfile.ZIP_DEFLATED)
-            if sig_bytes is not None:
-                _write_zip_entry_from_bytes(zf, SIGNATURE_NAME, sig_bytes, zipfile.ZIP_DEFLATED)
-            for arc_path, src, compress_type, use_zf_level in entries:
-                _write_zip_entry_from_file(zf, arc_path, src, compress_type, use_zf_level)
-        with tmp_path.open("rb") as f:
-            os.fsync(f.fileno())
-        os.replace(tmp_path, out_path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    out_path = Path(args.output)
+    _write_zip_archive_atomic(
+        out_path,
+        entries,
+        compresslevel=(1 if compress_qtts else None),
+        date_time=ZIP_FIXED_DATE_TIME,
+        pre_entries=pre_entries,
+        expected_hashes=files_map,
+        expected_sizes=file_sizes,
+    )
 
     summary = {
         "ok": True,
@@ -2265,31 +2399,38 @@ def _plan_logical_shards(
             regular_bins.append((label, pb, idx, pe))
         tail_entries = kept
 
-    # Sort all non-tail shards descending by primary size key, then keep `core_meta` strictly last.
-    regular_bins.sort(key=lambda b: (-b[1], b[0], b[2]))
-    ordered_raw: list[tuple[str, list[tuple[str, Path, int, bool]]]] = [
-        (b[0], sorted(b[3], key=lambda e: e[0])) for b in regular_bins
-    ]
+    # Return unnumbered `(base_family, is_multi_bin, is_tail, sorted_entries)` groups;
+    # `cmd_pack_shards` builds each shard ZIP in a staging dir, measures actual `downloadBytes`,
+    # sorts non-tail shards strictly descending by `downloadBytes` (provably minimal peak), and
+    # then assigns deterministic `01_..NN_` IDs and `_a/_b` family suffixes.
+    raw_groups: list[tuple[str, bool, bool, list[tuple[str, Path, int, bool]]]] = []
+    label_counts: dict[str, int] = {}
+    for label, _, _, b_entries in regular_bins:
+        base_fam = label.rsplit("_", 1)[0] if re.search(r"_[a-z]{1,2}\Z", label) and any(
+            other[0].startswith(label.rsplit("_", 1)[0] + "_") and other[0] != label
+            for other in regular_bins
+        ) else label
+        label_counts[base_fam] = label_counts.get(base_fam, 0) + 1
+    for label, _, _, b_entries in regular_bins:
+        base_fam = label.rsplit("_", 1)[0] if re.search(r"_[a-z]{1,2}\Z", label) and label_counts.get(label.rsplit("_", 1)[0], 0) > 1 else label
+        raw_groups.append((base_fam, label_counts.get(base_fam, 0) > 1, False, sorted(b_entries, key=lambda e: e[0])))
     if tail_entries:
-        ordered_raw.append(("core_meta", sorted(tail_entries, key=lambda e: e[0])))
+        raw_groups.append(("core_meta", False, True, sorted(tail_entries, key=lambda e: e[0])))
 
-    if len(ordered_raw) > MAX_SHARDS_COUNT:
+    if len(raw_groups) > MAX_SHARDS_COUNT:
         raise BbpackError(
-            f"Planned shard count ({len(ordered_raw)}) exceeds MAX_SHARDS_COUNT ({MAX_SHARDS_COUNT})"
+            f"Planned shard count ({len(raw_groups)}) exceeds MAX_SHARDS_COUNT ({MAX_SHARDS_COUNT})"
         )
-
-    width = 2 if len(ordered_raw) < 100 else 3
-    planned: list[tuple[str, list[tuple[str, Path, int, bool]]]] = []
-    for idx, (label, shard_entries) in enumerate(ordered_raw, start=1):
-        sid = f"{idx:0{width}d}_{_slugify_shard_label(label)}"
-        if not SAFE_SHARD_ID_RE.match(sid):
-            raise BbpackError(f"Generated unsafe shard id: {sid!r}")
-        planned.append((sid, shard_entries))
-    return planned
+    return raw_groups
 
 
 def cmd_pack_shards(args: argparse.Namespace) -> int:
-    prepared = _collect_and_validate_pack_inputs(args)
+    prepared = _collect_and_validate_pack_inputs(
+        args,
+        strict_pack_version=True,
+        require_signing=True,
+        enforce_case_insensitive=True,
+    )
     common = prepared["common"]
     entries = prepared["entries"]
     files_map = prepared["files_map"]
@@ -2308,6 +2449,10 @@ def cmd_pack_shards(args: argparse.Namespace) -> int:
     warmup_transient_bytes = int(args.warmup_transient_bytes)
     if warmup_transient_bytes < 0 or warmup_transient_bytes > MAX_ENTRY_BYTES:
         raise BbpackError(f"Invalid --warmup-transient-bytes: {warmup_transient_bytes}")
+    if common["accelBackend"] == "coreml" and warmup_transient_bytes < DEFAULT_WARMUP_TRANSIENT_BYTES:
+        raise BbpackError(
+            f"CoreML --warmup-transient-bytes ({warmup_transient_bytes}) must be >= {DEFAULT_WARMUP_TRANSIENT_BYTES}"
+        )
     max_shard_bytes = int(args.max_shard_bytes)
     tail_max_bytes = int(args.tail_max_bytes)
 
@@ -2315,16 +2460,23 @@ def cmd_pack_shards(args: argparse.Namespace) -> int:
         args.manifest_name or common["packId"], "manifestName"
     )
     # Fail fast on invalid signing key before writing multi-GB shard archives.
-    if signing_key_arg:
-        _load_ed25519_seed(Path(signing_key_arg))
+    assert signing_key_arg is not None
+    _load_ed25519_seed(Path(signing_key_arg))
 
     out_dir = Path(args.output_dir)
     if out_dir.is_symlink():
         raise BbpackError(f"Refusing to write shards into symlink directory {out_dir}")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    _assert_directory_no_symlink(out_dir)
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    _assert_no_symlink_ancestors(out_dir.parent)
+    if out_dir.exists():
+        _assert_directory_no_symlink(out_dir)
+        if any(out_dir.iterdir()):
+            raise BbpackError(
+                f"Refusing to overwrite non-empty output directory {out_dir} "
+                "(publish into a fresh version directory)"
+            )
 
-    planned = _plan_logical_shards(
+    raw_groups = _plan_logical_shards(
         entries,
         file_sizes,
         model_file=common["modelFile"],
@@ -2333,96 +2485,172 @@ def cmd_pack_shards(args: argparse.Namespace) -> int:
         tail_max_bytes=tail_max_bytes,
     )
 
-    shard_items: list[dict[str, Any]] = []
-    for shard_id, shard_entries in planned:
-        file_name = f"{shard_id}{SHARD_FILE_SUFFIX}"
-        shard_path = out_dir / file_name
-        if shard_path.is_symlink():
-            raise BbpackError(f"Refusing to overwrite symlink shard {shard_path}")
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{shard_id}_", suffix=".tmp", dir=out_dir)
-        os.close(fd)
-        tmp_path = Path(tmp_name)
-        try:
-            os.chmod(tmp_path, 0o644)
-            with zipfile.ZipFile(
-                tmp_path,
-                mode="w",
-                compression=zipfile.ZIP_DEFLATED,
-                allowZip64=True,
+    stage_dir = Path(tempfile.mkdtemp(prefix=".bbpack_shards_stage_", dir=out_dir.parent))
+    try:
+        os.chmod(stage_dir, 0o755)
+        built_bins: list[dict[str, Any]] = []
+        for idx, (base_fam, is_multi, is_tail, shard_entries) in enumerate(raw_groups):
+            tmp_shard = stage_dir / f".bin_{idx:03d}{SHARD_FILE_SUFFIX}"
+            _write_zip_archive_atomic(
+                tmp_shard,
+                shard_entries,
                 compresslevel=(1 if compress_qtts else None),
-            ) as zf:
-                for arc_path, src, compress_type, use_zf_level in shard_entries:
-                    _write_zip_entry_from_file(zf, arc_path, src, compress_type, use_zf_level)
-            with tmp_path.open("rb") as f:
-                os.fsync(f.fileno())
-            os.replace(tmp_path, shard_path)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
+                date_time=SHARD_FIXED_DATE_TIME,
+                mode=0o644,
+                expected_hashes=files_map,
+                expected_sizes=file_sizes,
+            )
+            built_bins.append(
+                {
+                    "base_fam": base_fam,
+                    "is_multi": is_multi,
+                    "is_tail": is_tail,
+                    "tmp_path": tmp_shard,
+                    "sha256": _sha256_file(tmp_shard),
+                    "downloadBytes": tmp_shard.stat().st_size,
+                    "unpackedBytes": sum(file_sizes[e[0]] for e in shard_entries),
+                    "entryCount": len(shard_entries),
+                    "tie_key": shard_entries[0][0],
+                }
+            )
 
-        unpacked_bytes = sum(file_sizes[e[0]] for e in shard_entries)
-        shard_items.append(
+        # Optimal descending-peak ordering by actual measured `downloadBytes` (exchange theorem):
+        # strictly minimizes `max_i (sum_{j<=i} unpacked[j] + download[i])`; `core_meta` stays last.
+        non_tail = [b for b in built_bins if not b["is_tail"]]
+        tail_bins = [b for b in built_bins if b["is_tail"]]
+        non_tail.sort(key=lambda b: (-b["downloadBytes"], -b["unpackedBytes"], b["base_fam"], b["tie_key"]))
+        ordered_bins = non_tail + tail_bins
+
+        width = 2 if len(ordered_bins) < 100 else 3
+        fam_seen: dict[str, int] = {}
+        shard_items: list[dict[str, Any]] = []
+        for pos, b in enumerate(ordered_bins, start=1):
+            base_fam = b["base_fam"]
+            if b["is_multi"]:
+                f_idx = fam_seen.get(base_fam, 0)
+                fam_seen[base_fam] = f_idx + 1
+                label = f"{base_fam}_{_alpha_suffix(f_idx)}"
+            else:
+                label = base_fam
+            sid = f"{pos:0{width}d}_{_slugify_shard_label(label)}"
+            if not SAFE_SHARD_ID_RE.match(sid):
+                raise BbpackError(f"Generated unsafe shard id: {sid!r}")
+            file_name = f"{sid}{SHARD_FILE_SUFFIX}"
+            os.replace(b["tmp_path"], stage_dir / file_name)
+            shard_items.append(
+                {
+                    "id": sid,
+                    "fileName": file_name,
+                    "sha256": b["sha256"],
+                    "downloadBytes": b["downloadBytes"],
+                    "unpackedBytes": b["unpackedBytes"],
+                    "entryCount": b["entryCount"],
+                }
+            )
+
+        total_download = sum(s["downloadBytes"] for s in shard_items)
+        total_unpacked = sum(s["unpackedBytes"] for s in shard_items)
+        install_peak = compute_install_peak_bytes(shard_items)
+
+        shard_manifest = validate_shard_manifest(
             {
-                "id": shard_id,
-                "fileName": file_name,
-                "sha256": _sha256_file(shard_path),
-                "downloadBytes": shard_path.stat().st_size,
-                "unpackedBytes": unpacked_bytes,
-                "entryCount": len(shard_entries),
+                "formatVersion": SHARD_FORMAT_VERSION,
+                **common,
+                "totalDownloadBytes": total_download,
+                "totalUnpackedBytes": total_unpacked,
+                "installPeakBytes": install_peak,
+                "warmupTransientBytes": warmup_transient_bytes,
+                "shards": shard_items,
             }
         )
+        manifest_bytes = _canonical_manifest_bytes(shard_manifest)
+        if len(manifest_bytes) > MAX_MANIFEST_BYTES:
+            raise BbpackError(f"Shard manifest exceeds {MAX_MANIFEST_BYTES} bytes")
 
-    total_download = sum(s["downloadBytes"] for s in shard_items)
-    total_unpacked = sum(s["unpackedBytes"] for s in shard_items)
-    install_peak = compute_install_peak_bytes(shard_items)
-
-    shard_manifest = validate_shard_manifest(
-        {
-            "formatVersion": SHARD_FORMAT_VERSION,
-            **common,
-            "totalDownloadBytes": total_download,
-            "totalUnpackedBytes": total_unpacked,
-            "installPeakBytes": install_peak,
-            "warmupTransientBytes": warmup_transient_bytes,
-            "shards": shard_items,
-        }
-    )
-    manifest_bytes = _canonical_manifest_bytes(shard_manifest)
-    if len(manifest_bytes) > MAX_MANIFEST_BYTES:
-        raise BbpackError(f"Shard manifest exceeds {MAX_MANIFEST_BYTES} bytes")
-
-    sig_bytes: bytes | None = None
-    if signing_key_arg:
         sig_bytes = _sign_manifest_bytes(manifest_bytes, Path(signing_key_arg))
+        stage_manifest_path = stage_dir / f"{manifest_stem}{SHARD_MANIFEST_SUFFIX}"
+        stage_sig_path = stage_dir / f"{manifest_stem}{SHARD_SIGNATURE_SUFFIX}"
+        _atomic_write_bytes(stage_manifest_path, manifest_bytes)
+        _atomic_write_bytes(stage_sig_path, sig_bytes)
+        manifest_sha = _sha256_file(stage_manifest_path)
+
+        # Atomic directory publish (works both when out_dir is absent and when out_dir is empty).
+        os.replace(stage_dir, out_dir)
+    except Exception:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
 
     manifest_path = out_dir / f"{manifest_stem}{SHARD_MANIFEST_SUFFIX}"
-    _atomic_write_bytes(manifest_path, manifest_bytes)
-    sig_path: Path | None = None
-    if sig_bytes is not None:
-        sig_path = out_dir / f"{manifest_stem}{SHARD_SIGNATURE_SUFFIX}"
-        _atomic_write_bytes(sig_path, sig_bytes)
-
+    sig_path = out_dir / f"{manifest_stem}{SHARD_SIGNATURE_SUFFIX}"
     summary = {
         "ok": True,
         "manifest": str(manifest_path),
-        "signature": str(sig_path) if sig_path is not None else None,
+        "signature": str(sig_path),
         "packId": common["packId"],
         "modelId": common["modelId"],
         "packVersion": common["packVersion"],
         "modelFile": common["modelFile"],
         "modelFp": common["modelFp"],
-        "signed": sig_bytes is not None,
+        "signed": True,
         "shardCount": len(shard_items),
         "fileCount": len(files_map),
         "totalDownloadBytes": total_download,
         "totalUnpackedBytes": total_unpacked,
         "installPeakBytes": install_peak,
         "warmupTransientBytes": warmup_transient_bytes,
-        "manifestSha256": _sha256_file(manifest_path),
+        "manifestSha256": manifest_sha,
         "shards": shard_items,
     }
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0
+
+
+def _check_zip_central_directory_limit(infos: list[zipfile.ZipInfo], context: str) -> None:
+    cd_est_bytes = sum(
+        46 + len(info.filename.encode("utf-8")) + len(info.extra) + len(info.comment)
+        for info in infos
+    )
+    if cd_est_bytes > MAX_ZIP_CD_BYTES:
+        raise BbpackError(
+            f"{context} Central Directory size ({cd_est_bytes}) exceeds limit ({MAX_ZIP_CD_BYTES})"
+        )
+
+
+def _check_coreml_no_exec_bit(info: zipfile.ZipInfo, name: str, context: str) -> None:
+    mode = info.external_attr >> 16
+    if (mode & 0o111) != 0:
+        raise BbpackError(
+            f"Executable permission bit rejected on CoreML entry {name!r} in {context} (mode={oct(mode)})"
+        )
+
+
+def _verify_signature_policy(
+    manifest_bytes: bytes,
+    sig_bytes: bytes | None,
+    *,
+    pubkey_hex: str | None,
+    must_verify_sig: bool,
+    sig_label: str,
+) -> tuple[bool, bool]:
+    """Shared Ed25519 signature policy gate for both single `.bbpack` and signed shards."""
+    pubkey_clean = (pubkey_hex or "").strip()
+    has_signature = sig_bytes is not None
+    sig_verified = False
+    if must_verify_sig and not has_signature:
+        raise BbpackError(f"Missing required {sig_label}")
+    if must_verify_sig and not pubkey_clean:
+        raise BbpackError("Missing required --public-key for signature verification")
+    if sig_bytes is not None:
+        if len(sig_bytes) > MAX_SIGNATURE_BYTES:
+            raise BbpackError(f"{sig_label} exceeds {MAX_SIGNATURE_BYTES} bytes")
+        if not sig_bytes.strip():
+            raise BbpackError(f"Empty {sig_label}")
+        if pubkey_clean:
+            _verify_ed25519_signature(manifest_bytes, sig_bytes, pubkey_clean)
+            sig_verified = True
+    if must_verify_sig and not sig_verified:
+        raise BbpackError("Signature verification required but not completed")
+    return has_signature, sig_verified
 
 
 def _check_zip_entry_safety(info: zipfile.ZipInfo, seen: set[str]) -> str:
@@ -2549,15 +2777,7 @@ def verify_bbpack(
             raise BbpackError(
                 f"Archive entry count ({len(infos)}) exceeds limit ({MAX_COREML_ZIP_ENTRIES})"
             )
-        # Approximate Central Directory size (46-byte fixed header + name + extra + comment per entry).
-        cd_est_bytes = sum(
-            46 + len(info.filename.encode("utf-8")) + len(info.extra) + len(info.comment)
-            for info in infos
-        )
-        if cd_est_bytes > MAX_ZIP_CD_BYTES:
-            raise BbpackError(
-                f"Archive Central Directory size ({cd_est_bytes}) exceeds limit ({MAX_ZIP_CD_BYTES})"
-            )
+        _check_zip_central_directory_limit(infos, "Archive")
         seen: set[str] = set()
         infos_by_name: dict[str, zipfile.ZipInfo] = {}
         for info in infos:
@@ -2588,41 +2808,26 @@ def verify_bbpack(
             )
         if manifest["accelBackend"] == "coreml":
             for name, info in infos_by_name.items():
-                mode = info.external_attr >> 16
-                if (mode & 0o111) != 0:
-                    raise BbpackError(
-                        f"Executable permission bit rejected on CoreML entry: {name!r} (mode={oct(mode)})"
-                    )
+                _check_coreml_no_exec_bit(info, name, "archive")
 
         has_accel = manifest["accelBackend"] != "none" or any(
             rel.startswith("accel/") for rel in manifest["files"]
         )
         must_verify_sig = require_signature or has_accel
-        pubkey_clean = (public_key_hex or "").strip()
-
-        has_signature = SIGNATURE_NAME in infos_by_name
-        sig_verified = False
-        if must_verify_sig and not has_signature:
-            raise BbpackError(f"Missing required {SIGNATURE_NAME}")
-        if must_verify_sig and not pubkey_clean:
-            raise BbpackError(
-                "Missing required --public-key for signature verification"
-            )
-        if has_signature:
+        sig_bytes_opt: bytes | None = None
+        if SIGNATURE_NAME in infos_by_name:
             sig_info = infos_by_name[SIGNATURE_NAME]
             if sig_info.file_size > MAX_SIGNATURE_BYTES:
                 raise BbpackError(f"{SIGNATURE_NAME} exceeds {MAX_SIGNATURE_BYTES} bytes")
             with zf.open(sig_info, "r") as f:
-                sig_bytes = f.read(MAX_SIGNATURE_BYTES + 1)
-            if len(sig_bytes) > MAX_SIGNATURE_BYTES:
-                raise BbpackError(f"{SIGNATURE_NAME} exceeds {MAX_SIGNATURE_BYTES} bytes")
-            if not sig_bytes.strip():
-                raise BbpackError(f"Empty {SIGNATURE_NAME}")
-            if pubkey_clean:
-                _verify_ed25519_signature(manifest_bytes, sig_bytes, pubkey_clean)
-                sig_verified = True
-        if must_verify_sig and not sig_verified:
-            raise BbpackError("Signature verification required but not completed")
+                sig_bytes_opt = f.read(MAX_SIGNATURE_BYTES + 1)
+        has_signature, sig_verified = _verify_signature_policy(
+            manifest_bytes,
+            sig_bytes_opt,
+            pubkey_hex=public_key_hex,
+            must_verify_sig=must_verify_sig,
+            sig_label=SIGNATURE_NAME,
+        )
 
         actual_content_names = set(infos_by_name.keys()) - {MANIFEST_NAME, SIGNATURE_NAME}
         declared_content_names = set(manifest["files"].keys())
@@ -2702,47 +2907,50 @@ def verify_bbpack_shards(
     signature_path: Path | None = None,
     shards_dir: Path | None = None,
     public_key_hex: str | None = None,
-    require_signature: bool = False,
+    require_signature: bool = True,
 ) -> dict[str, Any]:
-    """Fail-closed verifier for Signed Logical Shards (`<name>.shards.json` + `.shards.sig` + shards)."""
-    st_man = _assert_regular_file_no_symlink(manifest_path)
-    if st_man.st_size <= 0 or st_man.st_size > MAX_MANIFEST_BYTES:
-        raise BbpackError(
-            f"Invalid shard manifest size: {st_man.st_size} bytes (max {MAX_MANIFEST_BYTES})"
-        )
-    manifest_bytes = manifest_path.read_bytes()
-    manifest = validate_shard_manifest(_strict_parse_manifest_bytes(manifest_bytes))
+    """Fail-closed verifier for Signed Logical Shards (`<name>.shards.json` + `.shards.sig` + shards).
 
-    # Verify Ed25519 signature BEFORE reading any shard byte (Spec §2.1).
-    accel_backend = manifest["accelBackend"]
-    must_verify_sig = require_signature or (accel_backend != "none")
-    pubkey_clean = (public_key_hex or "").strip()
-
-    sig_path = signature_path if signature_path is not None else _default_shard_sig_path(manifest_path)
-    has_signature = sig_path.exists() or sig_path.is_symlink()
-    sig_verified = False
-    if must_verify_sig and not has_signature:
-        raise BbpackError(f"Missing required shard signature file: {sig_path}")
-    if must_verify_sig and not pubkey_clean:
-        raise BbpackError("Missing required --public-key for shard signature verification")
-    if has_signature:
-        st_sig = _assert_regular_file_no_symlink(sig_path)
-        if st_sig.st_size <= 0 or st_sig.st_size > MAX_SIGNATURE_BYTES:
+    Always verifies Ed25519 signature over raw manifest bytes BEFORE parsing JSON or reading any shard.
+    """
+    _ = require_signature  # Signed Logical Shards unconditionally enforce Ed25519 signature verification.
+    man_fh, st_man = _open_regular_file_no_symlink(manifest_path)
+    with man_fh:
+        if st_man.st_size <= 0 or st_man.st_size > MAX_MANIFEST_BYTES:
             raise BbpackError(
-                f"Invalid shard signature size: {st_sig.st_size} bytes (max {MAX_SIGNATURE_BYTES})"
+                f"Invalid shard manifest size: {st_man.st_size} bytes (max {MAX_MANIFEST_BYTES})"
             )
-        sig_bytes = sig_path.read_bytes()
-        if not sig_bytes.strip():
-            raise BbpackError(f"Empty shard signature file: {sig_path}")
-        if pubkey_clean:
-            _verify_ed25519_signature(manifest_bytes, sig_bytes, pubkey_clean)
-            sig_verified = True
-    if must_verify_sig and not sig_verified:
-        raise BbpackError("Signature verification required but not completed")
+        manifest_bytes = man_fh.read(MAX_MANIFEST_BYTES + 1)
+    if len(manifest_bytes) <= 0 or len(manifest_bytes) > MAX_MANIFEST_BYTES:
+        raise BbpackError(
+            f"Invalid shard manifest size: {len(manifest_bytes)} bytes (max {MAX_MANIFEST_BYTES})"
+        )
+
+    # Verify Ed25519 signature over raw bytes BEFORE parsing untrusted JSON or touching any shard file.
+    sig_path = signature_path if signature_path is not None else _default_shard_sig_path(manifest_path)
+    sig_bytes_opt: bytes | None = None
+    if sig_path.exists() or sig_path.is_symlink():
+        sig_fh, st_sig = _open_regular_file_no_symlink(sig_path)
+        with sig_fh:
+            if st_sig.st_size <= 0 or st_sig.st_size > MAX_SIGNATURE_BYTES:
+                raise BbpackError(
+                    f"Invalid shard signature size: {st_sig.st_size} bytes (max {MAX_SIGNATURE_BYTES})"
+                )
+            sig_bytes_opt = sig_fh.read(MAX_SIGNATURE_BYTES + 1)
+    has_signature, sig_verified = _verify_signature_policy(
+        manifest_bytes,
+        sig_bytes_opt,
+        pubkey_hex=public_key_hex,
+        must_verify_sig=True,
+        sig_label=f"shard signature file: {sig_path}",
+    )
+
+    manifest = validate_shard_manifest(_strict_parse_manifest_bytes(manifest_bytes))
 
     base_dir = shards_dir if shards_dir is not None else manifest_path.parent
     _assert_directory_no_symlink(base_dir)
 
+    accel_backend = manifest["accelBackend"]
     model_file = manifest["modelFile"]
     max_zip_entries = (
         MAX_COREML_ZIP_ENTRIES if accel_backend == "coreml" else MAX_ZIP_ENTRIES
@@ -2754,6 +2962,7 @@ def verify_bbpack_shards(
     )
     bundle_manifest_bytes: bytes | None = None
     global_files_map: dict[str, str] = {}
+    global_lower_map: dict[str, str] = {}
     total_bytes_read = 0
     total_entries_seen = 0
 
@@ -2761,82 +2970,102 @@ def verify_bbpack_shards(
         sid = shard["id"]
         fname = shard["fileName"]
         shard_path = base_dir / fname
-        st_shard = _assert_regular_file_no_symlink(shard_path, boundary=base_dir)
-        if st_shard.st_size != shard["downloadBytes"]:
-            raise BbpackError(
-                f"Shard {sid!r} size mismatch: expected {shard['downloadBytes']}, got {st_shard.st_size}"
-            )
-        actual_shard_sha = _sha256_file(shard_path)
-        if actual_shard_sha != shard["sha256"]:
-            raise BbpackError(
-                f"Shard {sid!r} SHA-256 mismatch: expected {shard['sha256']}, got {actual_shard_sha}"
-            )
-
-        try:
-            zf = zipfile.ZipFile(shard_path, mode="r")
-        except zipfile.BadZipFile as exc:
-            raise BbpackError(f"Invalid ZIP in shard {sid!r}: {exc}") from exc
-
-        with zf:
-            infos = zf.infolist()
-            if len(infos) != shard["entryCount"]:
+        # Open once with O_NOFOLLOW; verify exact size + SHA-256 + ZIP contents on the SAME FD (zero TOCTOU).
+        shard_fh, st_shard = _open_regular_file_no_symlink(shard_path, boundary=base_dir)
+        with shard_fh:
+            if st_shard.st_size != shard["downloadBytes"]:
                 raise BbpackError(
-                    f"Shard {sid!r} entryCount mismatch: expected {shard['entryCount']}, got {len(infos)}"
+                    f"Shard {sid!r} size mismatch: expected {shard['downloadBytes']}, got {st_shard.st_size}"
                 )
-            total_entries_seen += len(infos)
-            if total_entries_seen > max_zip_entries:
-                raise BbpackError(
-                    f"Total shard entry count ({total_entries_seen}) exceeds limit ({max_zip_entries})"
-                )
-            cd_est_bytes = sum(
-                46 + len(info.filename.encode("utf-8")) + len(info.extra) + len(info.comment)
-                for info in infos
-            )
-            if cd_est_bytes > MAX_ZIP_CD_BYTES:
-                raise BbpackError(
-                    f"Shard {sid!r} Central Directory size ({cd_est_bytes}) exceeds limit ({MAX_ZIP_CD_BYTES})"
-                )
-
-            shard_seen: set[str] = set()
-            shard_unpacked_actual = 0
-            for info in infos:
-                rel = _check_zip_entry_safety(info, shard_seen)
-                if rel in (MANIFEST_NAME, SIGNATURE_NAME):
-                    raise BbpackError(f"Reserved manifest/sig entry not allowed inside shard {sid!r}: {rel!r}")
-                if not _is_allowed_content_path(rel, model_file, accel_backend):
+            h_shard = hashlib.sha256()
+            hashed_bytes = 0
+            while True:
+                chunk = shard_fh.read(HASH_CHUNK_BYTES)
+                if not chunk:
+                    break
+                hashed_bytes += len(chunk)
+                if hashed_bytes > shard["downloadBytes"]:
                     raise BbpackError(
-                        f"Disallowed entry path in shard {sid!r}: {rel!r} "
-                        f"(modelFile={model_file!r}, accelBackend={accel_backend!r})"
+                        f"Shard {sid!r} size grew during verification (expected {shard['downloadBytes']})"
                     )
-                if rel in global_files_map:
-                    raise BbpackError(f"Duplicate entry path across shards: {rel!r} (in shard {sid!r})")
-                if accel_backend == "coreml":
-                    mode = info.external_attr >> 16
-                    if (mode & 0o111) != 0:
-                        raise BbpackError(
-                            f"Executable permission bit rejected on CoreML entry {rel!r} in shard {sid!r} (mode={oct(mode)})"
-                        )
-                actual_sha, entry_bytes_read, b_bytes = _verify_zip_entry_payload(
-                    zf,
-                    info,
-                    rel,
-                    model_file=model_file,
-                    accel_backend=accel_backend,
-                    expected_model_fp=manifest["modelFp"],
-                    bundle_manifest_rel=bundle_manifest_rel,
-                    total_bytes_so_far=total_bytes_read,
-                )
-                total_bytes_read += entry_bytes_read
-                shard_unpacked_actual += entry_bytes_read
-                global_files_map[rel] = actual_sha
-                if b_bytes is not None:
-                    bundle_manifest_bytes = b_bytes
-
-            if shard_unpacked_actual != shard["unpackedBytes"]:
+                h_shard.update(chunk)
+            if hashed_bytes != shard["downloadBytes"]:
                 raise BbpackError(
-                    f"Shard {sid!r} unpackedBytes mismatch: expected {shard['unpackedBytes']}, got {shard_unpacked_actual}"
+                    f"Shard {sid!r} size mismatch: expected {shard['downloadBytes']}, got {hashed_bytes}"
+                )
+            actual_shard_sha = h_shard.hexdigest()
+            if actual_shard_sha != shard["sha256"]:
+                raise BbpackError(
+                    f"Shard {sid!r} SHA-256 mismatch: expected {shard['sha256']}, got {actual_shard_sha}"
                 )
 
+            shard_fh.seek(0)
+            try:
+                zf = zipfile.ZipFile(shard_fh, mode="r")
+            except zipfile.BadZipFile as exc:
+                raise BbpackError(f"Invalid ZIP in shard {sid!r}: {exc}") from exc
+
+            with zf:
+                infos = zf.infolist()
+                if len(infos) != shard["entryCount"]:
+                    raise BbpackError(
+                        f"Shard {sid!r} entryCount mismatch: expected {shard['entryCount']}, got {len(infos)}"
+                    )
+                total_entries_seen += len(infos)
+                if total_entries_seen > max_zip_entries:
+                    raise BbpackError(
+                        f"Total shard entry count ({total_entries_seen}) exceeds limit ({max_zip_entries})"
+                    )
+                _check_zip_central_directory_limit(infos, f"Shard {sid!r}")
+
+                shard_seen: set[str] = set()
+                shard_unpacked_actual = 0
+                for info in infos:
+                    rel = _check_zip_entry_safety(info, shard_seen)
+                    if rel in (MANIFEST_NAME, SIGNATURE_NAME):
+                        raise BbpackError(
+                            f"Reserved manifest/sig entry not allowed inside shard {sid!r}: {rel!r}"
+                        )
+                    if not _is_allowed_content_path(rel, model_file, accel_backend):
+                        raise BbpackError(
+                            f"Disallowed entry path in shard {sid!r}: {rel!r} "
+                            f"(modelFile={model_file!r}, accelBackend={accel_backend!r})"
+                        )
+                    rel_low = rel.lower()
+                    if rel in global_files_map:
+                        raise BbpackError(
+                            f"Duplicate entry path across shards: {rel!r} (in shard {sid!r})"
+                        )
+                    if rel_low in global_lower_map:
+                        raise BbpackError(
+                            f"Case-insensitive duplicate entry path across shards: "
+                            f"{global_lower_map[rel_low]!r} vs {rel!r} (in shard {sid!r})"
+                        )
+                    if accel_backend == "coreml":
+                        _check_coreml_no_exec_bit(info, rel, f"shard {sid!r}")
+                    actual_sha, entry_bytes_read, b_bytes = _verify_zip_entry_payload(
+                        zf,
+                        info,
+                        rel,
+                        model_file=model_file,
+                        accel_backend=accel_backend,
+                        expected_model_fp=manifest["modelFp"],
+                        bundle_manifest_rel=bundle_manifest_rel,
+                        total_bytes_so_far=total_bytes_read,
+                    )
+                    total_bytes_read += entry_bytes_read
+                    shard_unpacked_actual += entry_bytes_read
+                    global_files_map[rel] = actual_sha
+                    global_lower_map[rel_low] = rel
+                    if b_bytes is not None:
+                        bundle_manifest_bytes = b_bytes
+
+                if shard_unpacked_actual != shard["unpackedBytes"]:
+                    raise BbpackError(
+                        f"Shard {sid!r} unpackedBytes mismatch: expected {shard['unpackedBytes']}, got {shard_unpacked_actual}"
+                    )
+
+    _check_case_insensitive_path_conflicts(global_files_map.keys(), "shards union")
     if total_bytes_read != manifest["totalUnpackedBytes"]:
         raise BbpackError(
             f"Total unpackedBytes mismatch: expected {manifest['totalUnpackedBytes']}, got {total_bytes_read}"
@@ -2938,7 +3167,10 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def _add_common_pack_args(
-    p: argparse.ArgumentParser, *, include_qnn_sdk: bool = True
+    p: argparse.ArgumentParser,
+    *,
+    include_qnn_sdk: bool = True,
+    include_allow_unsigned: bool = True,
 ) -> None:
     p.add_argument("--pack-id", required=True)
     p.add_argument("--model-id", required=True)
@@ -2958,11 +3190,12 @@ def _add_common_pack_args(
         action="store_true",
         help="Compress .qtts payloads with ZIP_DEFLATED level 1 instead of ZIP_STORED",
     )
-    p.add_argument(
-        "--allow-unsigned-accel",
-        action="store_true",
-        help="Allow packaging unsigned accelerator artifacts (negative tests only)",
-    )
+    if include_allow_unsigned:
+        p.add_argument(
+            "--allow-unsigned-accel",
+            action="store_true",
+            help="Allow packaging unsigned accelerator artifacts (negative tests only)",
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2989,7 +3222,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--manifest-name",
         help="Basename stem for <name>.shards.json / <name>.shards.sig (defaults to --pack-id)",
     )
-    _add_common_pack_args(p_ps, include_qnn_sdk=False)
+    _add_common_pack_args(p_ps, include_qnn_sdk=False, include_allow_unsigned=False)
     p_ps.add_argument(
         "--max-shard-bytes",
         type=int,

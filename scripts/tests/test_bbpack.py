@@ -2428,9 +2428,12 @@ def _make_slim_v2_coreml_dir(
     man_obj["ace_bundle"]["dspark"].pop("markov_asset", None)
     man_path.write_text(json.dumps(man_obj), encoding="utf-8")
     if sized_mlc_payloads:
-        for mlc_dir, size in sized_mlc_payloads.items():
+        import random
+
+        rng_w = random.Random(42)
+        for mlc_dir, size in sorted(sized_mlc_payloads.items()):
             wpath = d / mlc_dir / "weights" / "weight.bin"
-            wpath.write_bytes((b"\x01\x02\x03\x04" * ((size // 4) + 1))[:size])
+            wpath.write_bytes(rng_w.randbytes(size))
     return d
 
 
@@ -2445,12 +2448,14 @@ def test_pack_shards_slim_v2_roundtrip_and_descending_peak(
     fp_ok = bytes.fromhex("0123456789abcdef0123456789abcdef")
 
     rng = random.Random(2026)
-    semi_body = (
+    cpu_body = (
         bytes(rng.getrandbits(8) for _ in range(8192))
         + (b"ACE_SHARD_QTTS_0123456789ABCDEF!" * 256)
         + bytes(rng.getrandbits(8) % 64 for _ in range(16384))
     )
-    qtts_bytes = _make_qtts_bytes(fp=fp_ok, body=semi_body)
+    ace_body = cpu_body + bytes(rng.getrandbits(8) for _ in range(4096))
+    cpu_qtts_bytes = _make_qtts_bytes(fp=fp_ok, body=cpu_body)
+    qtts_bytes = _make_qtts_bytes(fp=fp_ok, body=ace_body)
     qtts = tmp_path / "ace_flash.qtts"
     qtts.write_bytes(qtts_bytes)
 
@@ -2461,6 +2466,9 @@ def test_pack_shards_slim_v2_roundtrip_and_descending_peak(
     l1_len = _raw_deflate_len(qtts_bytes, 1)
     l6_len = _raw_deflate_len(qtts_bytes, 6)
     assert l1_len != l6_len
+    cs_l1_len = _raw_deflate_len(cpu_qtts_bytes, 1)
+    cs_l6_len = _raw_deflate_len(cpu_qtts_bytes, 6)
+    assert cs_l1_len != cs_l6_len
 
     # Mimic proportional ace-coreml-v2 family weights at tiny scale (max_shard_bytes=12000, tail_max_bytes=4000).
     sized_mlc = {
@@ -2484,7 +2492,7 @@ def test_pack_shards_slim_v2_roundtrip_and_descending_peak(
     }
     accel_dir = _make_slim_v2_coreml_dir(
         tmp_path / "slim_v2_accel",
-        qtts_bytes=qtts_bytes,
+        qtts_bytes=cpu_qtts_bytes,
         sized_mlc_payloads=sized_mlc,
     )
     out_dir = tmp_path / "shards_out"
@@ -2539,24 +2547,27 @@ def test_pack_shards_slim_v2_roundtrip_and_descending_peak(
     assert manifest["installPeakBytes"] == bbpack.compute_install_peak_bytes(manifest["shards"])
     assert manifest["installPeakBytes"] < manifest["totalDownloadBytes"] + manifest["totalUnpackedBytes"]
 
-    # Verify true ZIP_DEFLATED level 1, fixed 1980-01-01 epoch, and 0o644 regular mode on .qtts shards.
-    for shard_fname, inner_rel in (
-        ("01_ace_flash.bbshard.zip", "ace_flash.qtts"),
-        ("02_cpu_stages.bbshard.zip", f"accel/coreml/{bbpack.COREML_CPU_STAGES_FILENAME}"),
+    # Verify true ZIP_DEFLATED level 1 on .qtts shards AND unified 1980-01-01 + 0o644 across ALL shards.
+    for s_meta in manifest["shards"]:
+        with zipfile.ZipFile(out_dir / s_meta["fileName"], "r") as zf:
+            for info in zf.infolist():
+                assert info.date_time == (1980, 1, 1, 0, 0, 0), f"{s_meta['id']}:{info.filename}"
+                assert ((info.external_attr >> 16) & 0o777) == 0o644
+                assert stat.S_ISREG(info.external_attr >> 16)
+    for shard_fname, inner_rel, exp_l1, exp_l6 in (
+        ("01_ace_flash.bbshard.zip", "ace_flash.qtts", l1_len, l6_len),
+        ("02_cpu_stages.bbshard.zip", f"accel/coreml/{bbpack.COREML_CPU_STAGES_FILENAME}", cs_l1_len, cs_l6_len),
     ):
         with zipfile.ZipFile(out_dir / shard_fname, "r") as zf:
             info = zf.getinfo(inner_rel)
             assert info.compress_type == zipfile.ZIP_DEFLATED
-            assert info.compress_size == l1_len and info.compress_size != l6_len
-            assert info.date_time == (1980, 1, 1, 0, 0, 0)
-            assert ((info.external_attr >> 16) & 0o777) == 0o644
-            assert stat.S_ISREG(info.external_attr >> 16)
+            assert info.compress_size == exp_l1 and info.compress_size != exp_l6
 
     # Verify final shard contains accel_bundle_manifest.json.
     with zipfile.ZipFile(out_dir / "09_core_meta.bbshard.zip", "r") as zf:
         assert "accel/coreml/accel_bundle_manifest.json" in zf.namelist()
 
-    # CLI verify-shards + Python API verify with explicit --signature / --shards-dir.
+    # CLI verify-shards + Python API verify (signature always enforced).
     capsys.readouterr()
     rc_v = bbpack.main([
         "verify-shards",
@@ -2572,7 +2583,7 @@ def test_pack_shards_slim_v2_roundtrip_and_descending_peak(
     assert res_v["shardCount"] == 9
     assert res_v["fileCount"] == pack_summary["fileCount"]
 
-    # Unsigned CPU-only pack-shards round-trip.
+    # Signed CPU-only pack-shards round-trip (warmupTransientBytes=0 allowed when accelBackend == none).
     cpu_dir = tmp_path / "cpu_shards"
     rc_cpu = bbpack.main([
         "pack-shards",
@@ -2582,11 +2593,48 @@ def test_pack_shards_slim_v2_roundtrip_and_descending_peak(
         "--pack-version", "1.0.0",
         "--target-arch", "arm64",
         "--accel-backend", "none",
+        "--warmup-transient-bytes", "0",
         "--model", str(qtts),
+        "--signing-key", str(priv),
     ])
     assert rc_cpu == 0
-    cpu_res = bbpack.verify_bbpack_shards(cpu_dir / "cpu_only_pack.shards.json")
-    assert cpu_res["ok"] is True and cpu_res["signed"] is False and cpu_res["shardCount"] == 1
+    cpu_res = bbpack.verify_bbpack_shards(
+        cpu_dir / "cpu_only_pack.shards.json", public_key_hex=pub
+    )
+    assert cpu_res["ok"] is True and cpu_res["signatureVerified"] is True and cpu_res["shardCount"] == 1
+
+    # Optimal descending-peak ordering uses ACTUAL measured ZIP downloadBytes (not raw unpackedBytes):
+    # ace_flash is larger uncompressed (120 KB zeros -> tiny zip) while cpu_stages is smaller
+    # uncompressed (48 KB random -> much larger zip); cpu_stages MUST sort BEFORE ace_flash!
+    big_comp_qtts = _make_qtts_bytes(fp=fp_ok, body=b"\x00" * 120_000)
+    small_incomp_qtts = _make_qtts_bytes(
+        fp=fp_ok, body=bytes(rng.getrandbits(8) for _ in range(48_000))
+    )
+    qtts_big = tmp_path / "ace_comp.qtts"
+    qtts_big.write_bytes(big_comp_qtts)
+    accel_opt = _make_slim_v2_coreml_dir(tmp_path / "accel_opt", qtts_bytes=small_incomp_qtts)
+    opt_out = tmp_path / "opt_shards"
+    assert bbpack.main([
+        "pack-shards",
+        "--output-dir", str(opt_out),
+        "--pack-id", "ace_opt_order",
+        "--model-id", "music_gen",
+        "--pack-version", "2.0.0",
+        "--target-arch", "ane",
+        "--accel-backend", "coreml",
+        "--model", str(qtts_big),
+        "--accel-dir", str(accel_opt),
+        "--signing-key", str(priv),
+        "--compress-qtts",
+    ]) == 0
+    opt_man = json.loads((opt_out / "ace_opt_order.shards.json").read_text(encoding="utf-8"))
+    opt_ids = [s["id"] for s in opt_man["shards"]]
+    idx_cs = next(i for i, sid in enumerate(opt_ids) if sid.endswith("_cpu_stages"))
+    idx_af = next(i for i, sid in enumerate(opt_ids) if sid.endswith("_ace_comp"))
+    assert idx_cs < idx_af
+    swapped = list(opt_man["shards"])
+    swapped[idx_cs], swapped[idx_af] = swapped[idx_af], swapped[idx_cs]
+    assert opt_man["installPeakBytes"] < bbpack.compute_install_peak_bytes(swapped)
 
 
 def test_verify_shards_fail_closed_security_invariants(
@@ -2820,3 +2868,101 @@ def test_verify_shards_fail_closed_security_invariants(
     _resign(m_nomodel, s_nomodel, obj_nm)
     with pytest.raises(bbpack.BbpackError, match="Shards union missing modelFile"):
         bbpack.verify_bbpack_shards(m_nomodel, public_key_hex=pub, require_signature=True)
+
+    # 15. P0 regression: Downgrade attack (rewrite accelBackend="none", delete .sig, omit require_signature)
+    # MUST fail signature check BEFORE parsing untrusted JSON.
+    d_down, m_down, s_down = _clone("downgrade_accel_none")
+    obj_down = json.loads(m_down.read_text(encoding="utf-8"))
+    obj_down["accelBackend"] = "none"
+    obj_down["shards"] = [obj_down["shards"][ace_idx]]
+    obj_down["totalDownloadBytes"] = obj_down["shards"][0]["downloadBytes"]
+    obj_down["totalUnpackedBytes"] = obj_down["shards"][0]["unpackedBytes"]
+    obj_down["installPeakBytes"] = bbpack.compute_install_peak_bytes(obj_down["shards"])
+    m_down.write_bytes(bbpack._canonical_manifest_bytes(obj_down))
+    s_down.unlink()
+    with pytest.raises(bbpack.BbpackError, match="Missing required shard signature"):
+        bbpack.verify_bbpack_shards(m_down, public_key_hex=pub, require_signature=False)
+    # Malformed JSON + invalid signature fails on signature BEFORE JSON parse.
+    m_down.write_bytes(b"{not valid json")
+    s_down.write_bytes(b"0" * 128)
+    with pytest.raises(bbpack.BbpackError, match="signature verification failed"):
+        bbpack.verify_bbpack_shards(m_down, public_key_hex=pub)
+
+    # 16. P1 regression: Case-insensitive path collision across shards (APFS parity).
+    d_ci, m_ci, s_ci = _clone("case_insensitive_dup")
+    _rewrite_shard_and_resign(
+        d_ci,
+        m_ci,
+        s_ci,
+        other_idx,
+        [("accel/coreml/dspark_append.mlmodelc/weights/WEIGHT.bin", b"collide", reg_0644)],
+    )
+    with pytest.raises(bbpack.BbpackError, match="[Cc]ase-insensitive"):
+        bbpack.verify_bbpack_shards(m_ci, public_key_hex=pub)
+
+    # 17. P1 regression: Unsafe packVersion / trailing newline in packId rejected.
+    _, m_badver, s_badver = _clone("bad_pack_version")
+    obj_bv = json.loads(m_badver.read_text(encoding="utf-8"))
+    obj_bv["packVersion"] = "x/../../y"
+    _resign(m_badver, s_badver, obj_bv)
+    with pytest.raises(bbpack.BbpackError, match="Invalid packVersion"):
+        bbpack.verify_bbpack_shards(m_badver, public_key_hex=pub)
+
+    _, m_nl, s_nl = _clone("newline_pack_id")
+    obj_nl = json.loads(m_nl.read_text(encoding="utf-8"))
+    obj_nl["packId"] = "ace_sec\n"
+    _resign(m_nl, s_nl, obj_nl)
+    with pytest.raises(bbpack.BbpackError, match="Invalid packId"):
+        bbpack.verify_bbpack_shards(m_nl, public_key_hex=pub)
+
+    # 18. P1 regression: Refusing non-empty output dir protects existing published shard set.
+    capsys.readouterr()
+    rc_reuse = bbpack.main([
+        "pack-shards",
+        "--output-dir", str(base_out),
+        "--pack-id", "ace_sec",
+        "--model-id", "music_gen",
+        "--pack-version", "2.0.0",
+        "--target-arch", "ane",
+        "--accel-backend", "coreml",
+        "--model", str(qtts),
+        "--accel-dir", str(accel_dir),
+        "--signing-key", str(priv),
+    ])
+    assert rc_reuse == 1 and "non-empty output directory" in capsys.readouterr().err
+    assert bbpack.verify_bbpack_shards(base_out / "ace_sec.shards.json", public_key_hex=pub)["ok"] is True
+
+    # 19. P1 regression: Pack-time source digest change caught on-the-fly during ZIP stream.
+    mut_src = tmp_path / "mut_file.bin"
+    mut_src.write_bytes(b"AAAA")
+    with pytest.raises(bbpack.BbpackError, match="digest changed while packing"):
+        bbpack._write_zip_archive_atomic(
+            tmp_path / "mut.zip",
+            [("mut.bin", mut_src, zipfile.ZIP_DEFLATED, False)],
+            compresslevel=1,
+            expected_hashes={"mut.bin": "0" * 64},
+            expected_sizes={"mut.bin": 4},
+        )
+
+    # 20. P2 regression: CoreML warmupTransientBytes < 400_000_000 rejected on both pack & verify.
+    capsys.readouterr()
+    rc_low_wu = bbpack.main([
+        "pack-shards",
+        "--output-dir", str(tmp_path / "low_wu"),
+        "--pack-id", "ace_low_wu",
+        "--model-id", "music_gen",
+        "--pack-version", "2.0.0",
+        "--target-arch", "ane",
+        "--accel-backend", "coreml",
+        "--warmup-transient-bytes", "0",
+        "--model", str(qtts),
+        "--accel-dir", str(accel_dir),
+        "--signing-key", str(priv),
+    ])
+    assert rc_low_wu == 1 and "warmup-transient-bytes" in capsys.readouterr().err
+    _, m_wu, s_wu = _clone("coreml_low_warmup")
+    obj_wu = json.loads(m_wu.read_text(encoding="utf-8"))
+    obj_wu["warmupTransientBytes"] = 0
+    _resign(m_wu, s_wu, obj_wu)
+    with pytest.raises(bbpack.BbpackError, match="warmupTransientBytes"):
+        bbpack.verify_bbpack_shards(m_wu, public_key_hex=pub)
