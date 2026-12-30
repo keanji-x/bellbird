@@ -457,7 +457,89 @@ pub struct CanonicalQ4G32 {
     pub quants_qsu4: Vec<u8>,
 }
 
+/// Reinterpret a 2-byte-aligned little-endian byte slice as `&[u16]`.
+/// Returns `None` on misaligned inputs, odd byte lengths, or big-endian hosts.
+#[inline]
+fn cast_le_u16_slice(bytes: &[u8]) -> Option<&[u16]> {
+    if !bytes.len().is_multiple_of(2)
+        || !(bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<u16>())
+    {
+        return None;
+    }
+    #[cfg(target_endian = "little")]
+    {
+        Some(unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u16, bytes.len() / 2) })
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let _ = bytes;
+        None
+    }
+}
+
+/// Borrowed zero-copy view over a canonical `Q4_0_G32` matrix inside an `mmap`'d `.qtts` file
+/// or owned [`CanonicalQ4G32`].
+#[derive(Debug, Clone, Copy)]
+pub struct CanonicalQ4G32View<'a> {
+    pub n: usize,
+    pub k: usize,
+    pub group_size: usize,
+    pub scales_bf16: &'a [u16],
+    pub quants_qsu4: &'a [u8],
+}
+
+impl<'a> CanonicalQ4G32View<'a> {
+    /// Zero-copy borrow from a 64-byte aligned `.qtts` `Q4_0_G32` payload slice
+    /// (`[scales_bf16 | pad64 | quants_qsu4]`).
+    pub fn from_payload(payload: &'a [u8], n: usize, k: usize, group_size: usize) -> Option<Self> {
+        let (scales_bytes, quants_qsu4) = CanonicalQ4G32::split_payload(payload, n, k, group_size)?;
+        let scales_bf16 = cast_le_u16_slice(scales_bytes)?;
+        Some(Self {
+            n,
+            k,
+            group_size,
+            scales_bf16,
+            quants_qsu4,
+        })
+    }
+
+    /// Zero-copy dequantization of a single row `row in 0..n` into `dst[0..k]` (embedding lookup).
+    #[inline]
+    pub fn dequantize_row(&self, row: usize, dst: &mut [f32]) {
+        assert!(row < self.n);
+        let (scales, offset, total) =
+            CanonicalQ4G32::serialized_offsets(self.n, self.k, self.group_size);
+        assert!(self.scales_bf16.len() >= scales / 2 && self.quants_qsu4.len() >= total - offset);
+        assert_eq!(dst.len(), self.k);
+        let blocks_per_row = self.k / self.group_size;
+        let sc_row = &self.scales_bf16[row * blocks_per_row..(row + 1) * blocks_per_row];
+        let q_row = &self.quants_qsu4[row * (self.k / 2)..(row + 1) * (self.k / 2)];
+        for (b, &sc) in sc_row.iter().enumerate() {
+            let scale = bf16_to_f32(sc);
+            let q_base = b * (self.group_size / 2);
+            let d_base = b * self.group_size;
+            for i in (0..self.group_size).step_by(2) {
+                let byte = q_row[q_base + (i >> 1)];
+                let w0 = (byte & 0x0F) as i32 - 8;
+                let w1 = (byte >> 4) as i32 - 8;
+                dst[d_base + i] = w0 as f32 * scale;
+                dst[d_base + i + 1] = w1 as f32 * scale;
+            }
+        }
+    }
+}
+
 impl CanonicalQ4G32 {
+    pub fn as_view(&self) -> CanonicalQ4G32View<'_> {
+        CanonicalQ4G32View {
+            n: self.n,
+            k: self.k,
+            group_size: self.group_size,
+            scales_bf16: &self.scales_bf16,
+            quants_qsu4: &self.quants_qsu4,
+        }
+    }
+
     /// Byte layout inside a `.qtts` tensor payload:
     /// `[scales_bf16 (aligned to 64B) | quants_qsu4]`.
     pub fn serialized_offsets(n: usize, k: usize, group_size: usize) -> (usize, usize, usize) {
@@ -556,23 +638,10 @@ impl CanonicalQ4G32 {
         let (scales, offset, total) = Self::serialized_offsets(self.n, self.k, self.group_size);
         assert_eq!(self.scales_bf16.len(), scales / 2);
         assert_eq!(self.quants_qsu4.len(), total - offset);
-        let blocks_per_row = self.k / self.group_size;
+        let view = self.as_view();
         let mut out = vec![0.0f32; self.n.checked_mul(self.k).unwrap()];
         for row in 0..self.n {
-            let q_row = &self.quants_qsu4[row * (self.k / 2)..(row + 1) * (self.k / 2)];
-            let dst_row = &mut out[row * self.k..(row + 1) * self.k];
-            for b in 0..blocks_per_row {
-                let scale = bf16_to_f32(self.scales_bf16[row * blocks_per_row + b]);
-                let q_base = b * (self.group_size / 2);
-                let d_base = b * self.group_size;
-                for i in (0..self.group_size).step_by(2) {
-                    let byte = q_row[q_base + (i >> 1)];
-                    let w0 = (byte & 0x0F) as i32 - 8;
-                    let w1 = (byte >> 4) as i32 - 8;
-                    dst_row[d_base + i] = w0 as f32 * scale;
-                    dst_row[d_base + i + 1] = w1 as f32 * scale;
-                }
-            }
+            view.dequantize_row(row, &mut out[row * self.k..(row + 1) * self.k]);
         }
         out
     }
@@ -611,17 +680,7 @@ impl<'a> CanonicalQ8G32View<'a> {
         if payload.len() < total {
             return None;
         }
-        // `.qtts` tensor payloads are 64-byte aligned; verify u16 alignment on little-endian hosts.
-        if !(payload.as_ptr() as usize).is_multiple_of(std::mem::align_of::<u16>()) {
-            return None;
-        }
-        #[cfg(target_endian = "little")]
-        let scales_bf16 =
-            unsafe { std::slice::from_raw_parts(payload.as_ptr() as *const u16, scales_bytes / 2) };
-        #[cfg(not(target_endian = "little"))]
-        {
-            return None;
-        }
+        let scales_bf16 = cast_le_u16_slice(&payload[..scales_bytes])?;
         let quants_i8 = unsafe {
             std::slice::from_raw_parts(
                 payload.as_ptr().add(quants_offset) as *const i8,
@@ -791,6 +850,62 @@ mod tests {
             .fold(0.0f32, f32::max);
         // Theoretical max error for 4-bit symmetric [-8, 7] with |x| <= 0.8 is ~0.8/8 = 0.10 (+ BF16 ULP)
         assert!(max_err < 0.11, "Q4_0_G32 max_err too high: {max_err}");
+
+        // Zero-copy view from serialized payload matches full dequantize row-for-row.
+        let mut aligned = vec![0u16; payload.len().div_ceil(2)];
+        let aligned_bytes = unsafe {
+            std::slice::from_raw_parts_mut(aligned.as_mut_ptr() as *mut u8, payload.len())
+        };
+        aligned_bytes.copy_from_slice(&payload);
+        let view = CanonicalQ4G32View::from_payload(aligned_bytes, n, k, 32).unwrap();
+        let mut row_buf = vec![0.0f32; k];
+        for r in 0..n {
+            view.dequantize_row(r, &mut row_buf);
+            assert_eq!(row_buf, deq[r * k..(r + 1) * k]);
+        }
+        // Truncated or odd-aligned payloads are rejected.
+        assert!(CanonicalQ4G32View::from_payload(&aligned_bytes[..payload.len() - 1], n, k, 32).is_none());
+        let mut unaligned = vec![0u8; payload.len() + 2];
+        let odd_off = if (unaligned.as_ptr() as usize).is_multiple_of(2) { 1 } else { 0 };
+        unaligned[odd_off..odd_off + payload.len()].copy_from_slice(&payload);
+        assert!(CanonicalQ4G32View::from_payload(&unaligned[odd_off..odd_off + payload.len()], n, k, 32).is_none());
+
+        // Independent fixed-byte golden vector (byte-for-byte identical to Python
+        // `qtts_packer.quant.quantize_q4_0_g32` on [[2.0, -1.75, 0.25, -0.25, 0..], [0..]]):
+        // N=2, K=32, group_size=32 -> scales_bytes=4, pad to 64B, quants_bytes=32, total=96B.
+        // Row 0: scale = -0.25 (BF16 0xBE80), byte 0 = 0xF0 -> lo=0 (-8 => +2.0), hi=15 (+7 => -1.75),
+        //        byte 1 = 0x97 -> lo=7 (-1 => +0.25), hi=9 (+1 => -0.25), rest = 0x88 (0 => 0.0).
+        // Row 1: scale = -0.0 (BF16 0x8000, from 0.0 / -8.0), all bytes = 0x88 -> decodes to 0.0.
+        let mut golden_u16 = [0u16; 48];
+        golden_u16[0] = 0xBE80; // -0.25 in BF16
+        golden_u16[1] = 0x8000; // -0.0 in BF16
+        let golden_bytes = unsafe {
+            std::slice::from_raw_parts_mut(golden_u16.as_mut_ptr() as *mut u8, 96)
+        };
+        golden_bytes[64..96].fill(0x88);
+        golden_bytes[64] = 0xF0;
+        golden_bytes[65] = 0x97;
+        let gview = CanonicalQ4G32View::from_payload(golden_bytes, 2, 32, 32).unwrap();
+        let mut r0 = [0.0f32; 32];
+        let mut r1 = [1.0f32; 32];
+        gview.dequantize_row(0, &mut r0);
+        gview.dequantize_row(1, &mut r1);
+        assert_eq!(r0[0], 2.0);
+        assert_eq!(r0[1], -1.75);
+        assert_eq!(r0[2], 0.25);
+        assert_eq!(r0[3], -0.25);
+        assert!(r0[4..].iter().all(|&v| v == 0.0));
+        assert!(r1.iter().all(|&v| v == 0.0));
+
+        // Zero scale (+0.0) with arbitrary non-zero nibbles also decodes cleanly to 0.0.
+        golden_u16[1] = 0x0000;
+        let golden_bytes = unsafe {
+            std::slice::from_raw_parts_mut(golden_u16.as_mut_ptr() as *mut u8, 96)
+        };
+        golden_bytes[80..96].fill(0xF0);
+        let zview = CanonicalQ4G32View::from_payload(golden_bytes, 2, 32, 32).unwrap();
+        zview.dequantize_row(1, &mut r1);
+        assert!(r1.iter().all(|&v| v == 0.0));
     }
 
     #[test]
@@ -820,6 +935,7 @@ mod tests {
             (1, usize::MAX - 31, 32),
         ] {
             assert!(CanonicalQ4G32::split_payload(&[0; 128], n, k, g).is_none());
+            assert!(CanonicalQ4G32View::from_payload(&[0; 128], n, k, g).is_none());
             assert!(CanonicalQ8G32View::from_payload(&[0; 128], n, k, g).is_none());
         }
     }

@@ -13,7 +13,7 @@ use serde::Deserialize;
 use voice_contract::{ModelSource, TtsError, VoiceInfo};
 use voice_hal::{
     quant::{bf16_to_f32, f16_to_f32},
-    CanonicalQ4Source, CanonicalQ8G32View, IsaTier, QuantDType, RepackCache,
+    CanonicalQ4G32View, CanonicalQ4Source, CanonicalQ8G32View, IsaTier, QuantDType, RepackCache,
 };
 use voice_nn::{
     BiasedLinear, DepthwiseCausalConv1d, EmbeddingTable, FloatWeightView, LinearWeight,
@@ -675,6 +675,29 @@ impl WeightPackage {
         voice_hal::row_q8::RowQ8::from_payload(n, k, bytes).ok_or_else(invalid)
     }
 
+    /// Borrow a 2D `Q4_0_G32` tensor directly from `mmap` with zero copies.
+    pub fn tensor_q4_view(&self, name: &str) -> Result<CanonicalQ4G32View<'_>, TtsError> {
+        let (entry, bytes) = self
+            .tensor_bytes(name)
+            .ok_or_else(|| TtsError::InvalidModel(format!("missing tensor: {name}")))?;
+        entry.validate_layout()?;
+        if entry.dtype != QuantDType::Q4_0G32 || entry.ndim != 2 {
+            return Err(TtsError::InvalidModel(format!(
+                "tensor {name} expected 2D Q4_0G32, got {:?} ndim={}",
+                entry.dtype, entry.ndim
+            )));
+        }
+        let n = checked_size(entry.shape[0])?;
+        let k = checked_size(entry.shape[1])?;
+        let gs = usize::from(entry.group_size);
+        CanonicalQ4G32View::from_payload(bytes, n, k, gs).ok_or_else(|| {
+            TtsError::InvalidModel(format!(
+                "invalid Q4_0G32 payload for {name} (shape=[{n}, {k}], gs={gs}, bytes={})",
+                bytes.len()
+            ))
+        })
+    }
+
     /// Borrow a 2D `Q8_0_G32` tensor directly from `mmap` with zero copies.
     pub fn tensor_q8_view(&self, name: &str) -> Result<CanonicalQ8G32View<'_>, TtsError> {
         let (entry, bytes) = self
@@ -757,7 +780,7 @@ impl WeightPackage {
         BiasedLinear::new(prefix, weight, bias)
     }
 
-    /// Borrow a 2D token/discrete embedding table (`F16`, `BF16` or `Q8_0_G32`) with zero copies.
+    /// Borrow a 2D token/discrete embedding table (`F16`, `BF16`, `Q8_0_G32`, or `Q4_0_G32`) with zero copies.
     pub fn load_embedding(&self, name: &str) -> Result<EmbeddingTable<'_>, TtsError> {
         let (entry, bytes) = self
             .tensor_bytes(name)
@@ -779,6 +802,7 @@ impl WeightPackage {
             QuantDType::Bf16 => EmbeddingTable::from_bf16_bytes(name, rows, dim, bytes),
             QuantDType::F16 => EmbeddingTable::from_f16_bytes(name, rows, dim, bytes),
             QuantDType::Q8_0G32 => Ok(EmbeddingTable::from_q8(self.tensor_q8_view(name)?)),
+            QuantDType::Q4_0G32 => Ok(EmbeddingTable::from_q4(self.tensor_q4_view(name)?)),
             other => Err(TtsError::InvalidModel(format!(
                 "unsupported embedding dtype {other:?} for {name}"
             ))),
@@ -1454,6 +1478,22 @@ mod tests {
         let emb = model.load_embedding("head").expect("Q8 embedding view");
         assert_eq!(emb.rows(), 1);
         assert_eq!(emb.dim(), 32);
+
+        // Q4_0_G32 embedding zero-copy lookup round-trips exact quantized values.
+        let q4_src: Vec<f32> = (0..32).map(|i| ((i as f32) * 0.23).sin() * 0.7).collect();
+        let q4 = voice_hal::CanonicalQ4G32::quantize_from_f32(&q4_src, 1, 32, 32);
+        let q4_payload = q4.to_payload_bytes();
+        assert_eq!(q4_payload.len(), 80);
+        let mut q4_bytes = fixture();
+        q4_bytes[384..384 + 80].copy_from_slice(&q4_payload);
+        let q4_model = parse(&q4_bytes).unwrap();
+        let emb_q4 = q4_model.load_embedding("proj").expect("Q4 embedding view");
+        assert_eq!(emb_q4.rows(), 1);
+        assert_eq!(emb_q4.dim(), 32);
+        let mut row_out = vec![0.0f32; 32];
+        emb_q4.lookup(0, &mut row_out).expect("Q4 lookup");
+        assert_eq!(row_out, q4.dequantize_to_f32());
+        assert!(q4_model.tensor_q4_view("head").is_err());
 
         let dir = std::env::temp_dir().join(format!(
             "voice_runtime_pkg_repack_{}",

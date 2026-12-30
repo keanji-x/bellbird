@@ -37,8 +37,16 @@ from qtts_packer.format import (  # noqa: E402
     TensorModule,
     write_qtts_container,
 )
-from qtts_packer.quant import align_up, bf16_u16_to_f32, f32_to_bf16_u16, quantize_q8_0_g32  # noqa: E402
+from qtts_packer.quant import (  # noqa: E402
+    align_up,
+    quantize_q4_0_g32,
+    quantize_q4_0_g32_parts,
+    quantize_q8_0_g32,
+    quantize_q8_0_g32_parts,
+)
 from qtts_packer.vocab_prune import PrunedVocab  # noqa: E402
+
+SUPPORTED_EMBED_QUANTS = ("q8", "q4")
 
 TOKENIZER_ENTRY = "dit/tokenizer/tokenizer.json"
 MAX_TOKENIZER_BYTES = 20 * 1024 * 1024
@@ -200,22 +208,22 @@ def _validate_finite_rows(t: Any, start: int, end: int, name: str, row_chunk: in
         _dequant_slice_f32(t, s, min(s + row_chunk, end), name)
 
 
-def _quantize_q8_0_g32_chunked(
+def _validate_chunked_quant_args(
     tensor_or_arr: Any,
     expected_shape: tuple[int, int],
     name: str,
-    row_slice: tuple[int, int] | None = None,
-    row_chunk: int = 4096,
-) -> bytes:
-    """Quantize a 2D [N, K] tensor/array to canonical Q8_0_G32 bytes in bounded row chunks."""
+    row_slice: tuple[int, int] | None,
+    row_chunk: int,
+    label: str,
+) -> tuple[int, int, int, int]:
+    """Validate 2D shape, row_slice, and row_chunk for chunked G32 quantizers."""
     if not isinstance(expected_shape, tuple) or len(expected_shape) != 2:
-        raise ValueError(f"{name}: Q8_0_G32 requires 2D expected_shape (N, K), got {expected_shape!r}")
+        raise ValueError(f"{name}: {label} requires 2D expected_shape (N, K), got {expected_shape!r}")
     exp_n, exp_k = expected_shape
     if exp_n <= 0 or exp_k <= 0 or exp_k % 32 != 0:
-        raise ValueError(f"{name}: invalid Q8_0_G32 shape {expected_shape!r} (need N>0, K>0, K%32==0)")
+        raise ValueError(f"{name}: invalid {label} shape {expected_shape!r} (need N>0, K>0, K%32==0)")
     if not _is_strict_int(row_chunk) or int(row_chunk) <= 0:
         raise ValueError(f"{name}: row_chunk must be a positive integer, got {row_chunk!r}")
-    row_chunk = int(row_chunk)
     actual_shape = _tensor_shape(tensor_or_arr)
     if actual_shape != expected_shape:
         raise ValueError(f"{name}: expected shape {expected_shape}, got {actual_shape}")
@@ -227,23 +235,69 @@ def _quantize_q8_0_g32_chunked(
         r_start, r_end = int(row_slice[0]), int(row_slice[1])
         if not (0 <= r_start < r_end <= exp_n):
             raise ValueError(f"{name}: row_slice ({r_start}, {r_end}) out of bounds for N={exp_n}")
-    n, blocks_per_row = r_end - r_start, exp_k // 32
-    scales_row_bytes = blocks_per_row * 2
+    return r_start, r_end, exp_k, int(row_chunk)
+
+
+def _quantize_g32_chunked(
+    tensor_or_arr: Any,
+    expected_shape: tuple[int, int],
+    name: str,
+    row_slice: tuple[int, int] | None,
+    row_chunk: int,
+    label: str,
+    quants_row_divisor: int,
+    parts_fn: Any,
+) -> bytes:
+    """Stream-quantize a 2D [N, K] tensor into canonical G32 layout via `qtts_packer.quant`."""
+    r_start, r_end, exp_k, chunk = _validate_chunked_quant_args(
+        tensor_or_arr, expected_shape, name, row_slice, row_chunk, label
+    )
+    n = r_end - r_start
+    scales_row_bytes = (exp_k // 32) * 2
+    quants_row_bytes = exp_k // quants_row_divisor
     quants_off = align_up(n * scales_row_bytes, 64)
-    out = bytearray(quants_off + n * exp_k)
-    for s in range(r_start, r_end, row_chunk):
-        e = min(s + row_chunk, r_end)
+    out = bytearray(quants_off + n * quants_row_bytes)
+    for s in range(r_start, r_end, chunk):
+        e = min(s + chunk, r_end)
         rows = e - s
-        blocks = _dequant_slice_f32(tensor_or_arr, s, e, name).reshape(rows, blocks_per_row, 32)
-        amax = np.max(np.abs(blocks), axis=-1)
-        scales_bf16 = f32_to_bf16_u16(amax / np.float32(127.0))
-        scales_eff = bf16_u16_to_f32(scales_bf16)[..., None]
-        inv_scales = np.where(scales_eff != 0.0, 1.0 / scales_eff, 0.0).astype(np.float32)
-        q_i8 = np.clip(np.rint(blocks * inv_scales), -127, 127).astype(np.int8).reshape(rows, exp_k)
+        chunk_f32 = _dequant_slice_f32(tensor_or_arr, s, e, name)
+        if chunk_f32.shape != (rows, exp_k):
+            raise ValueError(
+                f"{name}: decoded slice [{s}:{e}] has shape {chunk_f32.shape}, expected {(rows, exp_k)}"
+            )
+        scales_bytes, quants_bytes = parts_fn(chunk_f32, group_size=32)
+        if len(scales_bytes) != rows * scales_row_bytes or len(quants_bytes) != rows * quants_row_bytes:
+            raise ValueError(f"{name}: unexpected quantized chunk byte length for slice [{s}:{e}]")
         os_idx, oe_idx = s - r_start, e - r_start
-        out[os_idx * scales_row_bytes : oe_idx * scales_row_bytes] = scales_bf16.astype("<u2").tobytes()
-        out[quants_off + os_idx * exp_k : quants_off + oe_idx * exp_k] = q_i8.tobytes()
+        out[os_idx * scales_row_bytes : oe_idx * scales_row_bytes] = scales_bytes
+        out[quants_off + os_idx * quants_row_bytes : quants_off + oe_idx * quants_row_bytes] = quants_bytes
     return bytes(out)
+
+
+def _quantize_q8_0_g32_chunked(
+    tensor_or_arr: Any,
+    expected_shape: tuple[int, int],
+    name: str,
+    row_slice: tuple[int, int] | None = None,
+    row_chunk: int = 4096,
+) -> bytes:
+    """Quantize a 2D [N, K] tensor/array to canonical Q8_0_G32 bytes in bounded row chunks."""
+    return _quantize_g32_chunked(
+        tensor_or_arr, expected_shape, name, row_slice, row_chunk, "Q8_0_G32", 1, quantize_q8_0_g32_parts
+    )
+
+
+def _quantize_q4_0_g32_chunked(
+    tensor_or_arr: Any,
+    expected_shape: tuple[int, int],
+    name: str,
+    row_slice: tuple[int, int] | None = None,
+    row_chunk: int = 4096,
+) -> bytes:
+    """Quantize a 2D [N, K] tensor/array to canonical Q4_0_G32 bytes in bounded row chunks."""
+    return _quantize_g32_chunked(
+        tensor_or_arr, expected_shape, name, row_slice, row_chunk, "Q4_0_G32", 2, quantize_q4_0_g32_parts
+    )
 
 
 def _dequant_f32(weights: Mapping[str, Any], name: str) -> np.ndarray:
@@ -268,11 +322,17 @@ def _assert_shape(arr: np.ndarray, expected: tuple[int, ...], name: str) -> np.n
 def _quant_blob(
     name: str, arr: np.ndarray, module: TensorModule, embed_quant: str
 ) -> TensorBlob:
-    if embed_quant != "q8":
-        raise ValueError(
-            f"Unsupported embed_quant {embed_quant!r}; only 'q8' (Q8_0G32) is supported by QttsContainer"
+    if embed_quant == "q8":
+        return TensorBlob(
+            name, module, QuantDType.Q8_0G32, 32, tuple(arr.shape), quantize_q8_0_g32(arr, group_size=32)
         )
-    return TensorBlob(name, module, QuantDType.Q8_0G32, 32, tuple(arr.shape), quantize_q8_0_g32(arr, group_size=32))
+    if embed_quant == "q4":
+        return TensorBlob(
+            name, module, QuantDType.Q4_0G32, 32, tuple(arr.shape), quantize_q4_0_g32(arr, group_size=32)
+        )
+    raise ValueError(
+        f"Unsupported embed_quant {embed_quant!r}; expected one of {SUPPORTED_EMBED_QUANTS}"
+    )
 
 
 def validate_dspark_markov_blob(data: bytes) -> tuple[int, int]:
@@ -418,8 +478,10 @@ def pack_ace_gguf_to_qtts(
     omit_vk_blob: bool = False,
 ) -> tuple[bytes, int]:
     """Extract, strictly validate shapes, stream-quantize embeddings, and write ACE `.qtts`."""
-    if embed_quant != "q8":
-        raise ValueError(f"Unsupported embed_quant {embed_quant!r}; only 'q8' (Q8_0G32) is supported by QttsContainer")
+    if embed_quant not in SUPPORTED_EMBED_QUANTS:
+        raise ValueError(
+            f"Unsupported embed_quant {embed_quant!r}; expected one of {SUPPORTED_EMBED_QUANTS}"
+        )
     if frames <= 0 or prompt_max <= 0 or lyrics_max <= 0 or text_budget <= 0:
         raise ValueError("frames, prompt_max, lyrics_max, and text_budget must all be > 0")
     if not (MIN_MANIFEST_CAPACITY <= capacity <= MAX_MANIFEST_CAPACITY) or capacity <= frames:
@@ -435,14 +497,22 @@ def pack_ace_gguf_to_qtts(
             raise ValueError(f"Missing required ACE GGUF tensor: {k!r}")
         return weights[k]
 
-    def _q8(blob_name: str, key: str, shape: tuple[int, int], sl: tuple[int, int] | None = None) -> TensorBlob:
+    def _quant_embed(
+        blob_name: str, key: str, shape: tuple[int, int], sl: tuple[int, int] | None = None
+    ) -> TensorBlob:
         rows = shape[0] if sl is None else (sl[1] - sl[0])
-        return TensorBlob(blob_name, TensorModule.TEXT_EMBEDDING, QuantDType.Q8_0G32, 32, (rows, shape[1]), _quantize_q8_0_g32_chunked(_req(key), shape, blob_name, row_slice=sl))
+        if embed_quant == "q4":
+            dtype = QuantDType.Q4_0G32
+            payload = _quantize_q4_0_g32_chunked(_req(key), shape, blob_name, row_slice=sl)
+        else:
+            dtype = QuantDType.Q8_0G32
+            payload = _quantize_q8_0_g32_chunked(_req(key), shape, blob_name, row_slice=sl)
+        return TensorBlob(blob_name, TensorModule.TEXT_EMBEDDING, dtype, 32, (rows, shape[1]), payload)
 
     blobs = [
-        _q8("ace.prompt.embed_tokens", "dit/prompt_encoder.embed_tokens.weight", (TEXT_VOCAB_ROWS, 1024)),
-        _q8("ace.lyrics.embed_tokens", "dit/lyrics_encoder.embed_tokens.weight", (TEXT_VOCAB_ROWS, 1024)),
-        _q8("ace.lm.text_embed_tokens", "lm/model.language_model.embed_tokens.weight", (LM_TOTAL_ROWS, 2048), (0, LM_MUSIC_FIRST)),
+        _quant_embed("ace.prompt.embed_tokens", "dit/prompt_encoder.embed_tokens.weight", (TEXT_VOCAB_ROWS, 1024)),
+        _quant_embed("ace.lyrics.embed_tokens", "dit/lyrics_encoder.embed_tokens.weight", (TEXT_VOCAB_ROWS, 1024)),
+        _quant_embed("ace.lm.text_embed_tokens", "lm/model.language_model.embed_tokens.weight", (LM_TOTAL_ROWS, 2048), (0, LM_MUSIC_FIRST)),
         _typed_blob("ace.lm.music_embed_tokens", _dequant_slice_f32(_req("lm/model.language_model.embed_tokens.weight"), LM_MUSIC_FIRST, LM_TOTAL_ROWS, "ace.lm.music_embed_tokens"), TensorModule.TALKER, QuantDType.F16),
         _typed_blob("ace.lm.norm.weight", _assert_shape(_dequant_f32(weights, "lm/model.language_model.norm.weight"), (2048,), "ace.lm.norm.weight"), TensorModule.TALKER, QuantDType.F32),
     ]
@@ -500,7 +570,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("gguf", type=Path)
     p.add_argument("output", type=Path)
-    p.add_argument("--embed-quant", choices=["q8"], default="q8")
+    p.add_argument("--embed-quant", choices=list(SUPPORTED_EMBED_QUANTS), default="q8")
     p.add_argument("--capacity", type=int, default=DEFAULT_VARLEN_CAPACITY)
     p.add_argument("--frames", type=int, default=DEFAULT_VARLEN_FRAMES)
     p.add_argument("--prompt-max", type=int, default=DEFAULT_PROMPT_MAX)
