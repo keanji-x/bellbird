@@ -63,18 +63,18 @@
       <ol class="post-list" aria-label="Engineering articles">
         <li class="post-item">
           <p class="post-meta">
-            <a href="https://github.com/keanji-x">keanji-x</a> · <time datetime="2026-12-30">Dec 30, 2026</time> · 7 min read · Core ML &amp; Apple Neural Engine
+            <a href="https://github.com/keanji-x">keanji-x</a> · <time datetime="2026-12-30">Dec 30, 2026</time> · 6 min read · Core ML &amp; Apple Neural Engine
           </p>
           <a class="post-link" href="./coreml-ane-checklist/">
             <h2 class="post-title">
               Why your Core ML model isn’t actually running on the Neural Engine
             </h2>
             <p class="post-excerpt">
-              Core ML silently falls back to the CPU when a layout, dtype, or op
-              misses the ANE compiler. Four checks—using
-              <code>MLComputePlan</code>, 4D <code>1×1 Conv2d</code>, uniform
-              FP16 I/O, and explicit compute units—caught almost every surprise
-              while porting bellbird.
+              Core ML silently falls back to the CPU without warnings. Four
+              verification stages—static <code>MLComputePlan</code> auditing,
+              4D FP16 layout and boundary fixes, explicit compute-unit
+              isolation, and cold-start memory and <code>.cpuOnly</code> parity
+              checks—keep models reliably on the Apple Neural Engine.
             </p>
             <span class="post-cta">Read article →</span>
           </a>
