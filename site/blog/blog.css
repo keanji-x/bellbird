@@ -506,6 +506,11 @@ a:hover {
   color: var(--tok-sym);
 }
 
+.tok-cmt {
+  color: var(--ink-muted);
+  font-style: italic;
+}
+
 /* Diagram: MLComputePlan static estimate vs real-device measurement */
 .plan-diagram {
   margin: 1.55em 0;
@@ -676,6 +681,12 @@ a:hover {
   word-break: normal;
 }
 
+.compare-table--4col th.num,
+.compare-table--4col td.num {
+  text-align: right;
+  white-space: nowrap;
+}
+
 /* Compact M3 Pro 4-layer LM latency & memory overhead chart (.lm-chart) */
 .lm-chart {
   margin: 1.6em 0;
@@ -804,6 +815,20 @@ figcaption {
   font-size: 13px;
   line-height: 1.55;
   color: var(--ink-muted);
+}
+
+/* Article figures (responsive plots & diagrams) */
+.article-figure {
+  margin: 1.6em 0;
+}
+
+.article-figure img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 6px;
+  border: 1px solid var(--code-border);
+  background: var(--surface);
 }
 
 /* Callout note */
@@ -986,6 +1011,19 @@ figcaption {
 
   .compare-table tbody td + td {
     border-left: 1px solid var(--rule);
+  }
+
+  .compare-table--4col tbody td.num {
+    text-align: left;
+    white-space: normal;
+  }
+
+  .compare-table--4col tbody td:nth-of-type(3) {
+    border-left: 0;
+  }
+
+  .compare-table--4col tbody td:nth-of-type(n + 3) {
+    border-top: 1px solid var(--rule);
   }
 
   .compare-table tbody td::before {

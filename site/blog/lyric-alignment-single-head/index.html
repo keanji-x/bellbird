@@ -1,0 +1,446 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>
+      Lyric Alignment from a Single Attention Head · bellbird engineering
+    </title>
+    <meta
+      name="description"
+      content="Line-contiguous Viterbi decoding over autoregressive audio-LM attention on Apple Silicon, with empirical timing and streaming limits."
+    />
+    <link
+      rel="canonical"
+      href="https://keanji-x.github.io/bellbird/blog/lyric-alignment-single-head/"
+    />
+    <meta property="og:site_name" content="bellbird" />
+    <meta property="og:type" content="article" />
+    <meta
+      property="og:title"
+      content="Lyric Alignment from a Single Attention Head"
+    />
+    <meta
+      property="og:description"
+      content="Line-contiguous Viterbi decoding over autoregressive audio-LM attention on Apple Silicon, with empirical timing and streaming limits."
+    />
+    <meta
+      property="og:url"
+      content="https://keanji-x.github.io/bellbird/blog/lyric-alignment-single-head/"
+    />
+    <meta
+      property="og:image"
+      content="https://keanji-x.github.io/bellbird/blog/lyric-alignment-single-head/attention-viterbi-heatmap.png"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" href="../../bellbird_logo.svg" />
+    <link rel="stylesheet" href="../blog.css" />
+    <script src="../copy.js" defer></script>
+    <link
+      rel="alternate"
+      type="application/rss+xml"
+      title="bellbird engineering"
+      href="../feed.xml"
+    />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+
+    <header class="site-header">
+      <a class="brand" href="../../">
+        <img width="28" height="28" alt="" src="../../bellbird_logo.svg" />
+        <span>bellbird</span>
+        <span class="brand-section">engineering</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../">Articles</a>
+        <a
+          href="https://github.com/keanji-x/bellbird"
+          target="_blank"
+          rel="noopener"
+          >GitHub ↗</a
+        >
+      </nav>
+    </header>
+
+    <main id="main" class="page-main">
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <a href="../">← All engineering articles</a>
+      </nav>
+
+      <article class="prose">
+        <header class="article-header">
+          <p class="eyebrow eyebrow-topics">
+            Attention · Viterbi · Apple Silicon
+          </p>
+          <h1>Lyric Alignment from a Single Attention Head</h1>
+          <p class="article-subtitle">
+            Line-contiguous Viterbi decoding over autoregressive audio-LM
+            attention on Apple Silicon, with empirical timing and streaming
+            limits.
+          </p>
+          <p class="article-byline">
+            <a class="byline-author" href="https://github.com/keanji-x">keanji-x</a>
+            <span class="byline-sep" aria-hidden="true">·</span>
+            <time datetime="2026-12-30">Dec 30, 2026</time>
+            <span class="byline-sep" aria-hidden="true">·</span>
+            <span>5 min read</span>
+          </p>
+        </header>
+
+        <p>
+          In bellbird's ACE Music Flash, a single attention head over the lyric
+          prefix carries enough monotonic alignment signal to derive line
+          timestamps without a separate ASR or forced-alignment model. On an
+          Apple M3 Pro running the <code>63.6 s</code>, <code>8</code>-line test
+          track <em>Paper Town</em>, decoding its <code>1,590 × 59</code>
+          attention matrix with a line-contiguous, partial-end Rust Viterbi
+          aligner takes <code>226.08 µs</code> p50 and reduces line-start/end
+          MAE against an independent <code>Whisper base</code> reference from
+          <code>~20–27 s</code> under naive <code>argmax</code>
+          (<code>253</code> backward jumps) to <code>355 ms</code> /
+          <code>1,045 ms</code> unshifted, and <code>755 ms</code> /
+          <code>405 ms</code> with a <code>+700 ms</code> shift.
+          Un-renormalized single-head probabilities and inter-line blank states
+          solve monotonic decoding in microseconds, leaving asymmetric timing
+          calibration and streaming prefix revisions during long interludes as
+          the remaining deployment limits.
+        </p>
+
+        <h2>1. Extracting a Monotonic Signal from One Attention Head</h2>
+
+        <p>
+          In bellbird's Core ML export of ACE Music Flash, slicing one attention
+          head's post-softmax distribution over the prompt prefix yields a
+          monotonic alignment signal on <em>Paper Town</em>. The graph taps head
+          <code>4</code> of the grouped-query attention layer at depth
+          <code>19</code> immediately after
+          <code>softmax(logits, dim=-1)</code> and exports only the first
+          <code>512</code> prefix columns. Leaving those probabilities
+          un-renormalized across the prefix preserves non-vocal drops, letting
+          the lyric columns fall toward zero during instrumental passages.
+        </p>
+
+        <p>
+          Active vocals trace narrow diagonal ridges across consecutive lyric
+          tokens, while pauses and instrumental sections stay dark. Slicing the
+          lyric columns from that prefix yields a
+          <code>[frames × tokens]</code> probability matrix at
+          <code>25 Hz</code> (<code>40 ms</code> per frame)—<code>1,590 × 59</code>
+          on the <code>63.6 s</code>, <code>8</code>-line track
+          <em>Paper Town</em>.
+        </p>
+
+        <p>
+          Naive per-frame <code>argmax</code> fails on this matrix because
+          off-diagonal noise and interlude lookahead spikes scatter stray maxima
+          across the track. Forcing every frame to pick one lyric column
+          produces <code>253</code> backward jumps on <em>Paper Town</em>;
+          spanning each line from its first to its last hit stretches the
+          opening line across the full <code>0–63,600 ms</code> track, driving
+          line-start/end MAE against the <code>Whisper base</code> reference to
+          <code>19,935 ms</code> and <code>26,765 ms</code>. Recovering
+          monotonic timestamps therefore requires an explicit blank state for
+          non-vocal frames and sequence constraints that reject isolated jumps.
+        </p>
+
+        <h2>2. Line-Contiguous, Partial-End Viterbi Decoding</h2>
+
+        <p>
+          Decoding the matrix with a constrained Viterbi trellis over inter-line
+          blank states converts raw single-head probabilities into monotonic
+          line intervals in microseconds. Bellbird's model-agnostic Rust aligner
+          flattens <code>K</code> lyric lines into
+          <code>[B_0, L_0, B_1, L_1, ..., B_K]</code>, placing one blank state
+          before the first line, one between adjacent lines, and one after the
+          final line (<code>68</code> states for <em>Paper Town</em>'s
+          <code>59</code> tokens across <code>8</code> lines).
+        </p>
+
+        <p>
+          Omitting blank states inside lines enforces line contiguity,
+          preventing brief intra-line dips from splitting an active line while
+          allowing consecutive vocal lines to bypass the intervening blank. Each
+          frame accumulates linear probabilities in <code>f64</code>—emitting
+          <code>blank_prob = 0.20</code> in blank states and raw attention
+          probabilities in token states—under three monotonic transitions: stay
+          (<code>s</code>), advance (<code>s - 1</code>), or skip an inter-line
+          blank (<code>s - 2</code>) exclusively at a line's first token.
+        </p>
+
+        <div class="code-block">
+          <div class="code-label">
+            <span class="code-lang">Rust · Line-contiguous Viterbi DP</span>
+            <div class="code-actions">
+              <span class="copy-status" role="status" aria-live="polite"></span>
+              <button
+                type="button"
+                class="copy-code"
+                aria-label="Copy Rust code"
+              >
+                Copy
+              </button>
+            </div>
+          </div>
+          <div
+            class="code-scroll"
+            tabindex="0"
+            role="region"
+            aria-label="Rust code example: line-contiguous Viterbi dynamic programming loop"
+          >
+            <pre><code><span class="tok-cmt">// States: [B_0, L0_toks..., B_1, L1_toks..., ..., B_K]</span>
+<span class="tok-cmt">// Backpointer: 0 = stay (s), 1 = advance (s - 1), 2 = skip blank (s - 2)</span>
+<span class="tok-kw">for</span> t <span class="tok-kw">in</span> <span class="tok-num">1</span>..input.frames {
+    <span class="tok-kw">let</span> row_off = t * n_states;
+    <span class="tok-kw">for</span> (s, &amp;st) <span class="tok-kw">in</span> states.<span class="tok-fn">iter</span>().<span class="tok-fn">enumerate</span>() {
+        <span class="tok-kw">let</span> (<span class="tok-kw">mut</span> best, <span class="tok-kw">mut</span> step) = (prev_dp[s], <span class="tok-num">0u8</span>);
+        <span class="tok-kw">if</span> s &gt;= <span class="tok-num">1</span> &amp;&amp; prev_dp[s - <span class="tok-num">1</span>] &gt; best {
+            (best, step) = (prev_dp[s - <span class="tok-num">1</span>], <span class="tok-num">1</span>);
+        }
+        <span class="tok-kw">if</span> s &gt;= <span class="tok-num">2</span> &amp;&amp; <span class="tok-fn">matches!</span>(st, <span class="tok-type">ViterbiState</span>::<span class="tok-type">Token</span> { line_start: <span class="tok-kw">true</span>, .. }) &amp;&amp; prev_dp[s - <span class="tok-num">2</span>] &gt; best {
+            (best, step) = (prev_dp[s - <span class="tok-num">2</span>], <span class="tok-num">2</span>);
+        }
+        cur_dp[s] = <span class="tok-kw">if</span> best.<span class="tok-fn">is_finite</span>() { best + <span class="tok-fn">emit</span>(t, s) } <span class="tok-kw">else</span> { <span class="tok-type">f64</span>::<span class="tok-sym">NEG_INFINITY</span> };
+        backptr[row_off + s] = step;
+    }
+    <span class="tok-type">std</span>::<span class="tok-type">mem</span>::<span class="tok-fn">swap</span>(&amp;<span class="tok-kw">mut</span> prev_dp, &amp;<span class="tok-kw">mut</span> cur_dp);
+}</code></pre>
+          </div>
+        </div>
+
+        <p>
+          Partial-end backtracking and a line-level post-filter keep truncated
+          tracks and unsung lyrics from producing spurious spans. Rather than
+          forcing termination at <code>B_K</code>, backtracking starts at the
+          highest-scoring state in the final frame, breaking ties earlier so
+          trailing unsung lines stay blank; any line with fewer than
+          <code>3</code> frames (<code>120 ms</code>), a mean emission
+          <code>&lt;= 0.20</code>, or an empty clamped interval is marked
+          unsung.
+        </p>
+
+        <figure class="article-figure">
+          <img
+            src="attention-viterbi-heatmap.png"
+            width="3264"
+            height="1504"
+            alt="Single-head attention and Viterbi lyric alignment heatmap for Paper Town on ACE Music Flash"
+            decoding="async"
+          />
+          <figcaption>
+            Single-head attention and Viterbi lyric alignment
+          </figcaption>
+        </figure>
+
+        <p>
+          Overlaying the unshifted (<code>0 ms</code>) Viterbi path on
+          <em>Paper Town</em>'s attention matrix shows how inter-line blank
+          states absorb lookahead pulses across a long instrumental break. The
+          path follows all eight diagonal staircases while holding in blanks
+          across five short inter-line pauses (<code>1.20–1.72 s</code>), the
+          <code>5.36 s</code> outro (<code>58.24–63.60 s</code>), and the
+          <code>22.28 s</code> central interlude (<code>20.16–42.44 s</code>).
+          During that interlude, horizontal lookahead pulses fire repeatedly
+          along token <code>29</code> (the opening token <code>"Fold"</code> of
+          line 5), exceeding <code>0.20</code> on <code>45</code> frames and
+          peaking at <code>0.957</code> at <code>32.92 s</code>. Full-song
+          global backtracking leaves those interlude pulses in blank because the
+          cumulative score along the true chorus diagonal starting at
+          <code>42.44 s</code> (unshifted decoded start) far outweighs isolated
+          bursts.
+        </p>
+
+        <p>
+          Because this <code>68</code>-state trellis uses only two swapped
+          <code>f64</code> rows and 1-byte backpointers, global backtracking
+          adds microsecond-scale overhead on Apple Silicon. Across independent
+          processes on an Apple M3 Pro (<code>30</code> warmups and
+          <code>500</code> timed runs per prefix under the default
+          <code>+700 ms</code> configuration, which runs the identical DP as
+          <code>0 ms</code>; matrix re-decoding and result construction only,
+          excluding model loading and audio generation), decoding all
+          <code>1,590</code> frames takes <code>226.08 µs</code> p50
+          (<code>230.46 µs</code> p95), and <code>100</code>- to
+          <code>1,500</code>-frame prefixes take <code>41.04–214.25 µs</code>
+          p50. With decoding well below a millisecond, deployment quality is
+          bounded by timing calibration and streaming prefix stability.
+        </p>
+
+        <h2>3. Timing Calibration and Streaming Prefix Limits</h2>
+
+        <p>
+          Comparing <em>Paper Town</em>'s decoded intervals against an
+          independent ASR transcript and truncated streaming prefixes exposes
+          two practical limits: asymmetric boundary calibration and premature
+          prefix emissions during long interludes. Without human labels, we ran
+          an independent local <code>Whisper base</code> transcription on the
+          peak-normalized stereo audio and sequentially matched
+          <code>54/58</code> lowercase lyric words to obtain reference bounds
+          for all <code>8</code> lines. <code>Whisper base</code> serves only
+          as an independent ASR reference rather than human ground truth, and
+          because all <code>8</code> lines matched in ASR and were decoded as
+          sung, this track does not measure missed-line recall. Against those
+          bounds, the table below compares naive <code>argmax</code>, unshifted
+          <code>Viterbi (0 ms)</code>, and bellbird's default
+          <code>+700 ms</code> causal-lookahead shift
+          (<code>Viterbi (+700 ms)</code>) to evaluate monotonic decoding and
+          constant-offset calibration.
+        </p>
+
+        <figure class="table-figure">
+          <div
+            class="table-wrap"
+            tabindex="0"
+            role="region"
+            aria-label="Comparison of line start and end offsets and MAE against Whisper base reference for argmax, Viterbi (0 ms), and Viterbi (+700 ms)"
+          >
+            <table class="compare-table compare-table--4col">
+              <thead>
+                <tr>
+                  <th scope="col">Method</th>
+                  <th scope="col" class="num">Start mean offset (ms)</th>
+                  <th scope="col" class="num">Start MAE (ms)</th>
+                  <th scope="col" class="num">End mean offset (ms)</th>
+                  <th scope="col" class="num">End MAE (ms)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <code>argmax</code>
+                  </th>
+                  <td class="num" data-label="Start mean offset (ms)">
+                    <code>-19,935</code>
+                  </td>
+                  <td class="num" data-label="Start MAE (ms)">
+                    <code>19,935</code>
+                  </td>
+                  <td class="num" data-label="End mean offset (ms)">
+                    <code>+26,765</code>
+                  </td>
+                  <td class="num" data-label="End MAE (ms)">
+                    <code>26,765</code>
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <code>Viterbi (0 ms)</code>
+                  </th>
+                  <td class="num" data-label="Start mean offset (ms)">
+                    <code>+55</code>
+                  </td>
+                  <td class="num" data-label="Start MAE (ms)">
+                    <code>355</code>
+                  </td>
+                  <td class="num" data-label="End mean offset (ms)">
+                    <code>-1,045</code>
+                  </td>
+                  <td class="num" data-label="End MAE (ms)">
+                    <code>1,045</code>
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <code>Viterbi (+700 ms)</code>
+                  </th>
+                  <td class="num" data-label="Start mean offset (ms)">
+                    <code>+755</code>
+                  </td>
+                  <td class="num" data-label="Start MAE (ms)">
+                    <code>755</code>
+                  </td>
+                  <td class="num" data-label="End mean offset (ms)">
+                    <code>-345</code>
+                  </td>
+                  <td class="num" data-label="End MAE (ms)">
+                    <code>405</code>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <figcaption>
+            Offsets are prediction minus <code>Whisper base</code> reference
+            (negative = early) over all 8 lines of Paper Town
+            (<code>63.6 s</code>).
+          </figcaption>
+        </figure>
+
+        <p>
+          Applying a constant lookahead shift improves line ends at the direct
+          expense of line starts. Moving from <code>0 ms</code> to
+          <code>+700 ms</code> cuts line-end MAE by <code>640 ms</code> and
+          lowers equal-weight start/end MAE from <code>700 ms</code> to
+          <code>580 ms</code>, while raising line-start MAE by
+          <code>400 ms</code>. Across a <code>100 ms</code> sweep
+          (<code>0–1,200 ms</code>), start MAE minimizes at
+          <code>0–100 ms</code> (<code>355 ms</code>), end MAE minimizes at
+          <code>1,000 ms</code> (<code>325 ms</code>), and equal-weight MAE
+          reaches <code>555 ms</code> at <code>+500 ms</code>. Because Whisper
+          often assigns adjacent line ends and starts to the same timestamp and
+          may absorb pre-vocal silence into an opening word, a single
+          <code>63.6 s</code>, <code>8</code>-line track cannot establish
+          <code>+700 ms</code> or any fixed scalar as a universal
+          causal-lookahead constant.
+        </p>
+
+        <p>
+          Re-decoding growing prefixes exposes a second limit: microsecond
+          latency does not guarantee stable incremental line emissions during
+          live generation. Decoding <code>100</code>, <code>300</code>,
+          <code>700</code>, and <code>1,500</code>-frame prefixes with
+          <code>+700 ms</code> shift marks <code>1</code>, <code>3</code>,
+          <code>5</code>, and <code>8</code> lines as sung. At
+          <code>700</code> frames (<code>28.0 s</code>), a five-frame lookahead
+          burst on token <code>29</code> (peaking at <code>0.936</code>)
+          triggers line 5 early inside the interlude at
+          <code>24.58–25.06 s</code> (<code>+700 ms</code>); once the full
+          chorus enters by <code>1,500</code> frames (<code>60.0 s</code>),
+          global backtracking retracts that span into blank and places line 5 at
+          <code>43.14–47.14 s</code> (ASR reference
+          <code>41.84–48.10 s</code>). Streaming consumers driven by incremental
+          prefix re-decoding must therefore treat recent line transitions after
+          long blanks as revisable rather than immutable.
+        </p>
+
+        <hr class="article-divider" />
+
+        <p>
+          The complete pure-Rust aligner lives in
+          <a
+            href="https://github.com/keanji-x/bellbird/blob/main/crates/voice-align/src/lyric_align.rs"
+            target="_blank"
+            rel="noopener"
+            ><code>crates/voice-align/src/lyric_align.rs</code></a
+          >
+          in the public
+          <a
+            href="https://github.com/keanji-x/bellbird"
+            target="_blank"
+            rel="noopener"
+            ><code>keanji-x/bellbird</code></a
+          >
+          repository.
+        </p>
+
+        <p>Curious how it sounds? <a href="../../en.html">Listen to offline music samples generated on-device with bellbird.</a></p>
+      </article>
+    </main>
+
+    <footer class="site-footer">
+      <span>bellbird · Open-source offline neural audio</span>
+      <div class="footer-links">
+        <a href="../feed.xml">RSS</a>
+        <a href="../">← All articles</a>
+        <a href="../../">bellbird home</a>
+        <a
+          href="https://github.com/keanji-x/bellbird"
+          target="_blank"
+          rel="noopener"
+          >GitHub ↗</a
+        >
+      </div>
+    </footer>
+  </body>
+</html>
