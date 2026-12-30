@@ -203,12 +203,13 @@ a:hover {
 }
 
 .post-item {
+  padding-top: 28px;
   border-bottom: 1px solid var(--rule);
 }
 
 .post-link {
   display: block;
-  padding: 28px 0;
+  padding-bottom: 28px;
   text-decoration: none;
   color: inherit;
 }
