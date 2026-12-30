@@ -1,0 +1,982 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>
+      Quantizing ACE Music v1 Flash on Apple Silicon · bellbird engineering
+    </title>
+    <meta
+      name="description"
+      content="What breaks under 4-bit, what holds in 6-bit and 8-bit, and how we separated real quantization loss from Apple Neural Engine compiler bugs while slimming ACE Music v1 Flash from 5.39 GB to 3.94 GB."
+    />
+    <link
+      rel="canonical"
+      href="https://keanji-x.github.io/bellbird/blog/quantizing-ace-music-apple-silicon/"
+    />
+    <meta property="og:site_name" content="bellbird" />
+    <meta property="og:type" content="article" />
+    <meta
+      property="og:title"
+      content="Quantizing ACE Music v1 Flash on Apple Silicon"
+    />
+    <meta
+      property="og:description"
+      content="What breaks under 4-bit, what holds in 6-bit and 8-bit, and how we separated real quantization loss from Apple Neural Engine compiler bugs while slimming ACE Music v1 Flash from 5.39 GB to 3.94 GB."
+    />
+    <meta
+      property="og:url"
+      content="https://keanji-x.github.io/bellbird/blog/quantizing-ace-music-apple-silicon/"
+    />
+    <meta
+      property="og:image"
+      content="https://keanji-x.github.io/bellbird/social/en.jpg"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" href="../../bellbird_logo.svg" />
+    <link rel="stylesheet" href="../blog.css" />
+    <script src="../copy.js" defer></script>
+    <link
+      rel="alternate"
+      type="application/rss+xml"
+      title="bellbird engineering"
+      href="../feed.xml"
+    />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+
+    <header class="site-header">
+      <a class="brand" href="../../">
+        <img width="28" height="28" alt="" src="../../bellbird_logo.svg" />
+        <span>bellbird</span>
+        <span class="brand-section">engineering</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../">Articles</a>
+        <a
+          href="https://github.com/keanji-x/bellbird"
+          target="_blank"
+          rel="noopener"
+          >GitHub ↗</a
+        >
+      </nav>
+    </header>
+
+    <main id="main" class="page-main">
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <a href="../">← All engineering articles</a>
+      </nav>
+
+      <article class="prose">
+        <header class="article-header">
+          <p class="eyebrow eyebrow-topics">
+            Quantization · Core ML · Apple Silicon
+          </p>
+          <h1>Quantizing ACE Music v1 Flash on Apple Silicon</h1>
+          <p class="article-subtitle">
+            What breaks under 4-bit, what holds in 6-bit and 8-bit, and how we
+            separated real quantization loss from Apple Neural Engine compiler
+            bugs.
+          </p>
+          <p class="article-byline">
+            <a class="byline-author" href="https://github.com/keanji-x">keanji-x</a>
+            <span class="byline-sep" aria-hidden="true">·</span>
+            <time datetime="2026-12-30">Dec 30, 2026</time>
+            <span class="byline-sep" aria-hidden="true">·</span>
+            <span>7 min read</span>
+          </p>
+        </header>
+
+        <p>
+          When you shrink a five-billion-parameter music generator from
+          <code>5.39 GB</code> down to <code>3.94 GB</code> so it fits on a
+          phone or iPad, what actually breaks? That question drove our Core ML
+          slimming pass for ACE Music v1 Flash inside
+          <a
+            href="https://github.com/keanji-x/bellbird"
+            target="_blank"
+            rel="noopener"
+            >bellbird</a
+          >, and two surprises reshaped the work. Several of the harshest
+          metallic artifacts we first blamed on low-bit weights had nothing to
+          do with bit width—they were silent Apple Neural Engine (ANE) compiler
+          bugs that fired even in high precision. Worse, the scariest number in
+          our ablation logs—raw waveform SNR—swung wildly from neural vocoder
+          phase shifts even when spectral metrics barely moved.
+        </p>
+
+        <h2>1. Separate Quantization Loss from Compiler Bugs and Sampling</h2>
+
+        <p>
+          Before changing a single bit width on Apple Silicon, sort every audio
+          defect into three buckets: compiler or runtime bugs, sampling
+          variance, and genuine quantization loss. Skip that triage and you end
+          up bumping precision on a subgraph the compiler is quietly mangling.
+        </p>
+
+        <p>
+          Our worst audio scare—harsh metallic ringing across the entire
+          track—turned out to have nothing to do with weight bit width. Core ML’s
+          built-in ANE <code>F.silu</code> and <code>torch.sigmoid</code> lookup
+          tables hit a coarse <code>0.015</code> max-abs error floor. Amplified
+          through recurrence and ODE steps, that floor dragged the 24-layer
+          Diffusion Transformer (DiT) below <code>9 dB</code> even at high
+          weight precision. Rewriting them with four ordinary ops built on the
+          ANE’s <code>66.21 dB</code> native <code>exp</code>—clamped to
+          non-positive exponents so FP16 never overflows—lifted DiT 24L to
+          <code>26.47 dB</code>:
+        </p>
+
+        <div class="code-block">
+          <div class="code-label">
+            <span class="code-lang">Python · ANE-safe activation fix (ane_layers.py)</span>
+            <div class="code-actions">
+              <span class="copy-status" role="status" aria-live="polite"></span>
+              <button
+                type="button"
+                class="copy-code"
+                aria-label="Copy Python code"
+              >
+                Copy
+              </button>
+            </div>
+          </div>
+          <div
+            class="code-scroll"
+            tabindex="0"
+            role="region"
+            aria-label="Python code example: 7-line sigmoid_fast and silu_fast helpers avoiding the ANE 0.015 activation LUT floor"
+          >
+            <pre><code><span class="tok-kw">def</span> <span class="tok-fn">sigmoid_fast</span>(x):
+    ax = <span class="tok-type">torch</span>.<span class="tok-fn">maximum</span>(x, -x)
+    e_neg = <span class="tok-type">torch</span>.<span class="tok-fn">exp</span>(<span class="tok-type">torch</span>.<span class="tok-fn">clamp</span>(-ax, min=<span class="tok-num">-14.0</span>, max=<span class="tok-num">0.0</span>))
+    num = <span class="tok-type">torch</span>.<span class="tok-fn">exp</span>(<span class="tok-type">torch</span>.<span class="tok-fn">clamp</span>(x, min=<span class="tok-num">-14.0</span>, max=<span class="tok-num">0.0</span>))
+    <span class="tok-kw">return</span> num / (<span class="tok-num">1.0</span> + e_neg)
+
+<span class="tok-kw">def</span> <span class="tok-fn">silu_fast</span>(x):
+    <span class="tok-kw">return</span> x * <span class="tok-fn">sigmoid_fast</span>(x)</code></pre>
+          </div>
+        </div>
+
+        <p>
+          Three more silent ANE compiler and runtime quirks distorted audio or
+          SNR with zero errors:
+        </p>
+
+        <ul>
+          <li>
+            <strong><code>depth_to_space</code> channel scramble.</strong>
+            MIL <code>depth_to_space</code> (<code>pixel_shuffle</code>) fell to
+            <code>0% ANE</code> in FP16 and scrambled channels in INT8 at
+            <code>C = 4096</code>. Pure 4D <code>reshape + permute</code> fixed
+            both.
+          </li>
+          <li>
+            <strong>M1 equal-dim 3D <code>transpose</code> bug.</strong>
+            On M1 (<code>H13G</code>), the ANE compiler mis-fused rank-3
+            equal-dimension <code>transpose(0, 1)</code> into downstream gating,
+            dropping Layer 3 of <code>music0</code> (the first 4-layer LM block)
+            to <code>15.21 dB</code> vs <code>26.91 dB</code> on M3 Pro. Pure 4D
+            ops restored M1 to <code>26.89 dB</code>. On full
+            <code>58.24 s</code> M1 recordings, overall RMS dropped from
+            <code>-9.83</code> to <code>-16.48 dBFS</code> and clipped samples
+            fell from <code>54,473</code> to <code>264</code> (end-to-end M1
+            runs before and after the fix, not a controlled same-seed A/B).
+          </li>
+          <li>
+            <strong>Mixed compute units.</strong> Core ML’s
+            <code>.all</code> setting—instead of
+            <code>.cpuAndNeuralEngine</code>—dragged vocoder SNR down to
+            <code>40.8 dB</code> across engine splits.
+          </li>
+        </ul>
+
+        <p>
+          Stochastic decoding creates a second mirage. At production
+          <code>temp = 0.85</code>, a tiny rounding nudge can flip one
+          autoregressive token and send the track down a different melody—making
+          raw audio diffs meaningless. Verify parity against
+          <code>.cpuOnly</code> first to rule out compiler bugs, then lock
+          ablations to greedy <code>temp = 0.0</code> with a fixed seed and
+          confirm token-for-token identity before blaming bit width.
+        </p>
+
+        <h2>2. Why Blanket 4-Bit Failed—and Our Per-Module Recipe</h2>
+
+        <p>
+          With compiler and sampling noise cleared, blanket 4-bit still failed
+          on M3 Pro—first in hardware support, then in musical coherence. Native
+          <code>int4_block32</code> did not run cleanly on M3 Pro: load time
+          blew up to <code>37.6 s</code>, step latency hit <code>391 ms</code>,
+          and memory spiked by <code>+938 MiB</code>, steering ANE shards onto
+          native <code>INT8_ch</code> and <code>LUT6_g32</code>.
+        </p>
+
+        <p>
+          Even 4-bit palettization (<code>LUT4</code>) lost end to end. At
+          <code>LUT4_g32</code>, the LM cut single-step time by
+          <code>12.5%</code>, yet logit drift slashed DSpark speculative
+          acceptance (<code>avg_commit</code>) by <code>-15%</code>—nearly
+          erasing the gain while causing premature end-of-song cutoffs and
+          low-frequency collapse. Meanwhile our 5-layer speculative draft model
+          (<code>dspark_draft</code>) at <code>LUT4</code> dropped to
+          <code>cos = 0.888</code> and burned <em>more</em> energy than 6-bit
+          (<code>80.0</code> vs <code>72.0 mJ</code>), while 4-bit DiT fell to
+          <code>cos = 0.826</code>.
+        </p>
+
+        <p>
+          Instead of a blanket bit width, we matched each stage’s precision to
+          its bottleneck in <code>tools/ace-flash/coreml/quant_rules.py</code>.
+        </p>
+
+        <figure class="table-figure">
+          <div
+            class="table-wrap"
+            tabindex="0"
+            role="region"
+            aria-label="Per-module quantization recipe for ACE Music v1 Flash Slim v2 on Apple Silicon"
+          >
+            <table class="compare-table">
+              <thead>
+                <tr>
+                  <th scope="col">Module (execution target)</th>
+                  <th scope="col">Slim v2 format</th>
+                  <th scope="col">Measured rationale</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <code>music0..5</code> (6×4L LM) &amp;
+                    <code>dspark_draft</code> (5L) · ANE
+                  </th>
+                  <td data-label="Slim v2 format">
+                    <span class="metric-val"><code>LUT6_g32</code></span>
+                  </td>
+                  <td data-label="Measured rationale">
+                    <code>group=32</code> cuts energy <code>22%</code> vs
+                    <code>group=16</code>; <code>cos 0.991–0.997</code>,
+                    preserves DSpark <code>avg_commit = 2.73</code>
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <code>dspark_append</code> · ANE
+                  </th>
+                  <td data-label="Slim v2 format">
+                    <span class="metric-val"><code>FP16</code></span>
+                  </td>
+                  <td data-label="Measured rationale">
+                    Small KV-projection graph; kept in <code>FP16</code> where
+                    compression saves negligible space
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <code>head_raw</code> · ANE
+                  </th>
+                  <td data-label="Slim v2 format">
+                    <span class="metric-val"><code>W8</code> (<code>INT8</code>)</span>
+                    <span class="metric-sub"><code>67.18 MB</code></span>
+                  </td>
+                  <td data-label="Measured rationale">
+                    Compact 8-bit vocabulary projection paired with the
+                    <code>LUT6_g32</code> LM
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <code>dit0_a..dit2_b</code> (6×4L DiT) · ANE
+                  </th>
+                  <td data-label="Slim v2 format">
+                    <span class="metric-val"><code>BF16 → LUT6_g32</code></span>
+                    <span class="metric-sub">Gen-1: <code>INT8_ch</code></span>
+                  </td>
+                  <td data-label="Measured rationale">
+                    Palettized directly from BF16 source; holds
+                    <code>28.23 dB</code> latents
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    24L text towers (<code>prompt</code> / <code>lyrics</code>) ·
+                    Rust CPU
+                  </th>
+                  <td data-label="Slim v2 format">
+                    <span class="metric-val"><code>Q4_0G32</code></span>
+                  </td>
+                  <td data-label="Measured rationale">
+                    Run once per track; holds <code>32.47 dB</code> latents and
+                    <code>28.33 dB</code> STFT
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    3×248k embedding tables · Rust CPU
+                  </th>
+                  <td data-label="Slim v2 format">
+                    <span class="metric-val"><code>Q4_0G32</code></span>
+                  </td>
+                  <td data-label="Measured rationale">
+                    CPU lookup tables; <code>84/84</code> greedy LM steps exact
+                    match
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <code>vocoder_256_a/b</code> (two-shard) · ANE
+                  </th>
+                  <td data-label="Slim v2 format">
+                    <span class="metric-val">Pure <code>FP16</code></span>
+                  </td>
+                  <td data-label="Measured rationale">
+                    8 GB OOM was activation-bound, not weight-bound; two-shard
+                    strip decoding (<code>T = 160</code>) protects waveform
+                    fidelity
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <figcaption>
+            Slim v2 (<code>ace-coreml-v2</code>) mixed-precision recipe: 4-bit
+            on CPU text stages, 6-bit/8-bit on ANE backbones, and pure
+            <code>FP16</code> on the activation-bound vocoder.
+          </figcaption>
+        </figure>
+
+        <p>
+          Watch for one numerical trap before compressing BF16 checkpoints.
+          Subnormal rows around <code>1e-38</code> are non-zero in BF16/FP32,
+          yet an IEEE-754 FP16 per-channel symmetric INT8 scale
+          (<code>max(|row|) / 127</code>) flushes to exact <code>0.0</code>
+          below <code>127 × 2^-25 ≈ 3.785e-6</code>, turning dead rows into
+          <code>0/0</code> NaNs. Our exporter guards every 2D weight matrix in
+          <code>fix_dead_zero_rows</code> with a <code>4e-6</code> engineering
+          guard threshold (<code>FP16_INT8_SCALE_UNDERFLOW_THRESHOLD = 4e-6</code>),
+          bumping only rows below it to <code>eps = 1e-4</code> without mutating
+          small valid FP16 weights.
+        </p>
+
+        <div class="code-block">
+          <div class="code-label">
+            <span class="code-lang">Python · BF16 dead-zero row guard (quant_rules.py)</span>
+            <div class="code-actions">
+              <span class="copy-status" role="status" aria-live="polite"></span>
+              <button
+                type="button"
+                class="copy-code"
+                aria-label="Copy Python code"
+              >
+                Copy
+              </button>
+            </div>
+          </div>
+          <div
+            class="code-scroll"
+            tabindex="0"
+            role="region"
+            aria-label="Python code example: fix_dead_zero_rows helper preventing FP16 quantization NaN scales"
+          >
+            <pre><code><span class="tok-type">FP16_INT8_SCALE_UNDERFLOW_THRESHOLD</span> = <span class="tok-num">4e-6</span>
+<span class="tok-type">DEAD_ZERO_ROW_EPS</span> = <span class="tok-num">1e-4</span>
+
+<span class="tok-kw">def</span> <span class="tok-fn">fix_dead_zero_rows</span>(w: <span class="tok-type">np.ndarray</span>, eps: <span class="tok-type">float</span> = <span class="tok-type">DEAD_ZERO_ROW_EPS</span>) -&gt; <span class="tok-type">np.ndarray</span>:
+    detect_thresh = <span class="tok-fn">min</span>(eps, <span class="tok-type">FP16_INT8_SCALE_UNDERFLOW_THRESHOLD</span>)
+    out = w.<span class="tok-fn">copy</span>()
+    <span class="tok-kw">if</span> out.ndim == <span class="tok-num">2</span>:
+        dead_rows = <span class="tok-type">np</span>.<span class="tok-fn">max</span>(<span class="tok-type">np</span>.<span class="tok-fn">abs</span>(out), axis=<span class="tok-num">1</span>) &lt; detect_thresh
+        out[dead_rows, <span class="tok-num">0</span>] = <span class="tok-type">np</span>.<span class="tok-fn">asarray</span>(eps, dtype=out.dtype)
+    <span class="tok-kw">return</span> out</code></pre>
+          </div>
+        </div>
+
+        <h2>3. Reversing Our Call on 6-Bit DiT</h2>
+
+        <p>
+          Our move to direct BF16 export didn’t just expose dead-zero rows—it
+          overturned our earlier verdict on 6-bit DiT. In Gen-1
+          (<code>ace-coreml-v1</code>, <code>5.39 GB</code>), we had already
+          ruled 6-bit out: exporting from pre-quantized GGUF weights left
+          <code>INT8_ch</code> ahead of <code>LUT6</code> by
+          <code>+9.10 dB</code> with only a <code>~2 ms</code> per-shard latency
+          difference. When download budgets tightened for Slim v2
+          (<code>ace-coreml-v2</code>, <code>3.94 GB</code>), we re-tested 6-bit
+          by palettizing straight from the BF16 source weights to avoid double
+          quantization across ODE steps. Locked end to end at
+          <code>temp = 0.0</code> (<code>625/625</code> identical LM tokens),
+          <code>LUT6_g32</code> jumped to <code>28.23 dB</code>
+          (<code>cos 0.9992</code>)—turning a rejected option into a drop-in
+          swap.
+        </p>
+
+        <p>
+          Do not credit the whole <code>5.39 GB → 3.94 GB</code> download drop
+          (<code>-1,376.83 MiB</code> zipped, <code>-26.8%</code>;
+          <code>5.66 GB → 4.21 GB</code>, or <code>-1,382.86 MiB</code>
+          unpacked) to DiT alone. Nearly 70% of the savings came from moving
+          embeddings and 24-layer text towers to 4-bit on CPU, alongside
+          <code>DEFLATE-1</code> <code>.qtts</code> compression and
+          unused-artifact cleanup—more than enough to absorb the two-shard
+          vocoder (<code>T = 160</code>) we introduced for 8 GB iPads.
+        </p>
+
+        <figure class="article-figure">
+          <svg
+            viewBox="0 0 380 478"
+            role="img"
+            aria-labelledby="slim-chart-title slim-chart-desc"
+            style="display:block;width:100%;max-width:440px;height:auto;margin:0 auto;border-radius:6px;border:1px solid var(--code-border);background:var(--surface);"
+          >
+            <title id="slim-chart-title">
+              ACE Music v1 Flash download slimming breakdown from 5.39 GB to 3.94 GB
+            </title>
+            <desc id="slim-chart-desc">
+              Horizontal bar chart comparing delivered ace-coreml-v1 (5.39 GB download, 5.66 GB
+              unpacked) to ace-coreml-v2 (3.94 GB download, 4.21 GB unpacked; delivered net
+              reduction -1,376.83 MiB zipped / -26.8% and -1,382.86 MiB unpacked), followed by
+              itemized M3 Pro ablation deltas in MiB: 3x248k Q4 embeddings (-484.76 MiB),
+              24L Q4 text towers (-476.00 MiB), DiT LUT6_g32 (-169.23 MiB zip / -325.92 MiB
+              disk), DEFLATE-1 .qtts compression (-163.59 MiB zip only), unused artifacts
+              removed (-83.23 MiB zip / -96.07 MiB disk), and two-shard vocoder T=160 ablation
+              offset (+14.5 MiB zip / +16.5 MiB disk), summing to -1,362.31 MiB zip and
+              -1,366.25 MiB disk before reconciling with the delivered two-shard vocoder size.
+            </desc>
+
+            <!-- Header -->
+            <text
+              x="16"
+              y="26"
+              fill="#2c2d28"
+              font-family="Georgia, 'Times New Roman', serif"
+              font-size="14.5"
+              font-weight="600"
+            >
+              Bundle slimming: 5.39 GB → 3.94 GB
+            </text>
+            <text
+              x="16"
+              y="44"
+              fill="#5f5c54"
+              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+              font-size="12"
+            >
+              Download −26.8% · Unpacked 5.66 → 4.21 GB
+            </text>
+
+            <!-- Section A: Whole bundle -->
+            <text
+              x="16"
+              y="70"
+              fill="#5f5c54"
+              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+              font-size="11"
+              font-weight="600"
+              letter-spacing="0.06em"
+            >
+              DELIVERED ARCHIVE TOTAL
+            </text>
+
+            <!-- Gen-1 bar -->
+            <text
+              x="16"
+              y="90"
+              fill="#3f3e39"
+              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+              font-size="12.5"
+            >
+              Gen-1 (ace-coreml-v1)
+            </text>
+            <text
+              x="364"
+              y="90"
+              text-anchor="end"
+              fill="#2c2d28"
+              font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              font-size="12"
+              font-weight="600"
+            >
+              5.39 GB (5.66 disk)
+            </text>
+            <rect x="16" y="96" width="348" height="12" rx="3" fill="#9a968b" />
+
+            <!-- Slim v2 bar -->
+            <text
+              x="16"
+              y="128"
+              fill="#2c2d28"
+              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+              font-size="12.5"
+              font-weight="600"
+            >
+              Slim v2 (ace-coreml-v2)
+            </text>
+            <text
+              x="364"
+              y="128"
+              text-anchor="end"
+              fill="#2c2d28"
+              font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              font-size="12"
+              font-weight="600"
+            >
+              3.94 GB (4.21 disk)
+            </text>
+            <rect x="16" y="134" width="348" height="12" rx="3" fill="#e6e3da" />
+            <rect x="16" y="134" width="255" height="12" rx="3" fill="#4f6b84" />
+
+            <!-- Divider -->
+            <line x1="16" y1="164" x2="364" y2="164" stroke="#d4d1c5" stroke-width="1" />
+
+            <!-- Section B: Breakdown -->
+            <text
+              x="16"
+              y="184"
+              fill="#5f5c54"
+              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+              font-size="11"
+              font-weight="600"
+              letter-spacing="0.06em"
+            >
+              M3 PRO ABLATION DELTAS (MiB · ZIP / DISK)
+            </text>
+
+            <!-- Row 1: Embeddings -->
+            <text
+              x="16"
+              y="206"
+              fill="#3f3e39"
+              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+              font-size="12.5"
+            >
+              Embeddings (Q4)
+            </text>
+            <text
+              x="364"
+              y="206"
+              text-anchor="end"
+              fill="#3f3e39"
+              font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              font-size="12"
+            >
+              −484.76 MiB
+            </text>
+            <rect x="16" y="212" width="348" height="10" rx="3" fill="#efede6" />
+            <rect x="16" y="212" width="348" height="10" rx="3" fill="#6b4e34" />
+
+            <!-- Row 2: Text towers -->
+            <text
+              x="16"
+              y="242"
+              fill="#3f3e39"
+              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+              font-size="12.5"
+            >
+              24L text towers (Q4)
+            </text>
+            <text
+              x="364"
+              y="242"
+              text-anchor="end"
+              fill="#3f3e39"
+              font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              font-size="12"
+            >
+              −476.00 MiB
+            </text>
+            <rect x="16" y="248" width="348" height="10" rx="3" fill="#efede6" />
+            <rect x="16" y="248" width="342" height="10" rx="3" fill="#846548" />
+
+            <!-- Row 3: DiT LUT6_g32 -->
+            <text
+              x="16"
+              y="278"
+              fill="#2c2d28"
+              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+              font-size="12.5"
+              font-weight="600"
+            >
+              DiT (LUT6_g32)
+            </text>
+            <text
+              x="364"
+              y="278"
+              text-anchor="end"
+              fill="#2c2d28"
+              font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              font-size="12"
+              font-weight="600"
+            >
+              −169.23 zip · −325.92 disk
+            </text>
+            <rect x="16" y="284" width="348" height="10" rx="3" fill="#efede6" />
+            <rect x="16" y="284" width="121" height="10" rx="3" fill="#4f6b84" />
+
+            <!-- Row 4: Archive DEFLATE-1 -->
+            <text
+              x="16"
+              y="314"
+              fill="#3f3e39"
+              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+              font-size="12.5"
+            >
+              .qtts DEFLATE-1
+            </text>
+            <text
+              x="364"
+              y="314"
+              text-anchor="end"
+              fill="#3f3e39"
+              font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              font-size="12"
+            >
+              −163.59 zip only
+            </text>
+            <rect x="16" y="320" width="348" height="10" rx="3" fill="#efede6" />
+            <rect x="16" y="320" width="117" height="10" rx="3" fill="#2d5954" />
+
+            <!-- Row 5: Unused artifacts -->
+            <text
+              x="16"
+              y="350"
+              fill="#3f3e39"
+              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+              font-size="12.5"
+            >
+              Unused artifacts
+            </text>
+            <text
+              x="364"
+              y="350"
+              text-anchor="end"
+              fill="#3f3e39"
+              font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              font-size="12"
+            >
+              −83.23 zip · −96.07 disk
+            </text>
+            <rect x="16" y="356" width="348" height="10" rx="3" fill="#efede6" />
+            <rect x="16" y="356" width="60" height="10" rx="3" fill="#9a968b" />
+
+            <!-- Row 6: Two-shard vocoder offset -->
+            <text
+              x="16"
+              y="386"
+              fill="#78443d"
+              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+              font-size="12.5"
+            >
+              Two-shard vocoder*
+            </text>
+            <text
+              x="364"
+              y="386"
+              text-anchor="end"
+              fill="#78443d"
+              font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              font-size="12"
+            >
+              +14.5 zip · +16.5 disk
+            </text>
+            <rect x="16" y="392" width="348" height="10" rx="3" fill="#efede6" />
+            <rect x="16" y="392" width="10" height="10" rx="3" fill="#9c5646" />
+
+            <!-- Footer divider & reconciled sums -->
+            <line x1="16" y1="418" x2="364" y2="418" stroke="#d4d1c5" stroke-width="1" />
+            <text
+              x="16"
+              y="438"
+              fill="#5f5c54"
+              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+              font-size="12"
+            >
+              Ablation sum
+            </text>
+            <text
+              x="364"
+              y="438"
+              text-anchor="end"
+              fill="#5f5c54"
+              font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              font-size="12"
+            >
+              −1,362.31 zip · −1,366.25 disk
+            </text>
+            <text
+              x="16"
+              y="460"
+              fill="#2c2d28"
+              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+              font-size="12"
+              font-weight="600"
+            >
+              Delivered net
+            </text>
+            <text
+              x="364"
+              y="460"
+              text-anchor="end"
+              fill="#2c2d28"
+              font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              font-size="12"
+              font-weight="600"
+            >
+              −1,376.83 zip · −1,382.86 disk
+            </text>
+          </svg>
+          <figcaption>
+            Delivered <code>ace-coreml-v1</code> → <code>ace-coreml-v2</code>
+            archive net reduction is <code>−1,376.83 MiB</code> zipped
+            (<code>5.39 → 3.94 GB</code>, <code>−26.8%</code>) and
+            <code>−1,382.86 MiB</code> unpacked (<code>5.66 → 4.21 GB</code>).
+            Component bars show the standalone M3 Pro ablation deltas (sum
+            <code>−1,362.31 MiB</code> zip / <code>−1,366.25 MiB</code>
+            unpacked, including the ablation’s <code>+14.5</code> zip /
+            <code>+16.5 MiB</code> unpacked two-shard vocoder estimate); the
+            delivered archive totals differ slightly because the final two-shard
+            vocoder and bundle packaging were repacked together.
+          </figcaption>
+        </figure>
+
+        <p>
+          To isolate each stage’s fidelity on Apple M3 Pro, we locked decoding
+          to <code>temp = 0.0</code> with fixed seeds. Every pair matched
+          <code>625/625</code> LM tokens verbatim.
+        </p>
+
+        <figure class="table-figure">
+          <div
+            class="table-wrap"
+            tabindex="0"
+            role="region"
+            aria-label="Isolated temp=0.0 625-token ablation metrics on Apple M3 Pro for Q4 text towers and DiT LUT6_g32"
+          >
+            <table class="compare-table compare-table--4col">
+              <thead>
+                <tr>
+                  <th scope="col">Isolated pair (<code>625/625</code> LM tokens)</th>
+                  <th scope="col" class="num">DiT Latents</th>
+                  <th scope="col" class="num">STFT Mag</th>
+                  <th scope="col" class="num">Log-STFT</th>
+                  <th scope="col" class="num">WAV PCM</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    Text towers <code>Q8 → Q4</code> (<code>Q8</code> embeddings)
+                  </th>
+                  <td class="num" data-label="DiT Latents">
+                    <span class="metric-val"><code>32.47 dB</code></span>
+                    <span class="metric-sub"><code>cos 0.999717</code></span>
+                  </td>
+                  <td class="num" data-label="STFT Mag">
+                    <span class="metric-val"><code>28.33 dB</code></span>
+                    <span class="metric-sub"><code>cos 0.999267</code></span>
+                  </td>
+                  <td class="num" data-label="Log-STFT">
+                    <span class="metric-val"><code>25.62 dB</code></span>
+                  </td>
+                  <td class="num" data-label="WAV PCM">
+                    <span class="metric-val"><code>14.37 dB</code></span>
+                    <span class="metric-sub"><code>cos 0.9817</code></span>
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <code>DiT</code> <code>INT8_ch → LUT6_g32</code> (<code>Q8</code> text/vocab)
+                  </th>
+                  <td class="num" data-label="DiT Latents">
+                    <span class="metric-val"><code>28.23 dB</code></span>
+                    <span class="metric-sub"><code>cos 0.999248</code></span>
+                  </td>
+                  <td class="num" data-label="STFT Mag">
+                    <span class="metric-val"><code>28.43 dB</code></span>
+                    <span class="metric-sub"><code>cos 0.999284</code></span>
+                  </td>
+                  <td class="num" data-label="Log-STFT">
+                    <span class="metric-val"><code>24.66 dB</code></span>
+                  </td>
+                  <td class="num" data-label="WAV PCM">
+                    <span class="metric-val"><code>16.99 dB</code></span>
+                    <span class="metric-sub"><code>cos 0.98998</code></span>
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    Text towers <code>Q8 → Q4</code> (<code>Q4</code> embeddings)
+                  </th>
+                  <td class="num" data-label="DiT Latents">
+                    <span class="metric-val"><code>33.14 dB</code></span>
+                    <span class="metric-sub"><code>cos 0.999758</code></span>
+                  </td>
+                  <td class="num" data-label="STFT Mag">
+                    <span class="metric-val"><code>28.08 dB</code></span>
+                    <span class="metric-sub"><code>cos 0.999233</code></span>
+                  </td>
+                  <td class="num" data-label="Log-STFT">
+                    <span class="metric-val"><code>26.31 dB</code></span>
+                  </td>
+                  <td class="num" data-label="WAV PCM">
+                    <span class="metric-val"><code>13.97 dB</code></span>
+                    <span class="metric-sub"><code>cos 0.9799</code></span>
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <code>DiT</code> <code>INT8_ch → LUT6_g32</code> (<code>Q4</code> text/vocab)
+                  </th>
+                  <td class="num" data-label="DiT Latents">
+                    <span class="metric-val"><code>28.35 dB</code></span>
+                    <span class="metric-sub"><code>cos 0.999268</code></span>
+                  </td>
+                  <td class="num" data-label="STFT Mag">
+                    <span class="metric-val"><code>26.50 dB</code></span>
+                    <span class="metric-sub"><code>cos 0.998880</code></span>
+                  </td>
+                  <td class="num" data-label="Log-STFT">
+                    <span class="metric-val"><code>25.21 dB</code></span>
+                  </td>
+                  <td class="num" data-label="WAV PCM">
+                    <span class="metric-val"><code>16.15 dB</code></span>
+                    <span class="metric-sub"><code>cos 0.9878</code></span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <figcaption>
+            Controlled <code>temp = 0.0</code> ablations on Apple M3 Pro with
+            <code>625/625</code> (100%) identical LM tokens per pair.
+          </figcaption>
+        </figure>
+
+        <p>
+          In the isolated <code>DiT INT8_ch → LUT6_g32</code> comparison
+          (<code>temp = 0.0</code>, <code>625/625</code> locked LM tokens), warm
+          25-second flow added just <code>+84 ms</code> (<code>+1.3%</code>),
+          while max warm load improved from <code>109.0 ms</code> to
+          <code>92.2 ms</code>. DiT shards stayed at
+          <code>96.10%–96.22%</code> ANE cost share with <code>0 GPU</code> ops
+          and <code>0</code> E5RT cache evictions.
+        </p>
+
+        <h2>4. Objective Metrics vs. Open Listening</h2>
+
+        <p>
+          Glance at the rightmost column above and <code>13.97–16.99 dB</code>
+          WAV PCM SNR looks alarming. That gap between raw waveform error and
+          spectral fidelity is why we keep objective metrics and informal
+          listening checks strictly separate.
+        </p>
+
+        <h3>Objective metrics</h3>
+
+        <p>
+          Sample-level WAV PCM SNR is acutely phase-sensitive: a tiny phase
+          shift out of a neural vocoder reads as large waveform error even when
+          timbre barely moves. On those same clips, phase-invariant STFT
+          magnitude held <code>26.50–28.43 dB</code>
+          (<code>cos 0.9989–0.9993</code>) and Log-STFT held
+          <code>24.66–26.31 dB</code>. Even the <code>Q4</code> text-tower swap
+          logged <code>14.37 dB</code> in PCM while keeping DiT latents at
+          <code>32.47 dB</code>.
+        </p>
+
+        <p>
+          In the production-sampling <code>temp = 0.85</code> run with
+          <code>Q4</code> embeddings, <code>Q4</code> text towers, and
+          <code>LUT6_g32</code> DiT, output stayed clean at
+          <code>clip = 0</code>, <code>peak = 0.9527</code>,
+          <code>rms = -16.61 dBFS</code>, and <code>515/625</code> unique
+          tokens.
+        </p>
+
+        <h3>Open listening and honest limits</h3>
+
+        <aside class="note" aria-label="Scope of listening evaluation">
+          <p>
+            <strong>No controlled blind listening study was run.</strong> We did
+            not run blind ABX or MUSHRA studies, nor keep a formal
+            listening-score archive; treat the objective numbers above
+            (<code>cos</code>, Latent SNR, STFT magnitude SNR, Log-STFT,
+            <code>clip = 0</code>, and DSpark <code>avg_commit</code>) as the
+            reproducible evidence.
+          </p>
+        </aside>
+
+        <p>
+          Decisions relied primarily on those objective metrics alongside
+          informal, unblinded author playback checks during development. Those
+          checks confirmed the gross failure modes immediately: severe metallic
+          distortion from the activation LUT bug even at high weight precision,
+          and premature end-of-song cutoffs with low-frequency collapse on the
+          4-bit LM (<code>LUT4_g32</code>). On the shipped Slim v2 build
+          (<code>ace-coreml-v2</code>), informal playback sounded clean with no
+          metallic ringing or clipping.
+        </p>
+
+        <p>
+          All Slim v2 ablations were measured on Apple M3 Pro, alongside
+          cross-generation compatibility checks on M1 and M4 Pro. Our Apple Core
+          ML target builds set <code>macOS 15+</code> and <code>iOS 18+</code>
+          as minimum deployment targets; both the <code>int4_block32</code>
+          failure and the ANE compiler quirks above are empirical observations
+          on our test hardware, not permanent Apple platform guarantees.
+        </p>
+
+        <hr class="article-divider" />
+
+        <p>
+          The ANE-safe activation helpers (<code>sigmoid_fast</code> /
+          <code>silu_fast</code>) live in
+          <a
+            href="https://github.com/keanji-x/bellbird/blob/main/tools/ace-flash/coreml/ane_layers.py"
+            target="_blank"
+            rel="noopener"
+            ><code>tools/ace-flash/coreml/ane_layers.py</code></a
+          >, the per-module quantization rules, dead-zero row guard, and MIL
+          linter live in
+          <a
+            href="https://github.com/keanji-x/bellbird/blob/main/tools/ace-flash/coreml/quant_rules.py"
+            target="_blank"
+            rel="noopener"
+            ><code>tools/ace-flash/coreml/quant_rules.py</code></a
+          >, and our full Apple Silicon field notes live in
+          <a
+            href="https://github.com/keanji-x/bellbird/blob/main/docs/APPLE_ANE_KNOWHOW.md"
+            target="_blank"
+            rel="noopener"
+            ><code>docs/APPLE_ANE_KNOWHOW.md</code></a
+          >.
+        </p>
+
+        <p>
+          Curious how it sounds?
+          <a href="../../en.html"
+            >Listen to offline music samples generated on-device with
+            bellbird.</a
+          >
+        </p>
+      </article>
+    </main>
+
+    <footer class="site-footer">
+      <span>bellbird · Open-source offline neural audio</span>
+      <div class="footer-links">
+        <a href="../feed.xml">RSS</a>
+        <a href="../">← All articles</a>
+        <a href="../../">bellbird home</a>
+        <a
+          href="https://github.com/keanji-x/bellbird"
+          target="_blank"
+          rel="noopener"
+          >GitHub ↗</a
+        >
+      </div>
+    </footer>
+  </body>
+</html>
