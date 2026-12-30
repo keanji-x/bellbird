@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>bellbird engineering</title>
+    <meta
+      name="description"
+      content="Engineering notes from building bellbird, an offline neural audio engine for mobile and Apple Silicon."
+    />
+    <link rel="canonical" href="https://keanji-x.github.io/bellbird/blog/" />
+    <meta property="og:site_name" content="bellbird" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="bellbird engineering" />
+    <meta
+      property="og:description"
+      content="Engineering notes from building bellbird, an offline neural audio engine for mobile and Apple Silicon."
+    />
+    <meta
+      property="og:url"
+      content="https://keanji-x.github.io/bellbird/blog/"
+    />
+    <meta
+      property="og:image"
+      content="https://keanji-x.github.io/bellbird/social/en.jpg"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" href="../bellbird_logo.svg" />
+    <link rel="stylesheet" href="blog.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+
+    <header class="site-header">
+      <a class="brand" href="../">
+        <img width="28" height="28" alt="" src="../bellbird_logo.svg" />
+        <span>bellbird</span>
+        <span class="brand-section">engineering</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="../">Home</a>
+        <a href="./" aria-current="page">Articles</a>
+        <a
+          href="https://github.com/keanji-x/bellbird"
+          target="_blank"
+          rel="noopener"
+          >GitHub ↗</a
+        >
+      </nav>
+    </header>
+
+    <main id="main" class="page-main">
+      <div class="index-header">
+        <p class="eyebrow">bellbird engineering</p>
+        <h1>Notes from building an offline audio engine.</h1>
+        <p class="index-lead">
+          Field reports on on-device inference, compiler quirks, power
+          measurements, and keeping neural audio reliable on phones and laptops.
+        </p>
+      </div>
+
+      <ol class="post-list" aria-label="Published articles">
+        <li class="post-item">
+          <a class="post-link" href="./coreml-ane-checklist/">
+            <p class="post-meta">
+              Jian Xie · Draft · 7 min read · Core ML &amp; Apple Neural Engine
+            </p>
+            <h2 class="post-title">
+              Why your Core ML model isn’t actually running on the Neural Engine
+            </h2>
+            <p class="post-excerpt">
+              Core ML silently falls back to the CPU when a layout, dtype, or op
+              misses the ANE compiler. Four checks—using
+              <code>MLComputePlan</code>, 4D <code>1×1 Conv2d</code>, uniform
+              FP16 I/O, and explicit compute units—caught almost every surprise
+              while porting bellbird.
+            </p>
+            <span class="post-cta">Read article →</span>
+          </a>
+        </li>
+      </ol>
+    </main>
+
+    <footer class="site-footer">
+      <span>bellbird · Open-source offline neural audio</span>
+      <div class="footer-links">
+        <a href="../">bellbird home</a>
+        <a
+          href="https://github.com/keanji-x/bellbird/blob/main/docs/APPLE_ANE_KNOWHOW.md"
+          target="_blank"
+          rel="noopener"
+          >ANE notes ↗</a
+        >
+        <a
+          href="https://github.com/keanji-x/bellbird"
+          target="_blank"
+          rel="noopener"
+          >GitHub ↗</a
+        >
+      </div>
+    </footer>
+  </body>
+</html>

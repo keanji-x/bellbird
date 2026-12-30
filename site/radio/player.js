@@ -210,6 +210,12 @@ function localize() {
   document.documentElement.lang = en ? "en" : "zh-CN";
   $("#guide").textContent = en ? "Install guide" : "安装指南";
   $("#guide").href = "download.html?lang=" + (en ? "en" : "zh");
+  const engineering = $("#engineering");
+  if (engineering) {
+    const label = en ? "Engineering articles" : "Engineering（英文工程文章）";
+    engineering.setAttribute("aria-label", label);
+    engineering.title = label;
+  }
   $("#lang").textContent = en ? "中文" : "English";
   $("#lang").lang = en ? "zh-CN" : "en";
   $("#home").textContent = en ? "← Home" : "← 返回首页";
