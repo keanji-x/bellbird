@@ -28,15 +28,8 @@ def bf16_u16_to_f32(arr_u16: np.ndarray) -> np.ndarray:
     return u32.view(np.float32)
 
 
-def quantize_q4_0_g32(weight_nxk: np.ndarray, group_size: int = 32) -> bytes:
-    """Quantize a 2D [N, K] float32 matrix into canonical Q4_0_G32 payload bytes.
-
-    Layout (matches `voice-hal::CanonicalQ4G32` and KleidiAI `qsu4c32s1s0`):
-      - `[scales_bf16: N * (K / group_size) * 2 bytes]`
-      - zero padding to 64-byte boundary
-      - `[quants_qsu4: N * (K / 2) bytes]` where low nibble = K+0, high nibble = K+1,
-        stored as unsigned `u = clamp(round(w / scale), -8, 7) + 8`.
-    """
+def quantize_q4_0_g32_parts(weight_nxk: np.ndarray, group_size: int = 32) -> tuple[bytes, bytes]:
+    """Quantize a 2D [N, K] float32 matrix into `(scales_bf16_bytes, quants_qsu4_bytes)`."""
     w = np.ascontiguousarray(weight_nxk, dtype=np.float32)
     if w.ndim != 2:
         raise ValueError(f"Q4_0_G32 requires 2D [N, K] matrix, got shape {w.shape}")
@@ -54,16 +47,28 @@ def quantize_q4_0_g32(weight_nxk: np.ndarray, group_size: int = 32) -> bytes:
     scales_bf16 = f32_to_bf16_u16(scales_f32)
     scales_eff = bf16_u16_to_f32(scales_bf16)[..., None]
 
-    inv_scales = np.where(scales_eff != 0.0, 1.0 / scales_eff, 0.0).astype(np.float32)
+    inv_scales = np.divide(
+        np.float32(1.0), scales_eff, out=np.zeros_like(scales_eff), where=scales_eff != 0.0
+    )
     q_s4 = np.clip(np.rint(blocks * inv_scales), -8, 7).astype(np.int16)
     u4 = (q_s4 + 8).astype(np.uint8).reshape(n, k)
 
     # Pack pairs (K+0 in low nibble, K+1 in high nibble)
     packed = (u4[:, 0::2] | (u4[:, 1::2] << np.uint8(4))).astype(np.uint8)
+    return scales_bf16.astype("<u2").tobytes(), packed.tobytes()
 
-    scales_bytes = scales_bf16.astype("<u2").tobytes()
+
+def quantize_q4_0_g32(weight_nxk: np.ndarray, group_size: int = 32) -> bytes:
+    """Quantize a 2D [N, K] float32 matrix into canonical Q4_0_G32 payload bytes.
+
+    Layout (matches `voice-hal::CanonicalQ4G32` and KleidiAI `qsu4c32s1s0`):
+      - `[scales_bf16: N * (K / group_size) * 2 bytes]`
+      - zero padding to 64-byte boundary
+      - `[quants_qsu4: N * (K / 2) bytes]` where low nibble = K+0, high nibble = K+1,
+        stored as unsigned `u = clamp(round(w / scale), -8, 7) + 8`.
+    """
+    scales_bytes, quants_bytes = quantize_q4_0_g32_parts(weight_nxk, group_size=group_size)
     pad_len = align_up(len(scales_bytes), 64) - len(scales_bytes)
-    quants_bytes = packed.tobytes()
     return scales_bytes + (b"\x00" * pad_len) + quants_bytes
 
 
@@ -88,14 +93,8 @@ def dequantize_q4_0_g32(payload: bytes, n: int, k: int, group_size: int = 32) ->
     return (unpacked.reshape(n, blocks_per_row, group_size) * scales_f32).reshape(n, k)
 
 
-def quantize_q8_0_g32(weight_nxk: np.ndarray, group_size: int = 32) -> bytes:
-    """Quantize a 2D [N, K] float32 matrix into canonical Q8_0_G32 payload bytes.
-
-    Layout:
-      - `[scales_bf16: N * (K / group_size) * 2 bytes]`
-      - zero padding to 64-byte boundary
-      - `[quants_i8: N * K bytes]`
-    """
+def quantize_q8_0_g32_parts(weight_nxk: np.ndarray, group_size: int = 32) -> tuple[bytes, bytes]:
+    """Quantize a 2D [N, K] float32 matrix into `(scales_bf16_bytes, quants_i8_bytes)`."""
     w = np.ascontiguousarray(weight_nxk, dtype=np.float32)
     if w.ndim != 2:
         raise ValueError(f"Q8_0_G32 requires 2D [N, K] matrix, got shape {w.shape}")
@@ -108,12 +107,24 @@ def quantize_q8_0_g32(weight_nxk: np.ndarray, group_size: int = 32) -> bytes:
     scales_bf16 = f32_to_bf16_u16(amax / np.float32(127.0))
     scales_eff = bf16_u16_to_f32(scales_bf16)[..., None]
 
-    inv_scales = np.where(scales_eff != 0.0, 1.0 / scales_eff, 0.0).astype(np.float32)
+    inv_scales = np.divide(
+        np.float32(1.0), scales_eff, out=np.zeros_like(scales_eff), where=scales_eff != 0.0
+    )
     q_i8 = np.clip(np.rint(blocks * inv_scales), -127, 127).astype(np.int8).reshape(n, k)
+    return scales_bf16.astype("<u2").tobytes(), q_i8.tobytes()
 
-    scales_bytes = scales_bf16.astype("<u2").tobytes()
+
+def quantize_q8_0_g32(weight_nxk: np.ndarray, group_size: int = 32) -> bytes:
+    """Quantize a 2D [N, K] float32 matrix into canonical Q8_0_G32 payload bytes.
+
+    Layout:
+      - `[scales_bf16: N * (K / group_size) * 2 bytes]`
+      - zero padding to 64-byte boundary
+      - `[quants_i8: N * K bytes]`
+    """
+    scales_bytes, quants_bytes = quantize_q8_0_g32_parts(weight_nxk, group_size=group_size)
     pad_len = align_up(len(scales_bytes), 64) - len(scales_bytes)
-    return scales_bytes + (b"\x00" * pad_len) + q_i8.tobytes()
+    return scales_bytes + (b"\x00" * pad_len) + quants_bytes
 
 
 def dequantize_q8_0_g32(payload: bytes, n: int, k: int, group_size: int = 32) -> np.ndarray:

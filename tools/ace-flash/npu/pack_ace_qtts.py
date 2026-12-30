@@ -39,10 +39,10 @@ from qtts_packer.format import (  # noqa: E402
 )
 from qtts_packer.quant import (  # noqa: E402
     align_up,
-    bf16_u16_to_f32,
-    f32_to_bf16_u16,
     quantize_q4_0_g32,
+    quantize_q4_0_g32_parts,
     quantize_q8_0_g32,
+    quantize_q8_0_g32_parts,
 )
 from qtts_packer.vocab_prune import PrunedVocab  # noqa: E402
 
@@ -238,6 +238,34 @@ def _validate_chunked_quant_args(
     return r_start, r_end, exp_k, int(row_chunk)
 
 
+def _quantize_g32_chunked(
+    tensor_or_arr: Any,
+    expected_shape: tuple[int, int],
+    name: str,
+    row_slice: tuple[int, int] | None,
+    row_chunk: int,
+    label: str,
+    quants_row_divisor: int,
+    parts_fn: Any,
+) -> bytes:
+    """Stream-quantize a 2D [N, K] tensor into canonical G32 layout via `qtts_packer.quant`."""
+    r_start, r_end, exp_k, chunk = _validate_chunked_quant_args(
+        tensor_or_arr, expected_shape, name, row_slice, row_chunk, label
+    )
+    n = r_end - r_start
+    scales_row_bytes = (exp_k // 32) * 2
+    quants_row_bytes = exp_k // quants_row_divisor
+    quants_off = align_up(n * scales_row_bytes, 64)
+    out = bytearray(quants_off + n * quants_row_bytes)
+    for s in range(r_start, r_end, chunk):
+        e = min(s + chunk, r_end)
+        scales_bytes, quants_bytes = parts_fn(_dequant_slice_f32(tensor_or_arr, s, e, name), group_size=32)
+        os_idx, oe_idx = s - r_start, e - r_start
+        out[os_idx * scales_row_bytes : oe_idx * scales_row_bytes] = scales_bytes
+        out[quants_off + os_idx * quants_row_bytes : quants_off + oe_idx * quants_row_bytes] = quants_bytes
+    return bytes(out)
+
+
 def _quantize_q8_0_g32_chunked(
     tensor_or_arr: Any,
     expected_shape: tuple[int, int],
@@ -246,28 +274,9 @@ def _quantize_q8_0_g32_chunked(
     row_chunk: int = 4096,
 ) -> bytes:
     """Quantize a 2D [N, K] tensor/array to canonical Q8_0_G32 bytes in bounded row chunks."""
-    r_start, r_end, exp_k, chunk = _validate_chunked_quant_args(
-        tensor_or_arr, expected_shape, name, row_slice, row_chunk, "Q8_0_G32"
+    return _quantize_g32_chunked(
+        tensor_or_arr, expected_shape, name, row_slice, row_chunk, "Q8_0_G32", 1, quantize_q8_0_g32_parts
     )
-    n, blocks_per_row = r_end - r_start, exp_k // 32
-    scales_row_bytes = blocks_per_row * 2
-    quants_off = align_up(n * scales_row_bytes, 64)
-    out = bytearray(quants_off + n * exp_k)
-    for s in range(r_start, r_end, chunk):
-        e = min(s + chunk, r_end)
-        rows = e - s
-        blocks = _dequant_slice_f32(tensor_or_arr, s, e, name).reshape(rows, blocks_per_row, 32)
-        amax = np.max(np.abs(blocks), axis=-1)
-        scales_bf16 = f32_to_bf16_u16(amax / np.float32(127.0))
-        scales_eff = bf16_u16_to_f32(scales_bf16)[..., None]
-        inv_scales = np.divide(
-            np.float32(1.0), scales_eff, out=np.zeros_like(scales_eff), where=scales_eff != 0.0
-        )
-        q_i8 = np.clip(np.rint(blocks * inv_scales), -127, 127).astype(np.int8).reshape(rows, exp_k)
-        os_idx, oe_idx = s - r_start, e - r_start
-        out[os_idx * scales_row_bytes : oe_idx * scales_row_bytes] = scales_bf16.astype("<u2").tobytes()
-        out[quants_off + os_idx * exp_k : quants_off + oe_idx * exp_k] = q_i8.tobytes()
-    return bytes(out)
 
 
 def _quantize_q4_0_g32_chunked(
@@ -278,32 +287,9 @@ def _quantize_q4_0_g32_chunked(
     row_chunk: int = 4096,
 ) -> bytes:
     """Quantize a 2D [N, K] tensor/array to canonical Q4_0_G32 bytes in bounded row chunks."""
-    r_start, r_end, exp_k, chunk = _validate_chunked_quant_args(
-        tensor_or_arr, expected_shape, name, row_slice, row_chunk, "Q4_0_G32"
+    return _quantize_g32_chunked(
+        tensor_or_arr, expected_shape, name, row_slice, row_chunk, "Q4_0_G32", 2, quantize_q4_0_g32_parts
     )
-    n, blocks_per_row = r_end - r_start, exp_k // 32
-    scales_row_bytes = blocks_per_row * 2
-    quants_row_bytes = exp_k // 2
-    quants_off = align_up(n * scales_row_bytes, 64)
-    out = bytearray(quants_off + n * quants_row_bytes)
-    for s in range(r_start, r_end, chunk):
-        e = min(s + chunk, r_end)
-        rows = e - s
-        blocks = _dequant_slice_f32(tensor_or_arr, s, e, name).reshape(rows, blocks_per_row, 32)
-        max_idx = np.argmax(np.abs(blocks), axis=-1, keepdims=True)
-        max_signed = np.take_along_axis(blocks, max_idx, axis=-1).squeeze(-1)
-        scales_bf16 = f32_to_bf16_u16(max_signed / np.float32(-8.0))
-        scales_eff = bf16_u16_to_f32(scales_bf16)[..., None]
-        inv_scales = np.divide(
-            np.float32(1.0), scales_eff, out=np.zeros_like(scales_eff), where=scales_eff != 0.0
-        )
-        q_s4 = np.clip(np.rint(blocks * inv_scales), -8, 7).astype(np.int16)
-        u4 = (q_s4 + 8).astype(np.uint8).reshape(rows, exp_k)
-        packed = (u4[:, 0::2] | (u4[:, 1::2] << np.uint8(4))).astype(np.uint8)
-        os_idx, oe_idx = s - r_start, e - r_start
-        out[os_idx * scales_row_bytes : oe_idx * scales_row_bytes] = scales_bf16.astype("<u2").tobytes()
-        out[quants_off + os_idx * quants_row_bytes : quants_off + oe_idx * quants_row_bytes] = packed.tobytes()
-    return bytes(out)
 
 
 def _dequant_f32(weights: Mapping[str, Any], name: str) -> np.ndarray:
