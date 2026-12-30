@@ -70,11 +70,11 @@
               Lyric Alignment from a Single Attention Head
             </h2>
             <p class="post-excerpt">
-              Extracting an un-renormalized single-head attention signal from
-              ACE Music Flash, decoding it with a line-contiguous, partial-end
-              Rust Viterbi aligner in <code>226.08 µs</code> p50 on Apple M3
-              Pro, and measuring timing calibration and streaming prefix limits
-              against a <code>Whisper base</code> reference.
+              One attention head inside ACE Music Flash already tracks the
+              lyrics. We decode it in <code>226 µs</code> on an Apple M3 Pro
+              with a small Rust Viterbi aligner—then examine the timing
+              trade-offs against a <code>Whisper base</code> reference and a
+              streaming interlude trap.
             </p>
             <span class="post-cta">Read article →</span>
           </a>
@@ -88,11 +88,11 @@
               Why your Core ML model isn’t actually running on the Neural Engine
             </h2>
             <p class="post-excerpt">
-              Core ML silently falls back to the CPU without warnings. Four
-              verification stages—static <code>MLComputePlan</code> auditing,
-              4D FP16 layout and boundary fixes, explicit compute-unit
-              isolation, and cold-start memory and <code>.cpuOnly</code> parity
-              checks—keep models reliably on the Apple Neural Engine.
+              Core ML silently falls back to the CPU with zero warnings. Four
+              practical checks—<code>MLComputePlan</code> auditing, 4D FP16
+              layout and boundary fixes, <code>.cpuAndNeuralEngine</code>
+              isolation, and cold-start memory plus <code>.cpuOnly</code>
+              parity—keep models reliably on the Apple Neural Engine.
             </p>
             <span class="post-cta">Read article →</span>
           </a>

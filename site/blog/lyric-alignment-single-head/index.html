@@ -8,7 +8,7 @@
     </title>
     <meta
       name="description"
-      content="Line-contiguous Viterbi decoding over autoregressive audio-LM attention on Apple Silicon, with empirical timing and streaming limits."
+      content="How one autoregressive audio-LM attention head yields microsecond Viterbi lyric timestamps on Apple Silicon—and the calibration and streaming interlude traps that follow."
     />
     <link
       rel="canonical"
@@ -22,7 +22,7 @@
     />
     <meta
       property="og:description"
-      content="Line-contiguous Viterbi decoding over autoregressive audio-LM attention on Apple Silicon, with empirical timing and streaming limits."
+      content="How one autoregressive audio-LM attention head yields microsecond Viterbi lyric timestamps on Apple Silicon—and the calibration and streaming interlude traps that follow."
     />
     <meta
       property="og:url"
@@ -76,9 +76,9 @@
           </p>
           <h1>Lyric Alignment from a Single Attention Head</h1>
           <p class="article-subtitle">
-            Line-contiguous Viterbi decoding over autoregressive audio-LM
-            attention on Apple Silicon, with empirical timing and streaming
-            limits.
+            How one autoregressive audio-LM attention head yields microsecond
+            Viterbi lyric timestamps on Apple Silicon—and the calibration and
+            streaming interlude traps that follow.
           </p>
           <p class="article-byline">
             <a class="byline-author" href="https://github.com/keanji-x">keanji-x</a>
@@ -90,83 +90,79 @@
         </header>
 
         <p>
-          In bellbird's ACE Music Flash, a single attention head over the lyric
-          prefix carries enough monotonic alignment signal to derive line
-          timestamps without a separate ASR or forced-alignment model. On an
-          Apple M3 Pro running the <code>63.6 s</code>, <code>8</code>-line test
-          track <em>Paper Town</em>, decoding its <code>1,590 × 59</code>
-          attention matrix with a line-contiguous, partial-end Rust Viterbi
-          aligner takes <code>226.08 µs</code> p50 and reduces line-start/end
-          MAE against an independent <code>Whisper base</code> reference from
-          <code>~20–27 s</code> under naive <code>argmax</code>
-          (<code>253</code> backward jumps) to <code>355 ms</code> /
-          <code>1,045 ms</code> unshifted, and <code>755 ms</code> /
-          <code>405 ms</code> with a <code>+700 ms</code> shift.
-          Un-renormalized single-head probabilities and inter-line blank states
-          solve monotonic decoding in microseconds, leaving asymmetric timing
-          calibration and streaming prefix revisions during long interludes as
-          the remaining deployment limits.
+          When an on-device model is already generating vocals, shipping a
+          second ASR or forced-alignment model just to highlight synced lyrics
+          feels like doing the work twice. Inside bellbird's ACE Music Flash, we
+          didn't have to: a single attention head over the lyric prefix already
+          tracks the singing. A small Rust Viterbi aligner decodes that head in
+          <code>226 µs</code> on an Apple M3 Pro and hits a <code>355 ms</code>
+          unshifted mean absolute line-start error against an independent
+          <code>Whisper base</code> reference—where naive <code>argmax</code>
+          drifts by tens of seconds. Speed turns out to be the easy part; the
+          real deployment wrinkles are asymmetric start/end timing and a
+          streaming interlude trap where lookahead spikes trick a growing prefix
+          into firing early.
         </p>
 
-        <h2>1. Extracting a Monotonic Signal from One Attention Head</h2>
+        <h2>1. One Attention Head Already Tracks the Lyrics</h2>
 
         <p>
-          In bellbird's Core ML export of ACE Music Flash, slicing one attention
-          head's post-softmax distribution over the prompt prefix yields a
-          monotonic alignment signal on <em>Paper Town</em>. The graph taps head
-          <code>4</code> of the grouped-query attention layer at depth
-          <code>19</code> immediately after
-          <code>softmax(logits, dim=-1)</code> and exports only the first
-          <code>512</code> prefix columns. Leaving those probabilities
-          un-renormalized across the prefix preserves non-vocal drops, letting
-          the lyric columns fall toward zero during instrumental passages.
+          Plot the raw attention weights from Layer <code>19</code>, Head
+          <code>4</code> on our test track <em>Paper Town</em>, and the
+          alignment jumps right off the screen. During vocals, probability mass
+          snaps onto razor-sharp bright diagonals marching down the lyric
+          tokens; during instrumental breaks, those lyric columns fall nearly
+          black. We didn't train a dedicated alignment head to get this. In
+          bellbird's Core ML export of ACE Music Flash's autoregressive
+          audio-LM, we tap head <code>4</code> of the grouped-query attention
+          layer at depth <code>19</code> immediately after
+          <code>softmax(logits, dim=-1)</code> and export only the first
+          <code>512</code> prefix columns. One detail makes it work: we leave
+          those prefix probabilities un-renormalized, so the lyric slice
+          naturally drops toward zero whenever the model attends elsewhere
+          during non-vocal passages.
         </p>
 
         <p>
-          Active vocals trace narrow diagonal ridges across consecutive lyric
-          tokens, while pauses and instrumental sections stay dark. Slicing the
-          lyric columns from that prefix yields a
-          <code>[frames × tokens]</code> probability matrix at
+          Those lyric columns form a <code>[frames × tokens]</code> matrix at
           <code>25 Hz</code> (<code>40 ms</code> per frame)—<code>1,590 × 59</code>
-          on the <code>63.6 s</code>, <code>8</code>-line track
+          across the <code>63.6 s</code>, <code>8</code>-line track
           <em>Paper Town</em>.
+          The diagonals look clean enough to tempt you into per-frame
+          <code>argmax</code>. Don't. Because <code>argmax</code> has to pick
+          some lyric column on every single frame, off-diagonal noise and
+          interlude lookahead spikes scatter stray maxima across the whole song.
+          On <em>Paper Town</em>, that produces <code>253</code> backward jumps;
+          taking each line's span from its first hit to its last stretches line
+          1 across the entire <code>0–63,600 ms</code> track and drives
+          line-start/end MAE against <code>Whisper base</code> to
+          <code>19,935 ms</code> and <code>26,765 ms</code>. Turning those
+          ridges into monotonic timestamps takes an explicit blank state for
+          non-vocal frames and a sequence constraint that shrugs off isolated
+          jumps.
         </p>
 
-        <p>
-          Naive per-frame <code>argmax</code> fails on this matrix because
-          off-diagonal noise and interlude lookahead spikes scatter stray maxima
-          across the track. Forcing every frame to pick one lyric column
-          produces <code>253</code> backward jumps on <em>Paper Town</em>;
-          spanning each line from its first to its last hit stretches the
-          opening line across the full <code>0–63,600 ms</code> track, driving
-          line-start/end MAE against the <code>Whisper base</code> reference to
-          <code>19,935 ms</code> and <code>26,765 ms</code>. Recovering
-          monotonic timestamps therefore requires an explicit blank state for
-          non-vocal frames and sequence constraints that reject isolated jumps.
-        </p>
-
-        <h2>2. Line-Contiguous, Partial-End Viterbi Decoding</h2>
+        <h2>2. Monotonic Decoding with Line-Contiguous Viterbi</h2>
 
         <p>
-          Decoding the matrix with a constrained Viterbi trellis over inter-line
-          blank states converts raw single-head probabilities into monotonic
-          line intervals in microseconds. Bellbird's model-agnostic Rust aligner
-          flattens <code>K</code> lyric lines into
-          <code>[B_0, L_0, B_1, L_1, ..., B_K]</code>, placing one blank state
-          before the first line, one between adjacent lines, and one after the
-          final line (<code>68</code> states for <em>Paper Town</em>'s
+          That is what bellbird's model-agnostic Rust Viterbi aligner is built
+          for. It flattens <code>K</code> lyric lines into a single state chain
+          <code>[B_0, L_0, B_1, L_1, ..., B_K]</code>: one blank state before
+          the first line, one between adjacent lines, and one after the final
+          line (<code>68</code> states for <em>Paper Town</em>'s
           <code>59</code> tokens across <code>8</code> lines).
         </p>
 
         <p>
-          Omitting blank states inside lines enforces line contiguity,
-          preventing brief intra-line dips from splitting an active line while
-          allowing consecutive vocal lines to bypass the intervening blank. Each
-          frame accumulates linear probabilities in <code>f64</code>—emitting
-          <code>blank_prob = 0.20</code> in blank states and raw attention
-          probabilities in token states—under three monotonic transitions: stay
-          (<code>s</code>), advance (<code>s - 1</code>), or skip an inter-line
-          blank (<code>s - 2</code>) exclusively at a line's first token.
+          Why no blanks <em>inside</em> a line? Keeping intra-line blanks out
+          enforces line contiguity, so a brief dip mid-phrase cannot chop an
+          active line in two, while a jump transition lets back-to-back vocal
+          lines bypass the intervening blank. Each frame accumulates linear
+          probabilities in <code>f64</code>—scoring blank states at
+          <code>blank_prob = 0.20</code> and token states at their raw attention
+          probability—under three monotonic moves: stay (<code>s</code>),
+          advance (<code>s - 1</code>), or skip an inter-line blank
+          (<code>s - 2</code>) exclusively at a line's first token.
         </p>
 
         <div class="code-block">
@@ -210,14 +206,14 @@
         </div>
 
         <p>
-          Partial-end backtracking and a line-level post-filter keep truncated
-          tracks and unsung lyrics from producing spurious spans. Rather than
-          forcing termination at <code>B_K</code>, backtracking starts at the
-          highest-scoring state in the final frame, breaking ties earlier so
-          trailing unsung lines stay blank; any line with fewer than
-          <code>3</code> frames (<code>120 ms</code>), a mean emission
-          <code>&lt;= 0.20</code>, or an empty clamped interval is marked
-          unsung.
+          Songs don't always sing every prompted line, and truncated clips stop
+          mid-verse. Rather than forcing the path to finish at <code>B_K</code>,
+          backtracking starts from the highest-scoring state on the final
+          frame—breaking ties in favor of the earlier state so trailing unsung
+          lines stay blank. A lightweight post-filter then marks any line unsung
+          if it holds fewer than <code>3</code> frames (<code>120 ms</code>),
+          averages <code>&lt;= 0.20</code> emission probability, or collapses to
+          an empty clamped interval.
         </p>
 
         <figure class="article-figure">
@@ -229,63 +225,48 @@
             decoding="async"
           />
           <figcaption>
-            Single-head attention and Viterbi lyric alignment
+            Single-head attention and unshifted (<code>0 ms</code>) Viterbi path
+            on <em>Paper Town</em>
           </figcaption>
         </figure>
 
         <p>
-          Overlaying the unshifted (<code>0 ms</code>) Viterbi path on
-          <em>Paper Town</em>'s attention matrix shows how inter-line blank
-          states absorb lookahead pulses across a long instrumental break. The
-          path follows all eight diagonal staircases while holding in blanks
-          across five short inter-line pauses (<code>1.20–1.72 s</code>), the
-          <code>5.36 s</code> outro (<code>58.24–63.60 s</code>), and the
-          <code>22.28 s</code> central interlude (<code>20.16–42.44 s</code>).
-          During that interlude, horizontal lookahead pulses fire repeatedly
-          along token <code>29</code> (the opening token <code>"Fold"</code> of
-          line 5), exceeding <code>0.20</code> on <code>45</code> frames and
-          peaking at <code>0.957</code> at <code>32.92 s</code>. Full-song
-          global backtracking leaves those interlude pulses in blank because the
-          cumulative score along the true chorus diagonal starting at
-          <code>42.44 s</code> (unshifted decoded start) far outweighs isolated
-          bursts.
-        </p>
-
-        <p>
-          Because this <code>68</code>-state trellis uses only two swapped
-          <code>f64</code> rows and 1-byte backpointers, global backtracking
-          adds microsecond-scale overhead on Apple Silicon. Across independent
-          processes on an Apple M3 Pro (<code>30</code> warmups and
+          With that unshifted (<code>0 ms</code>) path drawn over
+          <em>Paper Town</em>, the trellis climbs all eight vocal staircases
+          cleanly while holding in blank across five short inter-line pauses
+          (<code>1.20–1.72 s</code>), the <code>5.36 s</code> outro
+          (<code>58.24–63.60 s</code>), and the central interlude—a
+          <code>22.28 s</code> Viterbi blank (<code>20.16–42.44 s</code>).
+          Because the
+          <code>68</code>-state DP swaps just two <code>f64</code> rows and
+          stores 1-byte backpointers, compute overhead is tiny. On an Apple M3
+          Pro (independent processes, <code>30</code> warmups and
           <code>500</code> timed runs per prefix under the default
           <code>+700 ms</code> configuration, which runs the identical DP as
           <code>0 ms</code>; matrix re-decoding and result construction only,
           excluding model loading and audio generation), decoding all
           <code>1,590</code> frames takes <code>226.08 µs</code> p50
           (<code>230.46 µs</code> p95), and <code>100</code>- to
-          <code>1,500</code>-frame prefixes take <code>41.04–214.25 µs</code>
-          p50. With decoding well below a millisecond, deployment quality is
-          bounded by timing calibration and streaming prefix stability.
+          <code>1,500</code>-frame prefixes run in <code>41.04–214.25 µs</code>
+          p50. Once decoding costs a quarter of a millisecond, two subtler
+          limits take over: timing calibration and streaming prefix stability.
         </p>
 
-        <h2>3. Timing Calibration and Streaming Prefix Limits</h2>
+        <h2>3. Calibration Trade-offs Against an ASR Reference</h2>
 
         <p>
-          Comparing <em>Paper Town</em>'s decoded intervals against an
-          independent ASR transcript and truncated streaming prefixes exposes
-          two practical limits: asymmetric boundary calibration and premature
-          prefix emissions during long interludes. Without human labels, we ran
-          an independent local <code>Whisper base</code> transcription on the
-          peak-normalized stereo audio and sequentially matched
-          <code>54/58</code> lowercase lyric words to obtain reference bounds
-          for all <code>8</code> lines. <code>Whisper base</code> serves only
-          as an independent ASR reference rather than human ground truth, and
-          because all <code>8</code> lines matched in ASR and were decoded as
-          sung, this track does not measure missed-line recall. Against those
-          bounds, the table below compares naive <code>argmax</code>, unshifted
-          <code>Viterbi (0 ms)</code>, and bellbird's default
-          <code>+700 ms</code> causal-lookahead shift
-          (<code>Viterbi (+700 ms)</code>) to evaluate monotonic decoding and
-          constant-offset calibration.
+          How closely do those decoded spans match when the singer actually
+          starts and stops each line? Without human studio annotations, we ran a
+          local <code>Whisper base</code> transcription on the peak-normalized
+          stereo audio and sequentially matched <code>54/58</code> lowercase
+          lyric words to obtain reference bounds for all <code>8</code> lines.
+          Treat <code>Whisper base</code> strictly as an independent ASR
+          cross-check rather than ground truth—and because all <code>8</code>
+          lines matched in ASR and decoded as sung, this single track cannot
+          measure missed-line recall. The table below compares naive
+          <code>argmax</code>, unshifted <code>Viterbi (0 ms)</code>, and
+          bellbird's default <code>+700 ms</code> causal-lookahead shift
+          (<code>Viterbi (+700 ms)</code>).
         </p>
 
         <figure class="table-figure">
@@ -368,40 +349,58 @@
         </figure>
 
         <p>
-          Applying a constant lookahead shift improves line ends at the direct
-          expense of line starts. Moving from <code>0 ms</code> to
-          <code>+700 ms</code> cuts line-end MAE by <code>640 ms</code> and
-          lowers equal-weight start/end MAE from <code>700 ms</code> to
-          <code>580 ms</code>, while raising line-start MAE by
-          <code>400 ms</code>. Across a <code>100 ms</code> sweep
-          (<code>0–1,200 ms</code>), start MAE minimizes at
-          <code>0–100 ms</code> (<code>355 ms</code>), end MAE minimizes at
+          The catch jumps straight out of those numbers: a constant shift fixes
+          line ends by hurting line starts. Shift from <code>0 ms</code> to
+          <code>+700 ms</code>, and line-end MAE drops by <code>640 ms</code>
+          (lowering equal-weight start/end MAE from <code>700 ms</code> to
+          <code>580 ms</code>), while line-start MAE climbs by
+          <code>400 ms</code>. A <code>100 ms</code> sweep across
+          <code>0–1,200 ms</code> confirms the split: start MAE bottoms out at
+          <code>0–100 ms</code> (<code>355 ms</code>), end MAE bottoms out at
           <code>1,000 ms</code> (<code>325 ms</code>), and equal-weight MAE
-          reaches <code>555 ms</code> at <code>+500 ms</code>. Because Whisper
-          often assigns adjacent line ends and starts to the same timestamp and
-          may absorb pre-vocal silence into an opening word, a single
-          <code>63.6 s</code>, <code>8</code>-line track cannot establish
+          reaches its floor of <code>555 ms</code> at <code>+500 ms</code>.
+          Because Whisper often snaps adjacent line ends and starts to the same
+          timestamp—and can fold pre-vocal silence into an opening word—one
+          <code>63.6 s</code>, <code>8</code>-line track cannot crown
           <code>+700 ms</code> or any fixed scalar as a universal
           causal-lookahead constant.
         </p>
 
+        <h2>4. The Streaming Interlude Trap</h2>
+
         <p>
-          Re-decoding growing prefixes exposes a second limit: microsecond
-          latency does not guarantee stable incremental line emissions during
-          live generation. Decoding <code>100</code>, <code>300</code>,
-          <code>700</code>, and <code>1,500</code>-frame prefixes with
-          <code>+700 ms</code> shift marks <code>1</code>, <code>3</code>,
+          Even if you settle on a timing offset, a sharper failure hides inside
+          live streaming. Look back at that <code>22.28 s</code> Viterbi blank
+          between line 4 and line 5 (<code>20.16–42.44 s</code>) in the heatmap
+          above. It isn't completely dark: right along token
+          <code>29</code>—the word <code>"Fold"</code> opening line
+          5—horizontal lookahead pulses keep lighting up, exceeding
+          <code>0.20</code> on <code>45</code> frames and peaking at
+          <code>0.957</code> at <code>32.92 s</code>. The model is peeking ahead
+          at the upcoming chorus long before the voice enters. Over the full
+          song, global backtracking shrugs those pulses off because the
+          sustained chorus diagonal starting at <code>42.44 s</code> (unshifted)
+          far outweighs isolated bursts.
+        </p>
+
+        <p>
+          Feed growing prefixes into the aligner during live generation, and the
+          story flips. Prefixes of <code>100</code>, <code>300</code>,
+          <code>700</code>, and <code>1,500</code> frames with the
+          <code>+700 ms</code> shift mark <code>1</code>, <code>3</code>,
           <code>5</code>, and <code>8</code> lines as sung. At
-          <code>700</code> frames (<code>28.0 s</code>), a five-frame lookahead
-          burst on token <code>29</code> (peaking at <code>0.936</code>)
-          triggers line 5 early inside the interlude at
-          <code>24.58–25.06 s</code> (<code>+700 ms</code>); once the full
-          chorus enters by <code>1,500</code> frames (<code>60.0 s</code>),
-          global backtracking retracts that span into blank and places line 5 at
-          <code>43.14–47.14 s</code> (ASR reference
-          <code>41.84–48.10 s</code>). Streaming consumers driven by incremental
-          prefix re-decoding must therefore treat recent line transitions after
-          long blanks as revisable rather than immutable.
+          <code>700</code> frames (<code>28.0 s</code>), the real chorus
+          hasn't arrived yet—so a five-frame lookahead burst on token
+          <code>29</code> (peaking at <code>0.936</code>) tricks the decoder
+          into firing line 5 right inside the interlude at
+          <code>24.58–25.06 s</code>. Once the chorus enters by
+          <code>1,500</code> frames (<code>60.0 s</code>), global backtracking
+          rewrites history: it pulls that premature span back into blank and
+          lands line 5 at <code>43.14–47.14 s</code> (against the ASR reference
+          of <code>41.84–48.10 s</code>). Sub-millisecond decoding makes live
+          prefix re-decoding cheap, not monotonic across updates—any streaming
+          UI built on it must treat fresh line transitions after long blanks as
+          revisable rather than final.
         </p>
 
         <hr class="article-divider" />

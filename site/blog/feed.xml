@@ -11,14 +11,14 @@
       <link>https://keanji-x.github.io/bellbird/blog/lyric-alignment-single-head/</link>
       <guid isPermaLink="true">https://keanji-x.github.io/bellbird/blog/lyric-alignment-single-head/</guid>
       <pubDate>Wed, 30 Dec 2026 06:20:00 GMT</pubDate>
-      <description>Extracting a monotonic alignment signal from a single ACE Music Flash attention head, decoding it with a line-contiguous, partial-end Rust Viterbi aligner in 226.08 µs p50 on Apple M3 Pro, and measuring timing calibration and streaming prefix limits against a Whisper base reference.</description>
+      <description>One attention head inside ACE Music Flash already tracks the lyrics. We decode it in 226 µs on an Apple M3 Pro with a small Rust Viterbi aligner—then examine the timing trade-offs against a Whisper base reference and a streaming interlude trap.</description>
     </item>
     <item>
       <title>Why your Core ML model isn’t actually running on the Neural Engine</title>
       <link>https://keanji-x.github.io/bellbird/blog/coreml-ane-checklist/</link>
       <guid isPermaLink="true">https://keanji-x.github.io/bellbird/blog/coreml-ane-checklist/</guid>
       <pubDate>Wed, 30 Dec 2026 03:14:03 GMT</pubDate>
-      <description>Four verification stages for reliable Apple Neural Engine execution in Core ML: static MLComputePlan auditing, 4D FP16 layout and boundary fixes, compute-unit isolation on iOS and unified memory, and cold-start memory and .cpuOnly parity checks.</description>
+      <description>Core ML silently falls back to the CPU with zero warnings. Four practical checks—MLComputePlan auditing, 4D FP16 layout and boundary fixes, .cpuAndNeuralEngine isolation, and cold-start memory plus .cpuOnly parity—keep models reliably on the Apple Neural Engine.</description>
     </item>
   </channel>
 </rss>
