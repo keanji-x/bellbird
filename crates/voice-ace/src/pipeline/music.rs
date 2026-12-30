@@ -12,6 +12,12 @@ const SHARD_IDS: [&str; 8] = [
     "music0", "music1", "music2", "music3", "music4", "music5", "write", "head",
 ];
 
+/// Stateful fallback shard set for slim DSpark bundles that omit the duplicate `head` subgraph
+/// and compute final RMSNorm on CPU before calling `head_raw`.
+const SHARD_IDS_RAW: [&str; 8] = [
+    "music0", "music1", "music2", "music3", "music4", "music5", "write", "head_raw",
+];
+
 /// Build direct-indexed RoPE + causal mask control rows matching `cache_graph.controls`.
 pub fn control_rows_direct(start: usize, n: usize, capacity: usize, ctrl_w: usize) -> Result<Vec<f32>, TtsError> {
     let end = start.checked_add(n).ok_or_else(|| invalid("control span overflow"))?;
@@ -120,6 +126,7 @@ pub fn choose(mut scores: Vec<f32>, history: &[usize], params: &SampleParams, se
 }
 
 pub fn shard_ids() -> &'static [&'static str] { &SHARD_IDS }
+pub fn shard_ids_raw() -> &'static [&'static str] { &SHARD_IDS_RAW }
 
 /// Logical `(shard_index, slot_id)` execution schedule for `loop_depth` 1 or 2.
 pub fn visit_schedule(loop_depth: usize) -> Result<Vec<(usize, u8)>, TtsError> {
@@ -372,10 +379,17 @@ pub(crate) fn generate_stateful_in_memory_with_align(
     let (mut step_x, mut pending_align) =
         runner.prefill_prefix(&prefix_emb, prefix_len, pf_chunk, &mut fill_initial, align_target)?;
 
+    let use_head_raw = !model.has_subgraph("head");
+    let mut norm_buf = if use_head_raw { vec![0.0f32; LM_WIDTH] } else { Vec::new() };
     let (mut rng_seed, mut history) = (seed, Vec::with_capacity(max_tokens));
     for step in 0..max_tokens {
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-        let mut logits = model.run("head", &step_x, cancel)?;
+        let mut logits = if use_head_raw {
+            crate::dspark::flash::rms_norm_rows(&step_x, norm_w, &mut norm_buf)?;
+            model.run("head_raw", &norm_buf, cancel)?
+        } else {
+            model.run("head", &step_x, cancel)?
+        };
         if logits.len() != LM_VOCAB {
             return Err(invalid(format!("bad logit len {}", logits.len())));
         }

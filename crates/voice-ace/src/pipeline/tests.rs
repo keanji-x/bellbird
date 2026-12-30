@@ -588,14 +588,76 @@ fn pipeline_selects_short_or_long_dit_shards_and_fails_fast_without_dspark_marko
     write_audits(&fb_dir, &fb_cfg);
     opened.lock().unwrap().clear();
     let fb_pipe = AceMusicPipeline::with_backend_and_decoder(
-        fb_assets, fb_dir, fb_cfg,
+        fb_assets.clone(), fb_dir, fb_cfg.clone(),
         Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: opened.clone() }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
     ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
-    let fb_song = fb_pipe.generate_song(&MusicRequest { prompt: probe_prompt, seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() }, quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false }, &CancelToken::new(), &mut |_| {}).unwrap();
+    let fb_song = fb_pipe.generate_song(&MusicRequest { prompt: probe_prompt.clone(), seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() }, quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false }, &CancelToken::new(), &mut |_| {}).unwrap();
     assert_eq!(fb_song.frames, probe.target_frames);
     let fb_opened = opened.lock().unwrap();
     assert!(fb_opened.iter().any(|s| s == "head") && !fb_opened.iter().any(|s| s == "dspark_draft" || s == "head_raw"));
+    drop(fb_opened);
+
+    // Slim DSpark bundle without `head`: fallback uses `head_raw` + CPU RMSNorm cleanly.
+    let slim_dir = tmp.0.join("fb_slim_raw");
+    std::fs::create_dir_all(&slim_dir).unwrap();
+    write_audits(&slim_dir, &fb_cfg);
+    std::fs::remove_file(slim_dir.join("head.audit.json")).unwrap();
+    std::fs::write(
+        slim_dir.join("head_raw.audit.json"),
+        format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,{LM_WIDTH}]}},"outputs":{{"y":[1,{LM_VOCAB}]}}}}"#),
+    ).unwrap();
+    struct RawHeadSg { id: String, health: Arc<AccelBackendHealth>, info: AccelInfo, saw_head_raw: Arc<std::sync::atomic::AtomicUsize> }
+    impl CompiledSubgraph for RawHeadSg {
+        fn subgraph_id(&self) -> &str { &self.id }
+        fn backend_name(&self) -> &str { "mock" }
+        fn info(&self) -> &AccelInfo { &self.info }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn run_raw(&self, ins: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+            for o in outs {
+                o.data.fill(0.0);
+                if self.id == "head_raw" {
+                    assert_eq!(ins[0].data.len(), LM_WIDTH);
+                    assert!(ins[0].data.iter().all(|v| v.is_finite()));
+                    self.saw_head_raw.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    o.data[1] = 5.0;
+                } else if self.id == "tail" {
+                    o.data.fill(0.1);
+                }
+            }
+            Ok(())
+        }
+    }
+    struct RawHeadBe { health: Arc<AccelBackendHealth>, opened: Arc<Mutex<Vec<String>>>, saw_head_raw: Arc<std::sync::atomic::AtomicUsize> }
+    impl AccelBackend for RawHeadBe {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            self.opened.lock().unwrap().push(id.to_string());
+            let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+            Ok(Arc::new(RawHeadSg { id: id.to_string(), health: self.health.clone(), info, saw_head_raw: self.saw_head_raw.clone() }))
+        }
+    }
+    let slim_opened = Arc::new(Mutex::new(Vec::new()));
+    let saw_head_raw = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let slim_pipe = AceMusicPipeline::with_backend_and_decoder(
+        fb_assets, slim_dir, fb_cfg,
+        Arc::new(RawHeadBe { health: Arc::new(AccelBackendHealth::new()), opened: slim_opened.clone(), saw_head_raw: saw_head_raw.clone() }),
+        Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
+    let slim_req = MusicRequest { prompt: probe_prompt, seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() }, quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, is_background: false };
+    slim_pipe.warmup(&slim_req, &CancelToken::new()).unwrap();
+    {
+        let w_opened = slim_opened.lock().unwrap();
+        assert!(w_opened.iter().any(|s| s == "head_raw") && !w_opened.iter().any(|s| s == "head" || s == "dspark_draft"));
+    }
+    slim_opened.lock().unwrap().clear();
+    let slim_song = slim_pipe.generate_song(&slim_req, &CancelToken::new(), &mut |_| {}).unwrap();
+    assert_eq!(slim_song.frames, probe.target_frames);
+    assert!(saw_head_raw.load(std::sync::atomic::Ordering::SeqCst) >= probe.target_frames);
+    let s_opened = slim_opened.lock().unwrap();
+    assert!(!s_opened.iter().any(|s| s == "head" || s == "dspark_draft"));
 }
 
 #[test]

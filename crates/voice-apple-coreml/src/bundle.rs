@@ -1061,10 +1061,24 @@ pub fn validate_coreml_bundle_with_chain_limit(
     let required = required_logical_subgraphs(&cfg)?;
     let declared: HashSet<&str> = manifest_meta.subgraphs.iter().map(String::as_str).collect();
     for req_id in &required {
+        // Slim 16-slot hybrid DSpark bundles may omit the redundant `head` subgraph because
+        // `head_raw` is mandatory and covers both DSpark and CPU-RMSNorm fallback paths.
+        if has_cpu_stages && cfg.dspark.is_some() && *req_id == "head" {
+            continue;
+        }
         if !declared.contains(req_id) {
             return Err(invalid(format!(
                 "CoreML bundle manifest missing required subgraph `{req_id}`"
             )));
+        }
+    }
+    if has_cpu_stages && !declared.contains("head") {
+        for stray in ["head.mlmodelc", "head.audit.json"] {
+            if std::fs::symlink_metadata(bundle_dir.join(stray)).is_ok() {
+                return Err(invalid(format!(
+                    "CoreML bundle omits `head` from manifest subgraphs but contains stray `{stray}`"
+                )));
+            }
         }
     }
 
@@ -1838,5 +1852,40 @@ mod tests {
         write_valid_mlmodelc(&real_a);
         symlink(&real_a, tmp2.0.join("vocoder_256_a.mlmodelc")).unwrap();
         assert!(resolve_vocoder_spec(&tmp2.0, false).is_err());
+    }
+
+    #[test]
+    fn validates_slim_v2_bundle_without_head_or_markov_and_rejects_stray_head() {
+        let tmp = TempDir::new("slim_v2_ok");
+        write_16_slot_two_shard_bundle(&tmp.0, 160, 16, true, true, true);
+        std::fs::remove_dir_all(tmp.0.join("head.mlmodelc")).unwrap();
+        std::fs::remove_file(tmp.0.join("head.audit.json")).unwrap();
+        std::fs::remove_file(tmp.0.join("dspark_markov.bin")).unwrap();
+
+        let man_path = tmp.0.join("accel_bundle_manifest.json");
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&man_path).unwrap()).unwrap();
+        doc["subgraphs"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|v| v.as_str() != Some("head"));
+        doc["ace_bundle"]["dspark"]
+            .as_object_mut()
+            .unwrap()
+            .remove("markov_asset");
+        std::fs::write(&man_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+
+        let validated = validate_coreml_bundle(&tmp.0).expect("slim v2 bundle valid");
+        assert!(validated.has_cpu_stages);
+        assert!(!validated.subgraphs.iter().any(|s| s == "head"));
+        assert!(validated.cfg.dspark.as_ref().unwrap().markov_asset.is_none());
+
+        // Stray head.mlmodelc or head.audit.json when `head` is omitted must fail closed.
+        write_valid_mlmodelc(&tmp.0.join("head.mlmodelc"));
+        assert!(validate_coreml_bundle(&tmp.0).is_err());
+        std::fs::remove_dir_all(tmp.0.join("head.mlmodelc")).unwrap();
+
+        std::fs::write(tmp.0.join("head.audit.json"), br#"{"inputs":{},"outputs":{}}"#).unwrap();
+        assert!(validate_coreml_bundle(&tmp.0).is_err());
     }
 }

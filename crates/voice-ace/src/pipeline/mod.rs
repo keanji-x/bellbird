@@ -683,6 +683,19 @@ impl AceMusicPipeline {
         Ok(cfg)
     }
 
+    /// Select fallback stateful LM shards when DSpark cannot be used (e.g. `prefix_len + 8 > capacity`).
+    /// Slim DSpark bundles may omit the duplicate `head` subgraph and reuse `head_raw` with CPU RMSNorm.
+    pub(super) fn fallback_lm_shard_ids(&self, cfg: &AceConfig) -> &'static [&'static str] {
+        if cfg.dspark.is_some()
+            && !self.bundle_dir.join("head.audit.json").is_file()
+            && !self.bundle_dir.join("head").is_dir()
+        {
+            music::shard_ids_raw()
+        } else {
+            music::shard_ids()
+        }
+    }
+
     /// Pre-warm Stage 1 text conditioning cache and resident LM/Flow NPU subgraph groups
     /// without executing LM, DiT, or Vulkan audio decoding. Emits 0 PCM.
     pub fn warmup(&self, req: &MusicRequest, cancel: &CancelToken) -> Result<(), TtsError> {
@@ -702,7 +715,7 @@ impl AceMusicPipeline {
         let lm_ids: &[&str] = if use_dspark {
             &dspark_flash::DSPARK_SHARD_IDS
         } else {
-            music::shard_ids()
+            self.fallback_lm_shard_ids(&cfg)
         };
         let (_use_short_dit, flow_shards, _flow_frames, _dit_seq, _eff_text_budget) =
             choose_flow_group(&cfg, prepared.prompt_ids.len(), prepared.lyrics_ids.len(), None);

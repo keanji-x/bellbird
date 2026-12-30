@@ -50,6 +50,7 @@ from coreml.manifest_gen import (  # noqa: E402
     DEFAULT_CAPACITY,
     DEFAULT_FRAMES,
     DEFAULT_LYRICS_MAX,
+    DEFAULT_MARKOV_ASSET,
     DEFAULT_PREFILL,
     DEFAULT_PROMPT_MAX,
     DEFAULT_TEXT_BUDGET,
@@ -70,6 +71,7 @@ from coreml.pack_cpu_stages import (  # noqa: E402
     validate_parent_qtts,
 )
 from coreml.quant_rules import (  # noqa: E402
+    SLOT16_DIT_QUANT_CHOICES,
     SLOT16_FORBIDDEN_SUBGRAPHS,
     SLOT16_LAZY_FALLBACK_SUBGRAPHS,
     SLOT16_VOCODER_TWO_SHARD,
@@ -189,8 +191,11 @@ def _stage_reused_coreml_models(
     vocoder_256_path: Path | None = None,
     vocoder_256_a_path: Path | None = None,
     vocoder_256_b_path: Path | None = None,
+    include_head: bool = True,
+    include_markov: bool = True,
+    skip_dit: bool = False,
 ) -> str:
-    """Copy core ANE `.mlmodelc` dirs + mandatory `head.mlmodelc` (+ `dspark_markov.bin`).
+    """Copy core ANE `.mlmodelc` dirs + optional `head.mlmodelc` (+ optional `dspark_markov.bin`).
 
     Supports upgrading a monolithic `vocoder_256.mlmodelc` reuse bundle to two-shard
     `vocoder_256_a.mlmodelc` + `vocoder_256_b.mlmodelc` (and vice versa). Returns the staged
@@ -205,7 +210,13 @@ def _stage_reused_coreml_models(
         vocoder_256_b_path=vocoder_256_b_path,
     )
 
-    for name in (*CORE_NON_VOCODER_SUBGRAPHS, *SLOT16_LAZY_FALLBACK_SUBGRAPHS):
+    core_names = tuple(
+        name
+        for name in CORE_NON_VOCODER_SUBGRAPHS
+        if not (skip_dit and name.startswith("dit"))
+    )
+    fallback_names = tuple(SLOT16_LAZY_FALLBACK_SUBGRAPHS) if include_head else ()
+    for name in (*core_names, *fallback_names):
         src = reuse_dir / f"{name}.mlmodelc"
         if src.is_symlink() or not src.is_dir():
             raise FileNotFoundError(f"Reuse dir missing required CoreML model: {src}")
@@ -231,11 +242,12 @@ def _stage_reused_coreml_models(
             _copy_mlc_dir_safe(reuse_dir / VOCODER_256_MONO_DIR, stage_dir / VOCODER_256_MONO_DIR)
         vocoder_mode = detected
 
-    markov_src = reuse_dir / "dspark_markov.bin"
-    if markov_src.is_symlink():
-        raise ValueError(f"Symlink rejected for dspark_markov.bin: {markov_src}")
-    if markov_src.is_file():
-        shutil.copy2(markov_src, stage_dir / "dspark_markov.bin")
+    if include_markov:
+        markov_src = reuse_dir / "dspark_markov.bin"
+        if markov_src.is_symlink():
+            raise ValueError(f"Symlink rejected for dspark_markov.bin: {markov_src}")
+        if markov_src.is_file():
+            shutil.copy2(markov_src, stage_dir / "dspark_markov.bin")
 
     # Guardrail: never allow forbidden artifacts into the staged output.
     for bad in SLOT16_FORBIDDEN_SUBGRAPHS:
@@ -253,8 +265,9 @@ def _export_dit_shards(
     frames: int,
     dit_seq: int,
     compile_bin: Path | None,
+    dit_quant: str = "INT8_ch",
 ) -> None:
-    """Export the 6x4L DiT shards (`dit0_a..dit2_b.mlmodelc`, `INT8_ch`) into `stage_dir`."""
+    """Export the 6x4L DiT shards (`dit0_a..dit2_b.mlmodelc`, `INT8_ch` or `LUT6_g32`) into `stage_dir`."""
     import coremltools as ct
     import numpy as np
     import torch
@@ -278,7 +291,7 @@ def _export_dit_shards(
                 name=name,
                 out_dir=stage_dir,
                 work_dir=work_dir,
-                recipe=quant_recipe_for(name),
+                recipe=quant_recipe_for(name, dit_quant=dit_quant),
                 num_layers=4,
                 has_cross_attn=(end > 18),
                 compile_bin=compile_bin,
@@ -294,8 +307,9 @@ def _export_dit_shards_only(
     frames: int,
     dit_seq: int,
     compile_bin: Path | None,
+    dit_quant: str = "INT8_ch",
 ) -> None:
-    """Export only the 6x4L DiT shards (`dit0_a..dit2_b.mlmodelc`, `INT8_ch`) into `stage_dir`."""
+    """Export only the 6x4L DiT shards (`dit0_a..dit2_b.mlmodelc`) into `stage_dir`."""
     import contextlib
 
     from extract import WeightsOnly
@@ -316,6 +330,7 @@ def _export_dit_shards_only(
             frames=frames,
             dit_seq=dit_seq,
             compile_bin=compile_bin,
+            dit_quant=dit_quant,
         )
 
 
@@ -323,6 +338,7 @@ def _export_fresh_coreml_models(
     *,
     gguf_path: Path,
     dit_bf16_path: Path | None = None,
+    dit_quant: str = "INT8_ch",
     drafter_path: Path | None,
     markov_path: Path | None,
     vocoder_256_path: Path | None,
@@ -335,8 +351,10 @@ def _export_fresh_coreml_models(
     dit_seq: int,
     compile_bin: Path | None,
     align_prefix_cap: int | None = None,
+    include_head: bool = True,
+    include_markov: bool = True,
 ) -> str:
-    """Export all core ANE `.mlmodelc` models + mandatory `head.mlmodelc`. Returns vocoder mode."""
+    """Export all core ANE `.mlmodelc` models + optional `head.mlmodelc`. Returns vocoder mode."""
     import contextlib
 
     import coremltools as ct
@@ -368,14 +386,14 @@ def _export_fresh_coreml_models(
         raise FileNotFoundError(
             "Fresh export requires either --vocoder-256-a + --vocoder-256-b or --vocoder-256"
         )
-    if markov_path is None or markov_path.is_symlink() or not markov_path.is_file():
+    if include_markov and (markov_path is None or markov_path.is_symlink() or not markov_path.is_file()):
         raise FileNotFoundError("Fresh export requires regular --dspark-markov <dspark_markov.bin>")
 
     work_dir.mkdir(parents=True, exist_ok=True)
     reader = WeightsOnly(gguf_path)
     weights = dict(zip(reader.fields["audiocpp.tensor_names"].contents(), reader.tensors, strict=True))
 
-    # 1. DiT 6x4L (INT8_ch, safe envelope <= 4L per shard)
+    # 1. DiT 6x4L (safe envelope <= 4L per shard)
     with contextlib.ExitStack() as stack:
         dit_weights = (
             stack.enter_context(open_dit_bf16_overlay(weights, dit_bf16_path))
@@ -389,6 +407,7 @@ def _export_fresh_coreml_models(
             frames=frames,
             dit_seq=dit_seq,
             compile_bin=compile_bin,
+            dit_quant=dit_quant,
         )
 
     # 2. Music LM 6x4L multi-function (LUT6_g32)
@@ -482,19 +501,20 @@ def _export_fresh_coreml_models(
         num_layers=0,
         compile_bin=compile_bin,
     )
-    head_mod = al.build_head_module(weights, with_norm=True)
-    al.save_single_mlc(
-        head_mod,
-        (torch.randn(1, 2048, 1, 1),),
-        [ct.TensorType("x", (1, 2048, 1, 1), np.float16)],
-        [ct.TensorType("y", dtype=np.float16)],
-        name="head",
-        out_dir=stage_dir,
-        work_dir=work_dir,
-        recipe=quant_recipe_for("head"),
-        num_layers=0,
-        compile_bin=compile_bin,
-    )
+    if include_head:
+        head_mod = al.build_head_module(weights, with_norm=True)
+        al.save_single_mlc(
+            head_mod,
+            (torch.randn(1, 2048, 1, 1),),
+            [ct.TensorType("x", (1, 2048, 1, 1), np.float16)],
+            [ct.TensorType("y", dtype=np.float16)],
+            name="head",
+            out_dir=stage_dir,
+            work_dir=work_dir,
+            recipe=quant_recipe_for("head"),
+            num_layers=0,
+            compile_bin=compile_bin,
+        )
 
     # 4. DSpark draft (LUT6_g32) + append (FP16 multi-fn n1/n4/n16) + markov
     st_t = load_st_torch(str(drafter_path))
@@ -553,7 +573,9 @@ def _export_fresh_coreml_models(
         num_layers=5,
         compile_bin=compile_bin,
     )
-    shutil.copy2(markov_path, stage_dir / "dspark_markov.bin")
+    if include_markov:
+        assert markov_path is not None
+        shutil.copy2(markov_path, stage_dir / "dspark_markov.bin")
 
     # 5. ANE sequential vocoder_256 (two-shard or legacy monolithic; never vocoder_128!)
     if voc_mode == "two_shard":
@@ -635,6 +657,7 @@ def assemble_16slot_bundle(
     text_quant: str = "q4_0_g32",
     qtts_path: Path | None = None,
     dit_bf16_path: Path | None = None,
+    dit_quant: str | None = None,
     reuse_coreml_dir: Path | None = None,
     drafter_path: Path | None = None,
     markov_path: Path | None = None,
@@ -646,6 +669,8 @@ def assemble_16slot_bundle(
     work_dir: Path | None = None,
     compile_bin: Path | None = None,
     overwrite_nonempty: bool = False,
+    omit_head: bool = False,
+    omit_markov_file: bool = False,
     capacity: int = DEFAULT_CAPACITY,
     frames: int = DEFAULT_FRAMES,
     prompt_max: int = DEFAULT_PROMPT_MAX,
@@ -654,8 +679,14 @@ def assemble_16slot_bundle(
     prefill: int = DEFAULT_PREFILL,
     align_prefix_cap: int | None = None,
 ) -> Path:
-    """Export or reuse core ANE models + `head`, pack `cpu_stages.qtts`, validate, and publish."""
+    """Export or reuse core ANE models + optional `head`, pack `cpu_stages.qtts`, validate, and publish."""
     validate_model_fp_hex(model_fp)
+    if dit_quant is not None and dit_quant not in SLOT16_DIT_QUANT_CHOICES:
+        raise ValueError(
+            f"Unsupported --dit-quant {dit_quant!r}; expected one of {SLOT16_DIT_QUANT_CHOICES}"
+        )
+    if omit_markov_file and markov_path is not None:
+        raise ValueError("Cannot combine --omit-markov-file with --dspark-markov")
     _validate_vocoder_cli_paths(
         vocoder_256_path=vocoder_256_path,
         vocoder_256_a_path=vocoder_256_a_path,
@@ -730,6 +761,10 @@ def assemble_16slot_bundle(
         tempfile.mkdtemp(prefix=f".{out_resolved.name}.staging-{os.getpid()}-", dir=out_resolved.parent)
     )
     owned_work_dir: Path | None = None
+    eff_dit_quant = dit_quant or "INT8_ch"
+    include_head = not omit_head
+    include_markov = not omit_markov_file
+    reexport_dit = dit_bf16_path is not None or dit_quant is not None
     try:
         if reuse_coreml_dir is not None:
             vocoder_mode = _stage_reused_coreml_models(
@@ -738,8 +773,11 @@ def assemble_16slot_bundle(
                 vocoder_256_path=vocoder_256_path,
                 vocoder_256_a_path=vocoder_256_a_path,
                 vocoder_256_b_path=vocoder_256_b_path,
+                include_head=include_head,
+                include_markov=include_markov,
+                skip_dit=reexport_dit,
             )
-            if dit_bf16_path is not None:
+            if reexport_dit:
                 owned_work_dir = Path(
                     tempfile.mkdtemp(
                         prefix=f".{out_resolved.name}.pkgs-{os.getpid()}-",
@@ -754,8 +792,9 @@ def assemble_16slot_bundle(
                     frames=frames,
                     dit_seq=dit_seq,
                     compile_bin=compile_bin,
+                    dit_quant=eff_dit_quant,
                 )
-            if markov_path is not None and not (stage_dir / "dspark_markov.bin").exists():
+            if include_markov and markov_path is not None and not (stage_dir / "dspark_markov.bin").exists():
                 if markov_path.is_symlink() or not markov_path.is_file():
                     raise FileNotFoundError(f"Invalid --dspark-markov: {markov_path}")
                 shutil.copy2(markov_path, stage_dir / "dspark_markov.bin")
@@ -769,6 +808,7 @@ def assemble_16slot_bundle(
             vocoder_mode = _export_fresh_coreml_models(
                 gguf_path=gguf_path,
                 dit_bf16_path=dit_bf16_path,
+                dit_quant=eff_dit_quant,
                 drafter_path=drafter_path,
                 markov_path=markov_path,
                 vocoder_256_path=vocoder_256_path,
@@ -781,11 +821,15 @@ def assemble_16slot_bundle(
                 dit_seq=dit_seq,
                 compile_bin=compile_bin,
                 align_prefix_cap=align_prefix_cap,
+                include_head=include_head,
+                include_markov=include_markov,
             )
 
-        if not (stage_dir / "dspark_markov.bin").is_file() or (stage_dir / "dspark_markov.bin").is_symlink():
+        if include_markov and (
+            not (stage_dir / "dspark_markov.bin").is_file() or (stage_dir / "dspark_markov.bin").is_symlink()
+        ):
             raise FileNotFoundError(
-                "Missing dspark_markov.bin in staged bundle (pass --dspark-markov or include in --reuse-coreml-dir)"
+                "Missing dspark_markov.bin in staged bundle (pass --dspark-markov, include in --reuse-coreml-dir, or pass --omit-markov-file)"
             )
 
         pack_kwargs: dict = {"model_fp_hex": model_fp, "text_quant": text_quant}
@@ -796,7 +840,8 @@ def assemble_16slot_bundle(
             stage_dir / CPU_STAGES_FILENAME,
             **pack_kwargs,
         )
-        dit_tag = "dit_bf16_int8" if dit_bf16_path is not None else "dit_int8"
+        dit_q_tag = "lut6" if eff_dit_quant == "LUT6_g32" else "int8"
+        dit_tag = f"dit_bf16_{dit_q_tag}" if dit_bf16_path is not None else f"dit_{dit_q_tag}"
         cpu_tag = f"bf16_{text_quant}" if dit_bf16_path is not None else text_quant
         voc_tag = "voc256ab" if vocoder_mode == "two_shard" else "voc256"
         eff_strip_steps = vocoder_strip_steps
@@ -836,6 +881,8 @@ def assemble_16slot_bundle(
             text_budget=text_budget,
             dit_seq=dit_seq,
             prefill=prefill,
+            markov_asset=(DEFAULT_MARKOV_ASSET if include_markov else None),
+            include_head=include_head,
             quant_label=f"p3_16slot_lm_dspark_lut6_{dit_tag}_ane_{voc_tag}_cpu_stages_{cpu_tag}",
             align_prefix_cap=eff_align_cap,
             align_shard=eff_align_shard,
@@ -871,7 +918,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--dit-bf16",
         type=Path,
         default=None,
-        help="Optional official BF16 dit/weights.safetensors overlay for DiT INT8_ch & cpu_stages",
+        help="Optional official BF16 dit/weights.safetensors overlay for DiT shards & cpu_stages",
+    )
+    p.add_argument(
+        "--dit-quant",
+        choices=list(SLOT16_DIT_QUANT_CHOICES),
+        default=None,
+        help="DiT shard quantization recipe (INT8_ch or LUT6_g32; triggers DiT re-export under --reuse-coreml-dir)",
+    )
+    p.add_argument(
+        "--omit-head",
+        action="store_true",
+        help="Omit redundant head.mlmodelc / head.audit.json in slim DSpark bundles (fallback uses head_raw + CPU RMSNorm)",
+    )
+    p.add_argument(
+        "--omit-markov-file",
+        action="store_true",
+        help="Omit duplicate sidecar dspark_markov.bin when ace.dspark.markov_blob is embedded in parent ace_flash.qtts",
     )
     p.add_argument(
         "--reuse-coreml-dir",
@@ -946,6 +1009,7 @@ def main(argv: list[str] | None = None) -> int:
         text_quant=args.text_quant,
         qtts_path=args.qtts,
         dit_bf16_path=args.dit_bf16,
+        dit_quant=args.dit_quant,
         reuse_coreml_dir=args.reuse_coreml_dir,
         drafter_path=args.drafter,
         markov_path=args.dspark_markov,
@@ -957,6 +1021,8 @@ def main(argv: list[str] | None = None) -> int:
         work_dir=args.work_dir,
         compile_bin=args.compile_bin,
         overwrite_nonempty=args.overwrite_nonempty,
+        omit_head=args.omit_head,
+        omit_markov_file=args.omit_markov_file,
         capacity=args.capacity,
         frames=args.frames,
         prompt_max=args.prompt_max,

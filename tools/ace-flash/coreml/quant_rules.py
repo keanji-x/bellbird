@@ -121,10 +121,19 @@ SLOT16_QUANT_RECIPE: dict[str, str] = {
 }
 
 
-def quant_recipe_for(model_name: str) -> str:
+SLOT16_DIT_QUANT_CHOICES: tuple[str, ...] = ("INT8_ch", "LUT6_g32")
+
+
+def quant_recipe_for(model_name: str, *, dit_quant: str = "INT8_ch") -> str:
     """Return the locked quantization recipe string for a 16-slot CoreML artifact name."""
     if model_name not in SLOT16_QUANT_RECIPE:
         raise KeyError(f"Unknown 16-slot CoreML artifact {model_name!r}")
+    if model_name.startswith("dit"):
+        if dit_quant not in SLOT16_DIT_QUANT_CHOICES:
+            raise ValueError(
+                f"Unsupported dit_quant {dit_quant!r}; expected one of {SLOT16_DIT_QUANT_CHOICES}"
+            )
+        return dit_quant
     return SLOT16_QUANT_RECIPE[model_name]
 
 

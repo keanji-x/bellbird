@@ -1345,7 +1345,8 @@ impl AceMusicPipeline {
             (res.tokens, col)
         } else {
             self.clear_lm_prefix_cache();
-            self.with_resident_slot(&cfg, NpuGroupSlot::Lm, music::shard_ids(), lm_perf, cancel, |m| {
+            let fallback_lm_ids = self.fallback_lm_shard_ids(&cfg);
+            self.with_resident_slot(&cfg, NpuGroupSlot::Lm, fallback_lm_ids, lm_perf, cancel, |m| {
                 let mut lm_prog = |cur, tot| on_progress(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
                 let mut align_col = super::align::AlignAttnCollector::try_new(
                     &cfg,
