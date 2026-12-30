@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+  <channel>
+    <title>bellbird engineering</title>
+    <link>https://keanji-x.github.io/bellbird/blog/</link>
+    <atom:link href="https://keanji-x.github.io/bellbird/blog/feed.xml" rel="self" type="application/rss+xml" />
+    <description>Notes on building an offline audio engine for phones and laptops.</description>
+    <language>en</language>
+    <item>
+      <title>Why your Core ML model isn’t actually running on the Neural Engine</title>
+      <link>https://keanji-x.github.io/bellbird/blog/coreml-ane-checklist/</link>
+      <guid isPermaLink="true">https://keanji-x.github.io/bellbird/blog/coreml-ane-checklist/</guid>
+      <pubDate>Wed, 30 Dec 2026 03:14:03 GMT</pubDate>
+      <description>Jian Xie shows how to inspect Core ML’s compute plan, spot CPU fallback, and measure the effect of tensor layout and precision on an M3 Pro.</description>
+    </item>
+  </channel>
+</rss>
