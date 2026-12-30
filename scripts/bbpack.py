@@ -20,6 +20,7 @@ import math
 import os
 import re
 import secrets
+import shutil
 import stat
 import struct
 import sys
@@ -567,7 +568,7 @@ def _validate_coreml_entry_path(rel: str) -> tuple[str, str]:
             if not _is_coreml_safe_id(stem):
                 raise BbpackError(f"Unsafe CoreML audit JSON name: {rel!r}")
             return ("audit", name)
-        if low.endswith(".bin") and len(name) <= 160:
+        if low.endswith(".bin") and len(name) <= 128:
             return ("bin", name)
         raise BbpackError(f"Disallowed top-level CoreML entry: {rel!r}")
 
@@ -907,7 +908,18 @@ def _validate_coreml_bundle_manifest(
             f"{ACCEL_BUNDLE_MANIFEST_NAME} physical asset id(s) must not be declared in logical 'subgraphs': {reserved_declared}"
         )
 
+    # Classify all `accel/coreml/` entries and enforce per-.mlmodelc depth & entry-count bounds.
+    prefix = "accel/coreml/"
+    dir_prefixes = {"/".join(parts[:i]) for rel in files_map for parts in (rel.split("/"),) for i in range(1, len(parts))}
+    if conflicts := sorted(set(files_map) & dir_prefixes):
+        raise BbpackError(f"CoreML archive file/directory prefix conflict: {conflicts}")
+    has_cpu_stages = f"{prefix}{COREML_CPU_STAGES_FILENAME}" in files_map
+
     dspark = ace_bundle.get("dspark")
+    if has_cpu_stages and dspark is None:
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} 16-slot {COREML_CPU_STAGES_FILENAME} hybrid bundle requires ace_bundle.dspark"
+        )
     required_ids = set(_COREML_BASE_REQUIRED_SUBGRAPHS)
     if dspark is not None:
         if not isinstance(dspark, dict):
@@ -915,21 +927,13 @@ def _validate_coreml_bundle_manifest(
                 f"{ACCEL_BUNDLE_MANIFEST_NAME} ace_bundle.dspark must be a JSON object"
             )
         required_ids.update(_COREML_DSPARK_EXTRA_SUBGRAPHS)
+        if has_cpu_stages:
+            # Slim 16-slot hybrid DSpark bundles may omit duplicate `head` and rely on `head_raw`.
+            required_ids.discard("head")
     missing_req = sorted(required_ids - set(declared_ids))
     if missing_req:
         raise BbpackError(
             f"{ACCEL_BUNDLE_MANIFEST_NAME} CoreML bundle missing required subgraph(s): {missing_req}"
-        )
-
-    # Classify all `accel/coreml/` entries and enforce per-.mlmodelc depth & entry-count bounds.
-    prefix = "accel/coreml/"
-    dir_prefixes = {"/".join(parts[:i]) for rel in files_map for parts in (rel.split("/"),) for i in range(1, len(parts))}
-    if conflicts := sorted(set(files_map) & dir_prefixes):
-        raise BbpackError(f"CoreML archive file/directory prefix conflict: {conflicts}")
-    has_cpu_stages = f"{prefix}{COREML_CPU_STAGES_FILENAME}" in files_map
-    if has_cpu_stages and dspark is None:
-        raise BbpackError(
-            f"{ACCEL_BUNDLE_MANIFEST_NAME} 16-slot {COREML_CPU_STAGES_FILENAME} hybrid bundle requires ace_bundle.dspark"
         )
     mlmodelc_nested: dict[str, set[str]] = {}
     top_bins: set[str] = set()
@@ -1104,15 +1108,13 @@ def _validate_coreml_bundle_manifest(
         allowed_mlmodelc.add("dspark_append.mlmodelc")
         markov_asset = dspark.get("markov_asset")
         if markov_asset is not None:
-            if (
-                not isinstance(markov_asset, str)
-                or "/" in markov_asset
-                or "\\" in markov_asset
-                or ".." in markov_asset
-                or markov_asset.startswith(".")
-                or not markov_asset.lower().endswith(".bin")
-                or len(markov_asset) > 160
-            ):
+            try:
+                _is_safe_basename(markov_asset, f"{ACCEL_BUNDLE_MANIFEST_NAME} dspark.markov_asset")
+            except BbpackError as exc:
+                raise BbpackError(
+                    f"{ACCEL_BUNDLE_MANIFEST_NAME} invalid dspark.markov_asset: {markov_asset!r}"
+                ) from exc
+            if not markov_asset.lower().endswith(".bin"):
                 raise BbpackError(
                     f"{ACCEL_BUNDLE_MANIFEST_NAME} invalid dspark.markov_asset: {markov_asset!r}"
                 )
@@ -1121,8 +1123,6 @@ def _validate_coreml_bundle_manifest(
                     f"Missing declared CoreML dspark.markov_asset: {markov_asset!r}"
                 )
             allowed_bins.add(markov_asset)
-        elif "dspark_markov.bin" in top_bins:
-            allowed_bins.add("dspark_markov.bin")
 
     stray_mlmodelc = sorted(mlmodelc_dirs - allowed_mlmodelc)
     if stray_mlmodelc:
@@ -1628,17 +1628,27 @@ def _verify_ed25519_signature(manifest_bytes: bytes, sig_bytes: bytes, pubkey_he
         raise BbpackError("Ed25519 signature verification backend error") from exc
 
 
-def _write_zip_entry_from_file(zf: zipfile.ZipFile, arc_path: str, src: Path, compress_type: int) -> None:
+def _write_zip_entry_from_file(
+    zf: zipfile.ZipFile,
+    arc_path: str,
+    src: Path,
+    compress_type: int,
+    use_zf_compresslevel: bool = False,
+) -> None:
     _assert_regular_file_no_symlink(src)
-    info = zipfile.ZipInfo(filename=arc_path, date_time=ZIP_FIXED_DATE_TIME)
-    info.compress_type = compress_type
-    info.external_attr = (stat.S_IFREG | 0o644) << 16
-    with src.open("rb") as fin, zf.open(info, mode="w", force_zip64=True) as fout:
-        while True:
-            chunk = fin.read(HASH_CHUNK_BYTES)
-            if not chunk:
-                break
-            fout.write(chunk)
+    if use_zf_compresslevel:
+        # Passing `str` to `ZipFile.open(..., "w")` uses the public `ZipFile.compression` and
+        # `ZipFile.compresslevel` settings with a deterministic (1980, 1, 1) epoch timestamp.
+        open_target: str | zipfile.ZipInfo = arc_path
+    else:
+        info = zipfile.ZipInfo(filename=arc_path, date_time=ZIP_FIXED_DATE_TIME)
+        info.compress_type = compress_type
+        info.external_attr = (stat.S_IFREG | 0o644) << 16
+        open_target = info
+    with src.open("rb") as fin, zf.open(open_target, mode="w", force_zip64=True) as fout:
+        shutil.copyfileobj(fin, fout, length=HASH_CHUNK_BYTES)
+    if use_zf_compresslevel:
+        zf.getinfo(arc_path).external_attr = (stat.S_IFREG | 0o644) << 16
 
 
 def _write_zip_entry_from_bytes(zf: zipfile.ZipFile, arc_path: str, data: bytes, compress_type: int) -> None:
@@ -1735,7 +1745,11 @@ def cmd_pack(args: argparse.Namespace) -> int:
     if not model_file.lower().endswith(".qtts"):
         raise BbpackError(f"modelFile must end in .qtts: {model_file!r}")
 
-    entries: list[tuple[str, Path, int]] = [(model_file, model_path, zipfile.ZIP_STORED)]
+    compress_qtts = bool(getattr(args, "compress_qtts", False))
+    qtts_entry_spec = (zipfile.ZIP_DEFLATED, True) if compress_qtts else (zipfile.ZIP_STORED, False)
+    entries: list[tuple[str, Path, int, bool]] = [
+        (model_file, model_path, qtts_entry_spec[0], qtts_entry_spec[1])
+    ]
 
     if args.accel_dir:
         if accel_backend == "none":
@@ -1744,12 +1758,10 @@ def cmd_pack(args: argparse.Namespace) -> int:
         if not accel_files:
             raise BbpackError(f"No files found in --accel-dir: {args.accel_dir}")
         for arc_path, src in accel_files:
-            compress = (
-                zipfile.ZIP_STORED
-                if accel_backend == "coreml" and arc_path == f"accel/coreml/{COREML_CPU_STAGES_FILENAME}"
-                else zipfile.ZIP_DEFLATED
-            )
-            entries.append((arc_path, src, compress))
+            if accel_backend == "coreml" and arc_path == f"accel/coreml/{COREML_CPU_STAGES_FILENAME}":
+                entries.append((arc_path, src, qtts_entry_spec[0], qtts_entry_spec[1]))
+            else:
+                entries.append((arc_path, src, zipfile.ZIP_DEFLATED, False))
     elif accel_backend != "none":
         raise BbpackError(f"--accel-backend={accel_backend!r} requires --accel-dir")
 
@@ -1757,12 +1769,12 @@ def cmd_pack(args: argparse.Namespace) -> int:
         if accel_backend == "coreml":
             raise BbpackError("--voices-dir is not allowed for CoreML .bbpack archives")
         for arc_path, src in _collect_dir_files(Path(args.voices_dir), "voices"):
-            entries.append((arc_path, src, zipfile.ZIP_DEFLATED))
+            entries.append((arc_path, src, zipfile.ZIP_DEFLATED, False))
 
     entries.sort(key=lambda item: item[0])
     seen: set[str] = set()
     files_map: dict[str, str] = {}
-    for arc_path, src, _ in entries:
+    for arc_path, src, _, _ in entries:
         if arc_path in seen or arc_path in (MANIFEST_NAME, SIGNATURE_NAME):
             raise BbpackError(f"Duplicate or reserved archive entry: {arc_path!r}")
         seen.add(arc_path)
@@ -1814,7 +1826,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
     )
     if accel_backend != "none":
         bundle_manifest_arc = f"accel/{accel_backend}/{ACCEL_BUNDLE_MANIFEST_NAME}"
-        bundle_src = next((src for arc, src, _ in entries if arc == bundle_manifest_arc), None)
+        bundle_src = next((src for arc, src, _, _ in entries if arc == bundle_manifest_arc), None)
         if bundle_src is None:
             raise BbpackError(f"Missing {bundle_manifest_arc}")
         with bundle_src.open("rb") as f:
@@ -1859,12 +1871,18 @@ def cmd_pack(args: argparse.Namespace) -> int:
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
-        with zipfile.ZipFile(tmp_path, mode="w", allowZip64=True) as zf:
+        with zipfile.ZipFile(
+            tmp_path,
+            mode="w",
+            compression=zipfile.ZIP_DEFLATED,
+            allowZip64=True,
+            compresslevel=(1 if compress_qtts else None),
+        ) as zf:
             _write_zip_entry_from_bytes(zf, MANIFEST_NAME, manifest_bytes, zipfile.ZIP_DEFLATED)
             if sig_bytes is not None:
                 _write_zip_entry_from_bytes(zf, SIGNATURE_NAME, sig_bytes, zipfile.ZIP_DEFLATED)
-            for arc_path, src, compress_type in entries:
-                _write_zip_entry_from_file(zf, arc_path, src, compress_type)
+            for arc_path, src, compress_type, use_zf_level in entries:
+                _write_zip_entry_from_file(zf, arc_path, src, compress_type, use_zf_level)
         with tmp_path.open("rb") as f:
             os.fsync(f.fileno())
         os.replace(tmp_path, out_path)
@@ -2198,6 +2216,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pack.add_argument("--accel-dir", help="Directory containing accel/<backend> files")
     p_pack.add_argument("--voices-dir", help="Optional directory of voice anchor files")
     p_pack.add_argument("--signing-key", help="Ed25519 PKCS8 PEM private key path")
+    p_pack.add_argument(
+        "--compress-qtts",
+        action="store_true",
+        help="Compress .qtts payloads with ZIP_DEFLATED level 1 instead of ZIP_STORED",
+    )
     p_pack.add_argument(
         "--allow-unsigned-accel",
         action="store_true",

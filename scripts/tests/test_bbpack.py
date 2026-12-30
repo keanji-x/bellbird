@@ -2262,3 +2262,136 @@ def test_coreml_16slot_two_shard_vocoder_roundtrip_and_guards(
         (d_res / f"{reserved_id}.audit.json").write_bytes(b'{"inputs":{}}')
         rc, _, err = _pack(d_res, f"res_{reserved_id}.bbpack")
         assert rc == 1 and "must not be declared in logical 'subgraphs'" in err, f"{reserved_id}: {err}"
+
+
+def test_coreml_16slot_slim_v2_and_compress_qtts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    import shutil
+
+    priv = tmp_path / "v2.pem"
+    bbpack.main(["keygen", "--private-key", str(priv)])
+    pub = capsys.readouterr().out.strip()
+    fp_ok = bytes.fromhex("0123456789abcdef0123456789abcdef")
+    # Semi-compressible payload where DEFLATE level 1 and level 6 produce distinct byte lengths.
+    import random
+
+    rng = random.Random(2026)
+    semi_body = (
+        bytes(rng.getrandbits(8) for _ in range(16384))
+        + (b"ACE_QTTS_BLOCK_0123456789ABCDEF" * 512)
+        + bytes(rng.getrandbits(8) % 64 for _ in range(32768))
+    )
+    qtts_bytes = _make_qtts_bytes(fp=fp_ok, body=semi_body)
+    qtts = tmp_path / "ace.qtts"
+    qtts.write_bytes(qtts_bytes)
+
+    def _raw_deflate_len(data: bytes, level: int) -> int:
+        c = zlib.compressobj(level, zlib.DEFLATED, -zlib.MAX_WBITS)
+        return len(c.compress(data) + c.flush())
+
+    l1_len = _raw_deflate_len(qtts_bytes, 1)
+    l6_len = _raw_deflate_len(qtts_bytes, 6)
+    assert l1_len != l6_len
+
+    def _make_slim_v2_dir(name: str) -> Path:
+        d = _make_16slot_coreml_accel_dir(
+            tmp_path / name,
+            cpu_stages_bytes=qtts_bytes,
+            vocoders=("vocoder_256_a", "vocoder_256_b"),
+            extra_manifest={
+                "coreml_vocoder_256": {
+                    "mode": "two_shard",
+                    "front": "vocoder_256_a.mlmodelc",
+                    "tail": "vocoder_256_b.mlmodelc",
+                    "strip_steps": 160,
+                    "strip_halo": 16,
+                }
+            },
+        )
+        shutil.rmtree(d / "head.mlmodelc")
+        (d / "head.audit.json").unlink()
+        (d / "dspark_markov.bin").unlink()
+        man_path = d / "accel_bundle_manifest.json"
+        man_obj = json.loads(man_path.read_text(encoding="utf-8"))
+        man_obj["subgraphs"] = [s for s in man_obj["subgraphs"] if s != "head"]
+        man_obj["ace_bundle"]["dspark"].pop("markov_asset", None)
+        man_path.write_text(json.dumps(man_obj), encoding="utf-8")
+        return d
+
+    def _pack(accel_dir: Path, name: str, extra_args: list[str] | None = None) -> tuple[int, Path, str]:
+        capsys.readouterr()
+        out = tmp_path / name
+        argv = [
+            "pack", "--output", str(out), "--pack-id", "ace-coreml-v2", "--model-id", "ace_music",
+            "--pack-version", "2.0.0", "--target-arch", "ane", "--accel-backend", "coreml",
+            "--model", str(qtts), "--accel-dir", str(accel_dir), "--signing-key", str(priv),
+        ]
+        if extra_args:
+            argv.extend(extra_args)
+        rc = bbpack.main(argv)
+        return rc, out, capsys.readouterr().err
+
+    slim_dir = _make_slim_v2_dir("slim_v2_ok")
+
+    # Default without --compress-qtts stays ZIP_STORED.
+    rc_stored, arc_stored, err_stored = _pack(slim_dir, "slim_stored.bbpack")
+    assert rc_stored == 0, err_stored
+    with zipfile.ZipFile(arc_stored, "r") as zf:
+        assert zf.getinfo("ace.qtts").compress_type == zipfile.ZIP_STORED
+        assert zf.getinfo(f"accel/coreml/{bbpack.COREML_CPU_STAGES_FILENAME}").compress_type == zipfile.ZIP_STORED
+    assert bbpack.verify_bbpack(arc_stored, public_key_hex=pub, require_signature=True)["ok"] is True
+
+    # --compress-qtts compresses both .qtts payloads with true ZIP_DEFLATED(level=1) and passes verify.
+    rc_comp, arc_comp, err_comp = _pack(slim_dir, "slim_comp.bbpack", ["--compress-qtts"])
+    assert rc_comp == 0, err_comp
+    with zipfile.ZipFile(arc_comp, "r") as zf:
+        q_info = zf.getinfo("ace.qtts")
+        cs_info = zf.getinfo(f"accel/coreml/{bbpack.COREML_CPU_STAGES_FILENAME}")
+        assert q_info.compress_type == zipfile.ZIP_DEFLATED
+        assert cs_info.compress_type == zipfile.ZIP_DEFLATED
+        assert q_info.compress_size == l1_len and q_info.compress_size != l6_len
+        assert cs_info.compress_size == l1_len and cs_info.compress_size != l6_len
+        assert ((q_info.external_attr >> 16) & 0o777) == 0o644
+        assert ((cs_info.external_attr >> 16) & 0o777) == 0o644
+        assert stat.S_ISREG(q_info.external_attr >> 16)
+        assert stat.S_ISREG(cs_info.external_attr >> 16)
+        assert q_info.date_time == (1980, 1, 1, 0, 0, 0)
+        assert cs_info.date_time == (1980, 1, 1, 0, 0, 0)
+    assert arc_comp.stat().st_size < arc_stored.stat().st_size
+    res = bbpack.verify_bbpack(arc_comp, public_key_hex=pub, require_signature=True)
+    assert res["ok"] is True and res["signatureVerified"] is True
+
+    # Stray head.mlmodelc or head.audit.json when `head` is omitted must fail closed.
+    d_stray_mlc = _make_slim_v2_dir("slim_v2_stray_mlc")
+    _write_mlmodelc_dir(d_stray_mlc, "head.mlmodelc")
+    assert _pack(d_stray_mlc, "stray_mlc.bbpack")[0] == 1
+
+    d_stray_audit = _make_slim_v2_dir("slim_v2_stray_audit")
+    (d_stray_audit / "head.audit.json").write_bytes(b'{"inputs":{},"outputs":{}}')
+    assert _pack(d_stray_audit, "stray_audit.bbpack")[0] == 1
+
+    # Non-hybrid CoreML DSpark bundle omitting `head` must still fail closed.
+    d_nonhybrid = _make_coreml_accel_dir(tmp_path / "nonhybrid_no_head", with_dspark=True)
+    shutil.rmtree(d_nonhybrid / "head.mlmodelc")
+    (d_nonhybrid / "head.audit.json").unlink()
+    man_nh = d_nonhybrid / "accel_bundle_manifest.json"
+    obj_nh = json.loads(man_nh.read_text(encoding="utf-8"))
+    obj_nh["subgraphs"] = [s for s in obj_nh["subgraphs"] if s != "head"]
+    man_nh.write_text(json.dumps(obj_nh), encoding="utf-8")
+    assert _pack(d_nonhybrid, "nonhybrid_no_head.bbpack")[0] == 1
+
+    # 129-char markov_asset rejected (128-char parity with Rust bundle.rs & compat_gate.py).
+    d_long_mk = _make_slim_v2_dir("slim_v2_long_mk")
+    long_mk = "a" * 125 + ".bin"
+    (d_long_mk / long_mk).write_bytes(b"ACMK0001")
+    man_lm = d_long_mk / "accel_bundle_manifest.json"
+    obj_lm = json.loads(man_lm.read_text(encoding="utf-8"))
+    obj_lm["ace_bundle"]["dspark"]["markov_asset"] = long_mk
+    man_lm.write_text(json.dumps(obj_lm), encoding="utf-8")
+    assert _pack(d_long_mk, "long_mk.bbpack")[0] == 1
+
+    # Undeclared dspark_markov.bin when markov_asset is omitted must fail closed.
+    d_stray_mk = _make_slim_v2_dir("slim_v2_stray_mk")
+    (d_stray_mk / "dspark_markov.bin").write_bytes(b"ACMK0001")
+    assert _pack(d_stray_mk, "stray_mk.bbpack")[0] == 1

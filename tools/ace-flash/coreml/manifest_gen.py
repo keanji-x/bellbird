@@ -19,6 +19,23 @@ from pathlib import Path
 from typing import Any
 
 MODEL_FP_RE = re.compile(r"^[0-9a-f]{32}$")
+MARKOV_ASSET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def validate_markov_asset_filename(name: object) -> str:
+    """Single source of truth for CoreML `dspark.markov_asset` filenames.
+
+    Matches `scripts/bbpack.py` (`SAFE_BASENAME_RE`, <=128 chars, case-insensitive `.bin`)
+    and `crates/voice-apple-coreml/src/bundle.rs`.
+    """
+    if (
+        not isinstance(name, str)
+        or not MARKOV_ASSET_NAME_RE.match(name)
+        or ".." in name
+        or not name.lower().endswith(".bin")
+    ):
+        raise ValueError(f"invalid dspark.markov_asset filename: {name!r}")
+    return name
 ZERO_SHA256 = "0" * 64
 MAX_BUNDLE_MANIFEST_BYTES = 64 * 1024
 MAX_AUDIT_JSON_BYTES = 64 * 1024
@@ -363,7 +380,8 @@ def build_coreml_manifest(
     dit_seq: int | None = None,
     prefill: int = DEFAULT_PREFILL,
     append_seqs: tuple[int, ...] | list[int] = DEFAULT_APPEND_SEQS,
-    markov_asset: str = DEFAULT_MARKOV_ASSET,
+    markov_asset: str | None = DEFAULT_MARKOV_ASSET,
+    include_head: bool = True,
     quant_label: str = "p3_16slot_lm_dspark_lut6_dit_int8_ane_voc256_cpu_stages_q4",
     align_prefix_cap: int | None = None,
     align_lookahead_ms: int = DEFAULT_ALIGN_LOOKAHEAD_MS,
@@ -398,7 +416,22 @@ def build_coreml_manifest(
         vocoder_strip_steps=vocoder_strip_steps,
         vocoder_strip_halo=vocoder_strip_halo,
     )
-    subgraphs = list(BASE_LOGICAL_SUBGRAPHS) + list(DSPARK_LOGICAL_SUBGRAPHS)
+    subgraphs = [
+        sg for sg in (*BASE_LOGICAL_SUBGRAPHS, *DSPARK_LOGICAL_SUBGRAPHS)
+        if include_head or sg != "head"
+    ]
+    dspark_obj: dict[str, Any] = {
+        "block_size": DSPARK_BLOCK_SIZE,
+        "verify_n": DSPARK_VERIFY_N,
+        "layers": DSPARK_LAYERS,
+        "kv_heads": DSPARK_KV_HEADS,
+        "head_dim": DSPARK_HEAD_DIM,
+        "width": DSPARK_WIDTH,
+        "append_seq": 1,
+        "append_seqs": seqs,
+    }
+    if markov_asset is not None:
+        dspark_obj["markov_asset"] = validate_markov_asset_filename(markov_asset)
     ace_bundle: dict[str, Any] = {
         "varlen": True,
         "capacity": int(capacity),
@@ -408,17 +441,7 @@ def build_coreml_manifest(
         "text_budget": int(text_budget),
         "dit_seq": int(resolved_dit_seq),
         "prefill": int(prefill),
-        "dspark": {
-            "block_size": DSPARK_BLOCK_SIZE,
-            "verify_n": DSPARK_VERIFY_N,
-            "layers": DSPARK_LAYERS,
-            "kv_heads": DSPARK_KV_HEADS,
-            "head_dim": DSPARK_HEAD_DIM,
-            "width": DSPARK_WIDTH,
-            "append_seq": 1,
-            "append_seqs": seqs,
-            "markov_asset": markov_asset,
-        },
+        "dspark": dspark_obj,
     }
     if align_meta is not None:
         ace_bundle["align_attn"] = align_meta
@@ -450,6 +473,7 @@ def build_coreml_audits(
     dit_seq: int | None = None,
     prefill: int = DEFAULT_PREFILL,
     append_seqs: tuple[int, ...] | list[int] = DEFAULT_APPEND_SEQS,
+    include_head: bool = True,
     source_sha256: str = ZERO_SHA256,
     align_prefix_cap: int | None = None,
     align_lookahead_ms: int = DEFAULT_ALIGN_LOOKAHEAD_MS,
@@ -644,6 +668,8 @@ def build_coreml_audits(
         "outputs": {"y": [frames, LATENT_DIM]},
     }
 
+    if not include_head:
+        audits.pop("head", None)
     for sg_id, doc in audits.items():
         raw = json.dumps(doc, indent=2).encode("utf-8")
         if len(raw) > MAX_AUDIT_JSON_BYTES:
@@ -663,6 +689,8 @@ def write_coreml_manifest_and_audits(
     dit_seq: int | None = None,
     prefill: int = DEFAULT_PREFILL,
     append_seqs: tuple[int, ...] | list[int] = DEFAULT_APPEND_SEQS,
+    markov_asset: str | None = DEFAULT_MARKOV_ASSET,
+    include_head: bool = True,
     quant_label: str = "p3_16slot_lm_dspark_lut6_dit_int8_ane_voc256_cpu_stages_q4",
     source_sha256: str = ZERO_SHA256,
     align_prefix_cap: int | None = None,
@@ -673,7 +701,7 @@ def write_coreml_manifest_and_audits(
     vocoder_strip_steps: int = DEFAULT_VOCODER_STRIP_STEPS,
     vocoder_strip_halo: int = DEFAULT_VOCODER_STRIP_HALO,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-    """Write `accel_bundle_manifest.json` and all 20 `<id>.audit.json` files into `out_dir`."""
+    """Write `accel_bundle_manifest.json` and logical `<id>.audit.json` files into `out_dir`."""
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest = build_coreml_manifest(
         model_fp=model_fp,
@@ -685,6 +713,8 @@ def write_coreml_manifest_and_audits(
         dit_seq=dit_seq,
         prefill=prefill,
         append_seqs=append_seqs,
+        markov_asset=markov_asset,
+        include_head=include_head,
         quant_label=quant_label,
         align_prefix_cap=align_prefix_cap,
         align_lookahead_ms=align_lookahead_ms,
@@ -703,6 +733,7 @@ def write_coreml_manifest_and_audits(
         dit_seq=dit_seq,
         prefill=prefill,
         append_seqs=append_seqs,
+        include_head=include_head,
         source_sha256=source_sha256,
         align_prefix_cap=align_prefix_cap,
         align_lookahead_ms=align_lookahead_ms,

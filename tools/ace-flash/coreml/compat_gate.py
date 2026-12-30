@@ -50,6 +50,7 @@ from coreml.manifest_gen import (  # noqa: E402
     VOCODER_TOTAL_STEPS_256,
     build_vocoder_strip_plan,
     validate_bundle_dims,
+    validate_markov_asset_filename,
 )
 from coreml.pack_cpu_stages import CPU_STAGES_FILENAME, validate_model_fp_hex  # noqa: E402
 from coreml.quant_rules import (  # noqa: E402
@@ -742,8 +743,9 @@ def validate_16slot_bundle_static(bundle_dir: Path) -> list[str]:
         except Exception as exc:  # noqa: BLE001
             errors.append(f"invalid {CPU_STAGES_FILENAME}: {exc}")
 
-    # Verify all 20 logical subgraph audits exist, are bounded <= 64 KiB, and parse as JSON objects.
-    expected_logical = set(BASE_LOGICAL_SUBGRAPHS) | set(DSPARK_LOGICAL_SUBGRAPHS)
+    # Verify logical subgraph audits exist, are bounded <= 64 KiB, and parse as JSON objects.
+    # Slim 16-slot hybrid DSpark bundles may omit duplicate `head` and rely on `head_raw`.
+    expected_logical = (set(BASE_LOGICAL_SUBGRAPHS) | set(DSPARK_LOGICAL_SUBGRAPHS)) - {"head"}
     declared = manifest.get("subgraphs")
     if isinstance(declared, list):
         declared_set = set(declared)
@@ -757,7 +759,9 @@ def validate_16slot_bundle_static(bundle_dir: Path) -> list[str]:
     if missing_declared:
         errors.append(f"manifest missing required logical subgraphs: {missing_declared}")
 
-    for sg_id in sorted(expected_logical):
+    has_head = "head" in declared_set
+    required_audits = set(expected_logical) | ({"head"} if has_head else set())
+    for sg_id in sorted(required_audits):
         audit_path = bundle_dir / f"{sg_id}.audit.json"
         if audit_path.is_symlink() or not audit_path.is_file():
             errors.append(f"missing or symlinked audit JSON: {audit_path.name}")
@@ -773,13 +777,26 @@ def validate_16slot_bundle_static(bundle_dir: Path) -> list[str]:
         except Exception as exc:  # noqa: BLE001
             errors.append(f"malformed audit JSON {audit_path.name}: {exc}")
 
-    # Validate all non-vocoder core ANE .mlmodelc dirs + head.mlmodelc + active vocoder_256 layout.
+    # Validate all non-vocoder core ANE .mlmodelc dirs + optional head.mlmodelc + active vocoder_256 layout.
     voc_layout, voc_errs = detect_vocoder_256_layout(bundle_dir)
     errors.extend(voc_errs)
-    for name in (*CORE_NON_VOCODER_SUBGRAPHS, *SLOT16_LAZY_FALLBACK_SUBGRAPHS):
+    required_core = tuple(CORE_NON_VOCODER_SUBGRAPHS) + (tuple(SLOT16_LAZY_FALLBACK_SUBGRAPHS) if has_head else ())
+    for name in required_core:
         mlc = bundle_dir / f"{name}.mlmodelc"
         errors.extend(validate_mlmodelc_tree(mlc))
         errors.extend(_lint_mlmodelc_mil(mlc, check_rank5=False))
+    if not has_head:
+        for entry in sorted(bundle_dir.iterdir(), key=lambda p: p.name):
+            low = entry.name.lower()
+            if (
+                low in ("head.mlmodelc", "head.audit.json")
+                or (
+                    low.startswith("head_")
+                    and low != "head_raw.mlmodelc"
+                    and low.endswith(".mlmodelc")
+                )
+            ):
+                errors.append(f"undeclared stray artifact when `head` is omitted: {entry.name}")
     if voc_layout == "two_shard":
         for name in SLOT16_VOCODER_TWO_SHARD:
             errors.extend(validate_mlmodelc_tree(bundle_dir / f"{name}.mlmodelc"))
@@ -804,10 +821,23 @@ def validate_16slot_bundle_static(bundle_dir: Path) -> list[str]:
         if p.exists() or p.is_symlink():
             errors.append(f"forbidden .mlmodelc in 16-slot bundle: {p.name}")
 
-    # Require dspark_markov.bin.
-    mk = bundle_dir / "dspark_markov.bin"
-    if mk.is_symlink() or not mk.is_file() or mk.stat().st_size == 0:
-        errors.append("missing, symlinked, or empty dspark_markov.bin")
+    # Validate dspark_markov.bin when declared (optional in slim v2 bundles when embedded in .qtts).
+    dspark_cfg = ace.get("dspark") if isinstance(ace, dict) else None
+    markov_asset = dspark_cfg.get("markov_asset") if isinstance(dspark_cfg, dict) else None
+    allowed_bins: set[str] = set()
+    if markov_asset is not None:
+        try:
+            validated_mk = validate_markov_asset_filename(markov_asset)
+        except ValueError as exc:
+            errors.append(str(exc))
+        else:
+            allowed_bins.add(validated_mk)
+            mk = bundle_dir / validated_mk
+            if mk.is_symlink() or not mk.is_file() or mk.stat().st_size == 0:
+                errors.append(f"missing, symlinked, or empty {mk.name}")
+    for entry in sorted(bundle_dir.iterdir(), key=lambda p: p.name):
+        if entry.name.lower().endswith(".bin") and entry.name not in allowed_bins:
+            errors.append(f"undeclared stray .bin artifact in 16-slot bundle: {entry.name}")
 
     return errors
 

@@ -2246,3 +2246,232 @@ def test_bug10_ssot_boundary_matrix(tmp_path: Path, shape: list[int], perm: list
     errs_inline = compat_gate._lint_mlmodelc_mil(mlc)
     assert any("Bug #10" in e for e in errs_inline) is expected
 
+
+def test_slim_v2_omit_head_markov_and_dit_lut6_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    fp = "0123456789abcdef0123456789abcdef"
+
+    # 1. quant_recipe_for supports INT8_ch (default) and LUT6_g32 for DiT shards and rejects others.
+    assert qr.quant_recipe_for("dit0_a") == "INT8_ch"
+    assert qr.quant_recipe_for("dit2_b", dit_quant="LUT6_g32") == "LUT6_g32"
+    assert qr.quant_recipe_for("music0", dit_quant="LUT6_g32") == "LUT6_g32"
+    with pytest.raises(ValueError, match="Unsupported dit_quant"):
+        qr.quant_recipe_for("dit0_a", dit_quant="LUT4_g32")
+
+    # 2. write_coreml_manifest_and_audits supports include_head=False and markov_asset=None.
+    man_dir = tmp_path / "slim_man"
+    manifest, audits = mg.write_coreml_manifest_and_audits(
+        man_dir,
+        model_fp=fp,
+        include_head=False,
+        markov_asset=None,
+        vocoder_mode="two_shard",
+        vocoder_strip_steps=160,
+        vocoder_strip_halo=16,
+    )
+    assert "head" not in manifest["subgraphs"]
+    assert "head" not in audits
+    assert not (man_dir / "head.audit.json").exists()
+    assert "markov_asset" not in manifest["ace_bundle"]["dspark"]
+
+    # 3. End-to-end slim v2 assembly from reuse dir with --omit-head --omit-markov-file + static gate.
+    src_dir = tmp_path / "src_reuse"
+    _build_fake_16slot_bundle(src_dir, fp)
+    shutil.rmtree(src_dir / "vocoder_256.mlmodelc")
+    _write_fake_mlc(src_dir / "vocoder_256_a.mlmodelc")
+    _write_fake_mlc(src_dir / "vocoder_256_b.mlmodelc")
+    (src_dir / "vocoder_256_b.mlmodelc" / "model.mil").write_text(
+        "func main<ios18>(tensor<fp16, [1, 512, 160, 32]> feat) { } -> (feat);\n",
+        encoding="utf-8",
+    )
+    mg.write_coreml_manifest_and_audits(
+        src_dir,
+        model_fp=fp,
+        vocoder_mode="two_shard",
+        vocoder_strip_steps=160,
+        vocoder_strip_halo=16,
+    )
+
+    fake_gguf = tmp_path / "fake.gguf"
+    fake_gguf.write_bytes(b"GGUF")
+
+    def _fake_pack(_gguf, dst_qtts, model_fp_hex, **_kw):
+        pcs.pack_cpu_stages_from_weights(
+            _make_synthetic_cpu_weights(),
+            dst_qtts,
+            model_fp_hex=model_fp_hex,
+            text_quant="f16",
+            text_dims=COMPACT_TEXT_DIMS,
+        )
+
+    monkeypatch.setattr(exp16, "pack_cpu_stages_from_gguf", _fake_pack)
+
+    out_v2 = tmp_path / "out_v2"
+    exp16.assemble_16slot_bundle(
+        gguf_path=fake_gguf,
+        out_dir=out_v2,
+        model_fp=fp,
+        reuse_coreml_dir=src_dir,
+        omit_head=True,
+        omit_markov_file=True,
+    )
+    assert not (out_v2 / "head.mlmodelc").exists()
+    assert not (out_v2 / "head.audit.json").exists()
+    assert not (out_v2 / "dspark_markov.bin").exists()
+    assert compat_gate.validate_16slot_bundle_static(out_v2) == []
+
+    # Stray head.mlmodelc, head_a.mlmodelc, or head.audit.json when `head` is omitted must fail compat_gate.
+    _write_fake_mlc(out_v2 / "head.mlmodelc")
+    assert any("head.mlmodelc" in e for e in compat_gate.validate_16slot_bundle_static(out_v2))
+    shutil.rmtree(out_v2 / "head.mlmodelc")
+
+    _write_fake_mlc(out_v2 / "head_a.mlmodelc")
+    assert any("head_a.mlmodelc" in e for e in compat_gate.validate_16slot_bundle_static(out_v2))
+    shutil.rmtree(out_v2 / "head_a.mlmodelc")
+
+    (out_v2 / "head.audit.json").write_text('{"inputs":{},"outputs":{}}', encoding="utf-8")
+    assert any("head.audit.json" in e for e in compat_gate.validate_16slot_bundle_static(out_v2))
+    (out_v2 / "head.audit.json").unlink()
+
+    (out_v2 / "Head.audit.json").write_text('{"inputs":{},"outputs":{}}', encoding="utf-8")
+    assert any("Head.audit.json" in e for e in compat_gate.validate_16slot_bundle_static(out_v2))
+    (out_v2 / "Head.audit.json").unlink()
+
+    # Path-traversal, whitespace, >128-char markov_asset, and coexisting stray .bin files rejected;
+    # uppercase .BIN extension matches bbpack parity and is accepted when present.
+    mp = out_v2 / "accel_bundle_manifest.json"
+    orig_doc_text = mp.read_text(encoding="utf-8")
+    for bad_mk in ("../escape.bin", "my markov.bin", "a" * 125 + ".bin"):
+        doc = json.loads(orig_doc_text)
+        doc["ace_bundle"]["dspark"]["markov_asset"] = bad_mk
+        mp.write_text(json.dumps(doc), encoding="utf-8")
+        assert any("markov_asset" in e for e in compat_gate.validate_16slot_bundle_static(out_v2)), bad_mk
+    doc = json.loads(orig_doc_text)
+    doc["ace_bundle"]["dspark"]["markov_asset"] = "CUSTOM_MARKOV.BIN"
+    mp.write_text(json.dumps(doc), encoding="utf-8")
+    (out_v2 / "CUSTOM_MARKOV.BIN").write_bytes(b"ACMK0001")
+    assert compat_gate.validate_16slot_bundle_static(out_v2) == []
+    (out_v2 / "dspark_markov.bin").write_bytes(b"ACMK0001")
+    assert any("stray .bin" in e for e in compat_gate.validate_16slot_bundle_static(out_v2))
+    (out_v2 / "CUSTOM_MARKOV.BIN").unlink()
+    (out_v2 / "dspark_markov.bin").unlink()
+    mp.write_text(orig_doc_text, encoding="utf-8")
+
+    # Undeclared dspark_markov.bin when markov_asset is omitted must fail compat_gate.
+    (out_v2 / "dspark_markov.bin").write_bytes(b"ACMK0001")
+    assert any("stray .bin" in e for e in compat_gate.validate_16slot_bundle_static(out_v2))
+    (out_v2 / "dspark_markov.bin").unlink()
+
+    # 4. Contradictory flags & invalid dit_quant rejected.
+    with pytest.raises(ValueError, match="Cannot combine --omit-markov-file"):
+        exp16.assemble_16slot_bundle(
+            gguf_path=fake_gguf,
+            out_dir=tmp_path / "bad_mk",
+            model_fp=fp,
+            reuse_coreml_dir=src_dir,
+            markov_path=src_dir / "dspark_markov.bin",
+            omit_markov_file=True,
+        )
+    with pytest.raises(ValueError, match="Unsupported --dit-quant"):
+        exp16.assemble_16slot_bundle(
+            gguf_path=fake_gguf,
+            out_dir=tmp_path / "bad_dq",
+            model_fp=fp,
+            reuse_coreml_dir=src_dir,
+            dit_quant="LUT4_g32",
+        )
+
+    # 5. Reuse mode with dit_quant="LUT6_g32" triggers DiT re-export and records dit_lut6 label.
+    reexport_calls: list[dict] = []
+
+    def _fake_export_dit(**kw):
+        reexport_calls.append(kw)
+        for idx in range(3):
+            for suf in ("a", "b"):
+                _write_fake_mlc(kw["stage_dir"] / f"dit{idx}_{suf}.mlmodelc")
+
+    monkeypatch.setattr(exp16, "_export_dit_shards_only", _fake_export_dit)
+    # Remove dit* from a copy of src_dir to prove reuse mode with dit_quant skips copying stale dit*.
+    src_nodit = tmp_path / "src_nodit"
+    shutil.copytree(src_dir, src_nodit)
+    for idx in range(3):
+        for suf in ("a", "b"):
+            shutil.rmtree(src_nodit / f"dit{idx}_{suf}.mlmodelc")
+
+    out_lut6 = tmp_path / "out_lut6"
+    exp16.assemble_16slot_bundle(
+        gguf_path=fake_gguf,
+        out_dir=out_lut6,
+        model_fp=fp,
+        reuse_coreml_dir=src_nodit,
+        dit_quant="LUT6_g32",
+        omit_head=True,
+        omit_markov_file=True,
+    )
+    assert len(reexport_calls) == 1 and reexport_calls[0]["dit_quant"] == "LUT6_g32"
+    lut6_man = json.loads((out_lut6 / "accel_bundle_manifest.json").read_text(encoding="utf-8"))
+    assert "dit_lut6" in lut6_man["quant"]
+    assert compat_gate.validate_16slot_bundle_static(out_lut6) == []
+
+    # 6. Reusing an already-LUT6 bundle without --dit-quant preserves `dit_lut6` in manifest quant.
+    out_lut6_reused = tmp_path / "out_lut6_reused"
+    exp16.assemble_16slot_bundle(
+        gguf_path=fake_gguf,
+        out_dir=out_lut6_reused,
+        model_fp=fp,
+        reuse_coreml_dir=out_lut6,
+        omit_head=True,
+        omit_markov_file=True,
+    )
+    assert len(reexport_calls) == 1  # did NOT re-export DiT
+    reused_lut6_man = json.loads((out_lut6_reused / "accel_bundle_manifest.json").read_text(encoding="utf-8"))
+    assert "dit_lut6" in reused_lut6_man["quant"]
+    assert compat_gate.validate_16slot_bundle_static(out_lut6_reused) == []
+
+    # 7. Reuse without --dit-quant fails closed if source manifest lacks, has unknown, truncated, substring-ambiguous, or duplicate DiT quant tag;
+    # and round-trips every valid `_format_quant_label` combination cleanly.
+    rt_dir = tmp_path / "src_quant_rt"
+    rt_dir.mkdir()
+    for dit_tag in ("dit_int8", "dit_lut6", "dit_bf16_int8", "dit_bf16_lut6"):
+        for voc_tag in ("voc256", "voc256ab"):
+            for cpu_tag in ("q4_0_g32", "q8_0_g32", "f16", "bf16_q4_0_g32", "bf16_q8_0_g32", "bf16_f16"):
+                lbl = exp16._format_quant_label(dit_tag=dit_tag, voc_tag=voc_tag, cpu_tag=cpu_tag)
+                (rt_dir / "accel_bundle_manifest.json").write_text(json.dumps({"quant": lbl}), encoding="utf-8")
+                assert exp16._read_reuse_dit_tag(rt_dir) == dit_tag
+
+    for bad_label, bad_quant in (
+        ("missing_quant", None),
+        ("unknown_quant", "custom_mystery_quant"),
+        ("truncated_prefix_only", "p3_16slot_lm_dspark_lut6_dit_int8"),
+        ("truncated_suffix_only", "dit_int8_ane_voc256_cpu_stages_q4"),
+        ("bare_tag", "dit_int8"),
+        ("suffix_int80", "p3_16slot_lm_dspark_lut6_dit_int80_ane_voc256_cpu_stages_q4"),
+        ("suffix_lut64", "p3_16slot_lm_dspark_lut6_dit_lut64_ane_voc256_cpu_stages_q4"),
+        ("prefix_credit", "credit_lut6"),
+        ("duplicate_dit", "p3_16slot_lm_dspark_lut6_dit_int8_dit_lut6_ane_voc256_cpu_stages_q4"),
+    ):
+        bad_src = tmp_path / f"src_{bad_label}"
+        shutil.copytree(out_lut6, bad_src)
+        bmp = bad_src / "accel_bundle_manifest.json"
+        bdoc = json.loads(bmp.read_text(encoding="utf-8"))
+        if bad_quant is None:
+            bdoc.pop("quant", None)
+        else:
+            bdoc["quant"] = bad_quant
+        bmp.write_text(json.dumps(bdoc), encoding="utf-8")
+        with pytest.raises(ValueError, match="quant"):
+            exp16.assemble_16slot_bundle(
+                gguf_path=fake_gguf,
+                out_dir=tmp_path / f"out_{bad_label}",
+                model_fp=fp,
+                reuse_coreml_dir=bad_src,
+                omit_head=True,
+                omit_markov_file=True,
+            )
+
+    # 8. manifest_gen.build_coreml_manifest shares the same strict markov_asset SSOT validation.
+    for bad_mk in ("../escape.bin", "my markov.bin", "markov.dat", "a" * 125 + ".bin"):
+        with pytest.raises(ValueError, match="markov_asset"):
+            mg.build_coreml_manifest(model_fp=fp, markov_asset=bad_mk)
+
