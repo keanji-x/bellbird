@@ -2358,6 +2358,11 @@ def test_slim_v2_omit_head_markov_and_dit_lut6_contract(
     (out_v2 / "dspark_markov.bin").unlink()
     mp.write_text(orig_doc_text, encoding="utf-8")
 
+    # Undeclared dspark_markov.bin when markov_asset is omitted must fail compat_gate.
+    (out_v2 / "dspark_markov.bin").write_bytes(b"ACMK0001")
+    assert any("stray .bin" in e for e in compat_gate.validate_16slot_bundle_static(out_v2))
+    (out_v2 / "dspark_markov.bin").unlink()
+
     # 4. Contradictory flags & invalid dit_quant rejected.
     with pytest.raises(ValueError, match="Cannot combine --omit-markov-file"):
         exp16.assemble_16slot_bundle(
@@ -2424,8 +2429,15 @@ def test_slim_v2_omit_head_markov_and_dit_lut6_contract(
     assert "dit_lut6" in reused_lut6_man["quant"]
     assert compat_gate.validate_16slot_bundle_static(out_lut6_reused) == []
 
-    # 7. Reuse without --dit-quant fails closed if source manifest lacks or has unknown DiT quant tag.
-    for bad_label, bad_quant in (("missing_quant", None), ("unknown_quant", "custom_mystery_quant")):
+    # 7. Reuse without --dit-quant fails closed if source manifest lacks, has unknown, substring-ambiguous, or duplicate DiT quant tag.
+    for bad_label, bad_quant in (
+        ("missing_quant", None),
+        ("unknown_quant", "custom_mystery_quant"),
+        ("suffix_int80", "p3_16slot_lm_dspark_lut6_dit_int80_ane_voc256_cpu_stages_q4"),
+        ("suffix_lut64", "p3_16slot_lm_dspark_lut6_dit_lut64_ane_voc256_cpu_stages_q4"),
+        ("prefix_credit", "credit_lut6"),
+        ("duplicate_dit", "p3_16slot_lm_dspark_lut6_dit_int8_dit_lut6_ane_voc256_cpu_stages_q4"),
+    ):
         bad_src = tmp_path / f"src_{bad_label}"
         shutil.copytree(out_lut6, bad_src)
         bmp = bad_src / "accel_bundle_manifest.json"

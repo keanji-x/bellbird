@@ -20,6 +20,7 @@ import math
 import os
 import re
 import secrets
+import shutil
 import stat
 import struct
 import sys
@@ -1122,8 +1123,6 @@ def _validate_coreml_bundle_manifest(
                     f"Missing declared CoreML dspark.markov_asset: {markov_asset!r}"
                 )
             allowed_bins.add(markov_asset)
-        elif "dspark_markov.bin" in top_bins:
-            allowed_bins.add("dspark_markov.bin")
 
     stray_mlmodelc = sorted(mlmodelc_dirs - allowed_mlmodelc)
     if stray_mlmodelc:
@@ -1639,26 +1638,17 @@ def _write_zip_entry_from_file(
     _assert_regular_file_no_symlink(src)
     if use_zf_compresslevel:
         # Passing `str` to `ZipFile.open(..., "w")` uses the public `ZipFile.compression` and
-        # `ZipFile.compresslevel` settings without touching private `ZipInfo._compresslevel`,
-        # streaming chunks directly with a deterministic (1980, 1, 1) epoch timestamp.
-        with src.open("rb") as fin, zf.open(arc_path, mode="w", force_zip64=True) as fout:
-            while True:
-                chunk = fin.read(HASH_CHUNK_BYTES)
-                if not chunk:
-                    break
-                fout.write(chunk)
+        # `ZipFile.compresslevel` settings with a deterministic (1980, 1, 1) epoch timestamp.
+        open_target: str | zipfile.ZipInfo = arc_path
+    else:
+        info = zipfile.ZipInfo(filename=arc_path, date_time=ZIP_FIXED_DATE_TIME)
+        info.compress_type = compress_type
+        info.external_attr = (stat.S_IFREG | 0o644) << 16
+        open_target = info
+    with src.open("rb") as fin, zf.open(open_target, mode="w", force_zip64=True) as fout:
+        shutil.copyfileobj(fin, fout, length=HASH_CHUNK_BYTES)
+    if use_zf_compresslevel:
         zf.getinfo(arc_path).external_attr = (stat.S_IFREG | 0o644) << 16
-        return
-
-    info = zipfile.ZipInfo(filename=arc_path, date_time=ZIP_FIXED_DATE_TIME)
-    info.compress_type = compress_type
-    info.external_attr = (stat.S_IFREG | 0o644) << 16
-    with src.open("rb") as fin, zf.open(info, mode="w", force_zip64=True) as fout:
-        while True:
-            chunk = fin.read(HASH_CHUNK_BYTES)
-            if not chunk:
-                break
-            fout.write(chunk)
 
 
 def _write_zip_entry_from_bytes(zf: zipfile.ZipFile, arc_path: str, data: bytes, compress_type: int) -> None:

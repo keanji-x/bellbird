@@ -999,14 +999,8 @@ pub fn resolve_vocoder_paths(
 /// Validate a CoreML DSpark Markov filename matching Python `bbpack.py` / `manifest_gen.py`:
 /// `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, no `".."`, and case-insensitive `.bin` suffix.
 fn validate_markov_asset_filename(name: &str) -> Result<(), TtsError> {
-    let bytes = name.as_bytes();
-    let ok = !bytes.is_empty()
-        && bytes.len() <= 128
-        && bytes[0].is_ascii_alphanumeric()
-        && !name.contains("..")
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    let ok = is_safe_id(name)
+        && name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && name.to_ascii_lowercase().ends_with(".bin");
     if !ok {
         return Err(invalid(format!("unsafe dspark markov_asset: {name:?}")));
@@ -1147,12 +1141,6 @@ pub fn validate_coreml_bundle_with_chain_limit(
             validate_markov_asset_filename(markov_name)?;
             validate_non_empty_regular_file(&bundle_dir.join(markov_name), "dspark markov_asset")?;
             allowed_bin = Some(markov_name.as_str());
-        } else {
-            let default_markov = bundle_dir.join("dspark_markov.bin");
-            if std::fs::symlink_metadata(&default_markov).is_ok() {
-                validate_non_empty_regular_file(&default_markov, "dspark_markov.bin")?;
-            }
-            allowed_bin = Some("dspark_markov.bin");
         }
     }
     for entry in std::fs::read_dir(bundle_dir)
@@ -1965,9 +1953,12 @@ mod tests {
         std::fs::remove_file(tmp.0.join("CUSTOM_MARKOV.BIN")).unwrap();
         std::fs::remove_file(tmp.0.join("dspark_markov.bin")).unwrap();
 
-        // Undeclared stray .bin when markov_asset is omitted must fail closed.
+        // Undeclared stray .bin (including default dspark_markov.bin) when markov_asset is omitted must fail closed.
         std::fs::write(&man_path, &orig_man).unwrap();
-        std::fs::write(tmp.0.join("extra.bin"), b"junk").unwrap();
-        assert!(validate_coreml_bundle(&tmp.0).is_err());
+        for stray_bin in ["dspark_markov.bin", "extra.bin"] {
+            std::fs::write(tmp.0.join(stray_bin), b"ACMK0001").unwrap();
+            assert!(validate_coreml_bundle(&tmp.0).is_err(), "expected rejection for undeclared {stray_bin}");
+            std::fs::remove_file(tmp.0.join(stray_bin)).unwrap();
+        }
     }
 }

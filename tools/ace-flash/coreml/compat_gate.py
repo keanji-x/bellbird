@@ -835,12 +835,6 @@ def validate_16slot_bundle_static(bundle_dir: Path) -> list[str]:
             mk = bundle_dir / validated_mk
             if mk.is_symlink() or not mk.is_file() or mk.stat().st_size == 0:
                 errors.append(f"missing, symlinked, or empty {mk.name}")
-    else:
-        allowed_bins.add("dspark_markov.bin")
-        mk = bundle_dir / "dspark_markov.bin"
-        if mk.exists() or mk.is_symlink():
-            if mk.is_symlink() or not mk.is_file() or mk.stat().st_size == 0:
-                errors.append(f"symlinked or empty {mk.name}")
     for entry in sorted(bundle_dir.iterdir(), key=lambda p: p.name):
         if entry.name.lower().endswith(".bin") and entry.name not in allowed_bins:
             errors.append(f"undeclared stray .bin artifact in 16-slot bundle: {entry.name}")

@@ -2390,3 +2390,8 @@ def test_coreml_16slot_slim_v2_and_compress_qtts(
     obj_lm["ace_bundle"]["dspark"]["markov_asset"] = long_mk
     man_lm.write_text(json.dumps(obj_lm), encoding="utf-8")
     assert _pack(d_long_mk, "long_mk.bbpack")[0] == 1
+
+    # Undeclared dspark_markov.bin when markov_asset is omitted must fail closed.
+    d_stray_mk = _make_slim_v2_dir("slim_v2_stray_mk")
+    (d_stray_mk / "dspark_markov.bin").write_bytes(b"ACMK0001")
+    assert _pack(d_stray_mk, "stray_mk.bbpack")[0] == 1

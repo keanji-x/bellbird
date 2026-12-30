@@ -650,11 +650,18 @@ def _read_reuse_vocoder_spec(reuse_dir: Path) -> dict | None:
     return voc if isinstance(voc, dict) else None
 
 
-_DIT_QUANT_TAG_RE = re.compile(r"dit_(?:bf16_)?(?:int8|lut6)")
+_REUSE_QUANT_DIT_RE = re.compile(
+    r"^(?:p3_16slot_lm_dspark_lut6_)?(?P<dit>dit_(?:bf16_)?(?:int8|lut6))"
+    r"(?:_ane_(?:voc256ab|voc256)_cpu_stages_(?:bf16_)?(?:q4_0_g32|q8_0_g32|f16|q4))?$"
+)
+
+
+def _format_quant_label(*, dit_tag: str, voc_tag: str, cpu_tag: str) -> str:
+    return f"p3_16slot_lm_dspark_lut6_{dit_tag}_ane_{voc_tag}_cpu_stages_{cpu_tag}"
 
 
 def _read_reuse_dit_tag(reuse_dir: Path) -> str:
-    """Fail-closed lookup of the source DiT quantization tag when reusing DiT shards."""
+    """Fail-closed exact lookup of the source DiT quantization tag when reusing DiT shards."""
     man_path = reuse_dir / "accel_bundle_manifest.json"
     try:
         doc = json.loads(man_path.read_text(encoding="utf-8"))
@@ -667,12 +674,12 @@ def _read_reuse_dit_tag(reuse_dir: Path) -> str:
         raise ValueError(
             f"--reuse-coreml-dir manifest {man_path} missing string `quant` field; pass --dit-quant to re-export"
         )
-    m = _DIT_QUANT_TAG_RE.search(quant)
+    m = _REUSE_QUANT_DIT_RE.fullmatch(quant)
     if m is None:
         raise ValueError(
             f"--reuse-coreml-dir manifest `quant` ({quant!r}) has unrecognized DiT quantization tag; pass --dit-quant to re-export"
         )
-    return m.group(0)
+    return m.group("dit")
 
 
 def assemble_16slot_bundle(
@@ -912,7 +919,7 @@ def assemble_16slot_bundle(
             prefill=prefill,
             markov_asset=(DEFAULT_MARKOV_ASSET if include_markov else None),
             include_head=include_head,
-            quant_label=f"p3_16slot_lm_dspark_lut6_{dit_tag}_ane_{voc_tag}_cpu_stages_{cpu_tag}",
+            quant_label=_format_quant_label(dit_tag=dit_tag, voc_tag=voc_tag, cpu_tag=cpu_tag),
             align_prefix_cap=eff_align_cap,
             align_shard=eff_align_shard,
             align_lookahead_ms=eff_align_lookahead,
