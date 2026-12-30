@@ -1,0 +1,644 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>
+      Porting ACE Music v1 Flash to Apple Silicon · bellbird engineering
+    </title>
+    <meta
+      name="description"
+      content="Three Apple Silicon chips hit three different hardware walls while bringing ACE Music v1 Flash offline: unified-memory GPU contention on M3 Pro, E5RT cache thrashing on M4 Pro, and two memory walls on an 8 GB M1 iPad Pro."
+    />
+    <link
+      rel="canonical"
+      href="https://keanji-x.github.io/bellbird/blog/porting-ace-music-apple-silicon/"
+    />
+    <meta property="og:site_name" content="bellbird" />
+    <meta property="og:type" content="article" />
+    <meta
+      property="og:title"
+      content="Porting ACE Music v1 Flash to Apple Silicon"
+    />
+    <meta
+      property="og:description"
+      content="Three Apple Silicon chips hit three different hardware walls while bringing ACE Music v1 Flash offline: unified-memory GPU contention on M3 Pro, E5RT cache thrashing on M4 Pro, and two memory walls on an 8 GB M1 iPad Pro."
+    />
+    <meta
+      property="og:url"
+      content="https://keanji-x.github.io/bellbird/blog/porting-ace-music-apple-silicon/"
+    />
+    <meta
+      property="og:image"
+      content="https://keanji-x.github.io/bellbird/social/en.jpg"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" href="../../bellbird_logo.svg" />
+    <link rel="stylesheet" href="../blog.css" />
+    <script src="../copy.js" defer></script>
+    <link
+      rel="alternate"
+      type="application/rss+xml"
+      title="bellbird engineering"
+      href="../feed.xml"
+    />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+
+    <header class="site-header">
+      <a class="brand" href="../../">
+        <img width="28" height="28" alt="" src="../../bellbird_logo.svg" />
+        <span>bellbird</span>
+        <span class="brand-section">engineering</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../">Articles</a>
+        <a
+          href="https://github.com/keanji-x/bellbird"
+          target="_blank"
+          rel="noopener"
+          >GitHub ↗</a
+        >
+      </nav>
+    </header>
+
+    <main id="main" class="page-main">
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <a href="../">← All engineering articles</a>
+      </nav>
+
+      <article class="prose">
+        <header class="article-header">
+          <p class="eyebrow eyebrow-topics">
+            Core ML · Apple Neural Engine · ACE Music Flash
+          </p>
+          <h1>Porting ACE Music v1 Flash to Apple Silicon</h1>
+          <p class="article-subtitle">
+            Every chip hit a different hardware wall: GPU bandwidth contention
+            on M3 Pro, E5RT cache thrashing on M4 Pro, and two memory walls on
+            an 8 GB M1 iPad Pro.
+          </p>
+          <p class="article-byline">
+            <a class="byline-author" href="https://github.com/keanji-x"
+              >keanji-x</a
+            >
+            <span class="byline-sep" aria-hidden="true">·</span>
+            <time datetime="2026-12-30">Dec 30, 2026</time>
+            <span class="byline-sep" aria-hidden="true">·</span>
+            <span>5 min read</span>
+          </p>
+        </header>
+
+        <p>
+          An offline music generator that turns a tablet into a space heater and
+          gets killed by the OS after one song feels like a fragile demo, not a
+          portable player. When we ported bellbird’s ACE Music v1 Flash onto
+          Apple Silicon, we assumed one Core ML bundle would scale cleanly
+          across the lineup. Instead, M3 Pro, M4 Pro, and an <code>8 GB</code>
+          M1 iPad Pro each hit a different hardware wall—from GPU
+          memory-bandwidth contention and multi-minute cache stalls to Jetsam
+          crashes—before we generated a track in <code>19.2 s</code> on M4 Pro
+          and reached zero-warning playback on that tablet. Here is what broke
+          on each chip, and how the runtime changed to beat it.
+        </p>
+
+        <h2>1. M3 Pro: Why Offloading the Vocoder to GPU Backfired</h2>
+
+        <p>
+          Standard heterogeneous-pipeline intuition bit us first on M3 Pro. When
+          you have a heavy vocoder and a language model, the natural instinct is
+          to overlap the vocoder on the GPU while the Apple Neural Engine (ANE)
+          decodes tokens. On Apple Silicon’s unified memory, that overlap lost
+          on every axis. Under 10 Hz AppleSMC rail telemetry, the concurrent GPU
+          vocoder pushed peak SoC power to <code>41.7–43.8 W</code>
+          (<code>27.8 W</code> on the GPU rail) and saturated memory bandwidth
+          hard enough to slow the co-running ANE LM <code>2.28×</code>—from
+          <code>5.05 ms</code> to <code>11.49 ms</code> per step.
+        </p>
+
+        <p>
+          Sequential ANE execution for the vocoder—keeping the entire pipeline
+          CPU+ANE with the GPU at <code>0 W</code>—won on speed, power, and
+          memory. On the same <code>28.16 s</code> Fast track under our
+          AppleSMC power comparison, M3 Pro dropped from
+          <code>38.9–45.4 s</code> down to <code>26.8 s</code>
+          (<code>RTF 0.95</code>), cutting peak SoC power to
+          <code>19.9 W</code> and total energy from <code>610–709 J</code> to
+          <code>368 J</code>. In a separate clean <code>28.16 s</code> run, M3
+          Pro finished in <code>26.76 s</code> at <code>15.5 W</code> average
+          (<code>23.9 W</code> peak) and <code>715–737 MiB</code>
+          <code>phys_footprint</code>. See our
+          <a href="../coreml-ane-checklist/">Core ML ANE checklist</a> for
+          placement auditing, 4D FP16 boundaries, and why zero-GPU also avoids
+          iOS lock-screen Metal aborts.
+        </p>
+
+        <h2>2. M4 Pro: Why a Newer Chip Ran Ten Times Slower</h2>
+
+        <p>
+          With M3 Pro faster than real time, we copied the same 28–29-slot Core
+          ML bundle onto M4 Pro expecting an easy speedup. Instead, a single
+          track blew up to <code>163–338 s</code> and
+          <code>phys_footprint</code> climbed to <code>2.66 GiB</code>. The
+          newer chip was not slower at math—it was trapped in a
+          compile-and-evict loop.
+        </p>
+
+        <p>
+          Every compiled ANE function writes two <code>.bundle</code> entries
+          into <code>~/Library/Caches/com.apple.e5rt.e5bundlecache</code>. Both
+          Macs (targeting macOS 15+) enforced an undocumented per-app LRU
+          ceiling: empirically around <code>~60</code> entries on M3 Pro, and
+          tighter at roughly <code>~52</code> entries on M4 Pro. Our 28–29-slot
+          bundle fit just under M3 Pro’s observed limit and crossed M4 Pro’s, so
+          every run evicted older shards and triggered cold recompiles.
+        </p>
+
+        <p>
+          The fix was to stop forcing every graph onto the ANE. We moved eight
+          non-backbone subgraphs onto pure Rust CPU execution: four text-tower
+          shards (two once-per-track 24-layer towers, <code>1.60 s</code> on
+          CPU) plus four tiny linear graphs (<code>169–249 ms</code> combined).
+          That anchored steady state at <code>16</code> core ANE functions
+          (<code>32</code> bundles, zero evictions). On
+          <code>25.9–28.2 s</code> tracks, M4 Pro dropped to
+          <code>19.2 s</code> Fast and <code>22.3 s</code> Balanced at
+          <code>11.1 W</code> average (<code>14.0 W</code> peak,
+          <code>0.00 W</code> GPU), <code>495–517 MiB</code>
+          <code>phys_footprint</code>, and a <code>0.87 s</code> warm load
+          across all 32 bundles.
+        </p>
+
+        <aside class="note" aria-label="Note on e5bundlecache disk footprint">
+          <p>
+            <strong>Watch what lingers in <code>e5bundlecache</code>.</strong>
+            In clean steady state on M3 Pro, all 16 slots take just
+            <code>3.19 MiB</code> on disk because Core ML deletes compile-time
+            weight blobs once finished. Two traps blow that up: interrupted cold
+            compiles leave orphan <code>.tmp.*.bundle</code> folders
+            (<code>880 MiB</code> observed until cleared before warmup), and
+            calling <code>MLComputePlan</code> in production leaves permanent
+            1:1 weight copies totaling <code>2,961 MiB</code>. Keep placement
+            audits strictly offline.
+          </p>
+        </aside>
+
+        <h2>3. 8 GB M1 iPad Pro: Two Memory Walls Before One Quiet Song</h2>
+
+        <p>
+          Desktop Macs had memory to spare. The same bundle on an
+          <code>8 GB</code> M1 iPad Pro (targeting iOS 18+) hit two separate
+          memory walls before it could finish a single quiet song.
+        </p>
+
+        <h3>Shock 1: A 6.6 GiB vocoder activation spike</h3>
+
+        <p>
+          Our monolithic vocoder ran fine on Macs and died under iPadOS Jetsam
+          with a <code>6.6 GiB</code> spike. Its weights are only
+          <code>345.75 MiB</code>; the surge came from high-resolution 2D
+          activations in its later upsampling blocks plus 5D <code>tile</code>
+          and <code>repeat_interleave</code> tensors. Blanket quantization would
+          have hurt fidelity without shrinking those activations.
+        </p>
+
+        <p>
+          Instead, we kept the vocoder 100% pure FP16 and split it after its
+          third block into two pure-4D shards: a <code>329.4 MiB</code> front
+          shard and a <code>32.85 MiB</code> strip-decoded tail. Its receptive
+          field sets an exact lower bound of <code>halo &gt;= 13</code>; default
+          <code>T=160, halo=16</code> decodes 8 overlapped strips per channel
+          with seamless stitching. Steady slots rose from <code>16</code> to
+          <code>17</code> (<code>34</code> bundles, still under M4 Pro’s
+          observed ceiling). On the <code>8 GB</code> M1 iPad Pro, warm peak
+          stayed at <code>1.75 GiB</code> (<code>&lt;= 1.8 GiB</code>); M3 Pro
+          ran <code>+6.4%</code> faster than monolithic, at
+          <code>54.94 dB</code> time-domain SNR (<code>59.25 dB</code> STFT
+          SNR).
+        </p>
+
+        <h3>Shock 2: Memory-compression thrashing and battery burn</h3>
+
+        <p>
+          Once the vocoder fit under Jetsam, the tablet could finally finish a
+          song—only to thrash under memory compression and chew through battery
+          while doing it. Every stage stayed resident at once, eating
+          <code>~4.2 GiB</code> at <code>initModel</code>, firing
+          <code>6–13+</code> memory warnings, and dragging each
+          <code>10.24 s</code> window to <code>28–31 s</code>. Stage-scoped
+          residency keeps only the active stage loaded:
+          <code>initModel</code> fell <code>33×</code> to <code>125 MB</code>,
+          warnings dropped to <code>0</code>, and foreground window time fell
+          <code>33%</code> to a steady <code>19.5 s</code>. Across 20
+          consecutive open-predict-drop windows on M3 Pro, net footprint shifted
+          by just <code>+0.1 MiB</code> at an average of
+          <code>1,922.9 ms</code> per window.
+        </p>
+
+        <p>
+          Background generation was the other half of that strain. We pinned
+          background worker threads to <code>Utility</code> QoS so macOS and
+          iPadOS favor efficiency cores when preparing the next track. In
+          <code>xctrace Power Profiler</code> traces at 100% screen brightness
+          (<code>60 s</code> foreground vs. <code>45 s</code> background),
+          <code>CPU Power Impact</code> dropped from <code>8.0–10.0/10</code>
+          foreground (<code>10.0/10</code> in the pre-residency baseline) down
+          to <code>2.0–3.0/10</code> background and total battery drain fell from
+          <code>38.8%/hr</code> foreground to <code>29.2%/hr</code> background
+          (<code>-9.6%/hr</code>)—a combined gain from background scheduling
+          state and <code>Utility</code> QoS rather than QoS alone.
+        </p>
+
+        <h2>4. What Carried Over—and Where the Boundaries Sit</h2>
+
+        <p>
+          One durable pattern carried through every rescue above: decoupling
+          logical subgraphs from physical Core ML shards. Because the runtime
+          transparently chains split shards (such as <code>&lt;id&gt;_a</code>
+          and <code>&lt;id&gt;_b</code>), re-splitting a graph for a tighter
+          cache ceiling or a smaller memory budget on a future Apple chip ships
+          as a data-only bundle update with zero app code changes.
+        </p>
+
+        <figure
+          class="article-figure"
+          style="max-width: 540px; margin-left: auto; margin-right: auto"
+        >
+          <svg
+            viewBox="0 0 380 390"
+            role="img"
+            aria-labelledby="chip-chart-title chip-chart-desc"
+            style="
+              display: block;
+              width: 100%;
+              height: auto;
+              border-radius: 6px;
+              border: 1px solid var(--code-border);
+              background: var(--surface);
+            "
+          >
+            <title id="chip-chart-title">
+              Before and after metrics across M3 Pro, M4 Pro, and 8 GB M1 iPad
+              Pro
+            </title>
+            <desc id="chip-chart-desc">
+              Stacked horizontal bar comparison across three Apple Silicon
+              chips: M3 Pro peak SoC power drops from 41.7 to 43.8 watts to 19.9
+              watts (26.8 seconds, 368 joules); M4 Pro end-to-end latency drops
+              from 163 to 338 seconds to 19.2 seconds; 8 GB M1 iPad Pro vocoder
+              peak memory drops from 6.6 GiB to 1.75 GiB; and 8 GB M1 iPad Pro
+              initModel footprint drops from about 4.2 GiB to 125 MB.
+            </desc>
+
+            <g
+              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
+            >
+              <text
+                x="16"
+                y="24"
+                font-size="13.5"
+                font-weight="600"
+                fill="var(--ink-strong)"
+                font-family="Georgia, 'Times New Roman', serif"
+              >
+                Before vs. after across three Apple chips
+              </text>
+
+              <rect
+                x="16"
+                y="33"
+                width="10"
+                height="10"
+                rx="2"
+                fill="var(--bar-before)"
+              />
+              <text x="31" y="42" font-size="12" fill="var(--ink-muted)">
+                Before
+              </text>
+              <rect
+                x="86"
+                y="33"
+                width="10"
+                height="10"
+                rx="2"
+                fill="var(--bar-after)"
+              />
+              <text x="101" y="42" font-size="12" fill="var(--ink-muted)">
+                After
+              </text>
+
+              <line
+                x1="16"
+                y1="54"
+                x2="364"
+                y2="54"
+                stroke="var(--rule)"
+                stroke-width="1"
+              />
+
+              <!-- Row 1: M3 Pro Peak SoC Power -->
+              <text
+                x="16"
+                y="73"
+                font-size="12.5"
+                font-weight="600"
+                fill="var(--ink-strong)"
+              >
+                M3 Pro · Peak SoC power (28.16 s Fast)
+              </text>
+              <text x="16" y="90" font-size="12" fill="var(--ink-muted)">
+                41.7–43.8 W →
+                <tspan font-weight="600" fill="var(--accent)">19.9 W</tspan>
+                (26.8 s, 368 J)
+              </text>
+              <rect
+                x="16"
+                y="97"
+                width="348"
+                height="12"
+                rx="3"
+                fill="var(--bar-track)"
+              />
+              <rect
+                x="16"
+                y="97"
+                width="348"
+                height="12"
+                rx="3"
+                fill="var(--bar-before)"
+              />
+              <rect
+                x="16"
+                y="113"
+                width="348"
+                height="12"
+                rx="3"
+                fill="var(--bar-track)"
+              />
+              <rect
+                x="16"
+                y="113"
+                width="158"
+                height="12"
+                rx="3"
+                fill="var(--bar-after)"
+              />
+
+              <line
+                x1="16"
+                y1="137"
+                x2="364"
+                y2="137"
+                stroke="var(--rule)"
+                stroke-width="1"
+              />
+
+              <!-- Row 2: M4 Pro End-to-End Latency -->
+              <text
+                x="16"
+                y="156"
+                font-size="12.5"
+                font-weight="600"
+                fill="var(--ink-strong)"
+              >
+                M4 Pro · End-to-end latency (Fast)
+              </text>
+              <text x="16" y="173" font-size="12" fill="var(--ink-muted)">
+                163–338 s →
+                <tspan font-weight="600" fill="var(--accent)">19.2 s</tspan>
+                (11.1 W avg, 0 evictions)
+              </text>
+              <rect
+                x="16"
+                y="180"
+                width="348"
+                height="12"
+                rx="3"
+                fill="var(--bar-track)"
+              />
+              <rect
+                x="16"
+                y="180"
+                width="348"
+                height="12"
+                rx="3"
+                fill="var(--bar-before)"
+              />
+              <line
+                x1="184"
+                y1="180"
+                x2="184"
+                y2="192"
+                stroke="var(--surface)"
+                stroke-width="1.5"
+                stroke-dasharray="2 2"
+              />
+              <rect
+                x="16"
+                y="196"
+                width="348"
+                height="12"
+                rx="3"
+                fill="var(--bar-track)"
+              />
+              <rect
+                x="16"
+                y="196"
+                width="20"
+                height="12"
+                rx="3"
+                fill="var(--bar-after)"
+              />
+
+              <line
+                x1="16"
+                y1="220"
+                x2="364"
+                y2="220"
+                stroke="var(--rule)"
+                stroke-width="1"
+              />
+
+              <!-- Row 3: 8 GB M1 iPad Pro Vocoder Peak -->
+              <text
+                x="16"
+                y="239"
+                font-size="12.5"
+                font-weight="600"
+                fill="var(--ink-strong)"
+              >
+                8 GB M1 iPad Pro · Vocoder peak memory
+              </text>
+              <text x="16" y="256" font-size="12" fill="var(--ink-muted)">
+                6.6 GiB (OOM) →
+                <tspan font-weight="600" fill="var(--accent)">1.75 GiB</tspan>
+                (pure FP16)
+              </text>
+              <rect
+                x="16"
+                y="263"
+                width="348"
+                height="12"
+                rx="3"
+                fill="var(--bar-track)"
+              />
+              <rect
+                x="16"
+                y="263"
+                width="348"
+                height="12"
+                rx="3"
+                fill="var(--bar-before)"
+              />
+              <rect
+                x="16"
+                y="279"
+                width="348"
+                height="12"
+                rx="3"
+                fill="var(--bar-track)"
+              />
+              <rect
+                x="16"
+                y="279"
+                width="92"
+                height="12"
+                rx="3"
+                fill="var(--bar-after)"
+              />
+
+              <line
+                x1="16"
+                y1="303"
+                x2="364"
+                y2="303"
+                stroke="var(--rule)"
+                stroke-width="1"
+              />
+
+              <!-- Row 4: 8 GB M1 iPad Pro initModel -->
+              <text
+                x="16"
+                y="322"
+                font-size="12.5"
+                font-weight="600"
+                fill="var(--ink-strong)"
+              >
+                8 GB M1 iPad Pro · initModel footprint
+              </text>
+              <text x="16" y="339" font-size="12" fill="var(--ink-muted)">
+                ~4.2 GiB →
+                <tspan font-weight="600" fill="var(--accent)">125 MB</tspan>
+                (0 memory warnings)
+              </text>
+              <rect
+                x="16"
+                y="346"
+                width="348"
+                height="12"
+                rx="3"
+                fill="var(--bar-track)"
+              />
+              <rect
+                x="16"
+                y="346"
+                width="348"
+                height="12"
+                rx="3"
+                fill="var(--bar-before)"
+              />
+              <rect
+                x="16"
+                y="362"
+                width="348"
+                height="12"
+                rx="3"
+                fill="var(--bar-track)"
+              />
+              <rect
+                x="16"
+                y="362"
+                width="10"
+                height="12"
+                rx="3"
+                fill="var(--bar-after)"
+              />
+            </g>
+          </svg>
+          <figcaption>
+            Single-run before-and-after measurements across our three tested
+            Apple Silicon devices. Each pair scales to its own baseline; the
+            dashed mark on M4 Pro marks the lower end (<code>163 s</code>) of
+            the observed <code>163–338 s</code> cache-thrash range.
+          </figcaption>
+        </figure>
+
+        <p>
+          What we proved still has clear edges. Every E5RT cache ceiling above
+          (<code>~60</code> vs. <code>~52</code> entries) is an empirical
+          observation on our tested M3 Pro and M4 Pro Macs (targeting macOS
+          15+)—not a permanent Apple specification, and OS updates can shift it.
+          Likewise, our stability measurements here cover
+          <code>58.24 s</code> full songs on the <code>8 GB</code> M1 iPad Pro
+          (targeting iOS 18+), <code>60 s</code> foreground and
+          <code>45 s</code> background <code>xctrace</code> traces, and the
+          20-window M3 Pro residency loop; physical <code>8 GB</code> iPhones
+          remain outside the hardware measurements reported here.
+        </p>
+
+        <hr class="article-divider" />
+
+        <p>
+          The Apple Silicon Core ML notes and stage residency coordinator live
+          in
+          <a
+            href="https://github.com/keanji-x/bellbird/blob/main/docs/APPLE_ANE_KNOWHOW.md"
+            target="_blank"
+            rel="noopener"
+            ><code>docs/APPLE_ANE_KNOWHOW.md</code></a
+          >
+          and
+          <a
+            href="https://github.com/keanji-x/bellbird/blob/main/crates/voice-apple-coreml/src/residency.rs"
+            target="_blank"
+            rel="noopener"
+            ><code>crates/voice-apple-coreml/src/residency.rs</code></a
+          >
+          in the public
+          <a
+            href="https://github.com/keanji-x/bellbird"
+            target="_blank"
+            rel="noopener"
+            ><code>keanji-x/bellbird</code></a
+          >
+          repository.
+        </p>
+
+        <p>
+          Curious how it sounds?
+          <a href="../../en.html"
+            >Listen to offline music samples generated on-device with
+            bellbird.</a
+          >
+        </p>
+      </article>
+    </main>
+
+    <footer class="site-footer">
+      <span>bellbird · Open-source offline neural audio</span>
+      <div class="footer-links">
+        <a href="../feed.xml">RSS</a>
+        <a href="../">← All articles</a>
+        <a href="../../">bellbird home</a>
+        <a
+          href="https://github.com/keanji-x/bellbird"
+          target="_blank"
+          rel="noopener"
+          >GitHub ↗</a
+        >
+      </div>
+    </footer>
+  </body>
+</html>
