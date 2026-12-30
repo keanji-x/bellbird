@@ -1026,6 +1026,12 @@ figcaption {
     border-top: 1px solid var(--rule);
   }
 
+  .compare-table--3data tbody td:nth-of-type(3) {
+    grid-column: 1 / -1;
+    border-left: 0;
+    border-top: 1px solid var(--rule);
+  }
+
   .compare-table tbody td::before {
     content: attr(data-label);
     font: 600 10.5px/1.2 var(--sans);

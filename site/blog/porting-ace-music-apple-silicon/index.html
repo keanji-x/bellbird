@@ -104,6 +104,123 @@
           on each chip, and how the runtime changed to beat it.
         </p>
 
+        <figure class="table-figure">
+          <div
+            class="table-wrap"
+            tabindex="0"
+            role="region"
+            aria-label="Before and after benchmark scorecard across M3 Pro, M4 Pro, and 8 GB M1 iPad Pro"
+          >
+            <table class="compare-table compare-table--3data">
+              <thead>
+                <tr>
+                  <th scope="col">Device &amp; workload</th>
+                  <th scope="col">Before</th>
+                  <th scope="col">After (CPU+ANE)</th>
+                  <th scope="col">Power &amp; memory</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <strong>M3 Pro</strong> · <code>28.16 s</code> Fast
+                  </th>
+                  <td data-label="Before">
+                    <span class="metric-val"><code>38.9–45.4 s</code></span>
+                    <span class="metric-sub"
+                      ><code>41.7–43.8 W</code> peak, <code>610–709 J</code></span
+                    >
+                  </td>
+                  <td data-label="After (CPU+ANE)">
+                    <span class="metric-val"
+                      ><code>26.8 s</code> (<code>RTF 0.95</code>)*</span
+                    >
+                    <span class="metric-sub"
+                      >clean run: <code>26.76 s</code>
+                      (<code>RTF 0.950</code>)</span
+                    >
+                  </td>
+                  <td data-label="Power &amp; memory">
+                    <span class="metric-val"
+                      ><code>19.9 W</code> peak / <code>368 J</code>*</span
+                    >
+                    <span class="metric-sub"
+                      >clean run: <code>15.5 W</code> avg
+                      (<code>23.9 W</code> peak), <code>715–737 MiB</code></span
+                    >
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <strong>M4 Pro</strong> · <code>25.9–28.2 s</code>
+                  </th>
+                  <td data-label="Before">
+                    <span class="metric-val"><code>163–338 s</code></span>
+                    <span class="metric-sub"
+                      ><code>2.66 GiB</code>, cache thrashing</span
+                    >
+                  </td>
+                  <td data-label="After (CPU+ANE)">
+                    <span class="metric-val"
+                      ><code>19.2 s</code> Fast / <code>22.3 s</code> Bal</span
+                    >
+                    <span class="metric-sub"
+                      ><code>0.87 s</code> warm load, <code>0</code>
+                      evictions</span
+                    >
+                  </td>
+                  <td data-label="Power &amp; memory">
+                    <span class="metric-val"
+                      ><code>11.1 W</code> avg (<code>14.0 W</code> peak)</span
+                    >
+                    <span class="metric-sub"
+                      ><code>0.00 W</code> GPU, <code>495–517 MiB</code></span
+                    >
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <strong>8 GB M1 iPad Pro</strong> · <code>10.24 s</code> fg
+                    window
+                  </th>
+                  <td data-label="Before">
+                    <span class="metric-val"><code>28–31 s</code></span>
+                    <span class="metric-sub"
+                      ><code>~4.2 GiB</code> init, <code>6–13+</code> warnings;
+                      <code>6.6 GiB</code> vocoder OOM</span
+                    >
+                  </td>
+                  <td data-label="After (CPU+ANE)">
+                    <span class="metric-val"
+                      ><code>19.5 s</code> steady fg</span
+                    >
+                    <span class="metric-sub"
+                      ><code>125 MB</code> init, <code>0</code> warnings</span
+                    >
+                  </td>
+                  <td data-label="Power &amp; memory">
+                    <span class="metric-val"
+                      ><code>1.75 GiB</code> warm vocoder peak</span
+                    >
+                    <span class="metric-sub"
+                      ><code>&lt;= 1.8 GiB</code>; <code>2.0–3.0/10</code> bg
+                      CPU impact</span
+                    >
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <figcaption>
+            Real-device before-and-after measurements across all three tested
+            Apple Silicon devices. *Marks the paired AppleSMC power comparison
+            run on M3 Pro (<code>26.8 s</code>, <code>19.9 W</code> peak,
+            <code>368 J</code>), reported separately from the clean
+            <code>28.16 s</code> M3 Pro run (<code>26.76 s</code>,
+            <code>15.5 W</code> avg, <code>715–737 MiB</code>).
+          </figcaption>
+        </figure>
+
         <h2>1. M3 Pro: Why Offloading the Vocoder to GPU Backfired</h2>
 
         <p>
@@ -134,6 +251,414 @@
           placement auditing, 4D FP16 boundaries, and why zero-GPU also avoids
           iOS lock-screen Metal aborts.
         </p>
+
+        <figure
+          class="article-figure"
+          style="max-width: 540px; margin-left: auto; margin-right: auto"
+        >
+          <svg
+            viewBox="0 0 380 318"
+            role="img"
+            aria-labelledby="m3-stage-title m3-stage-desc"
+            style="
+              display: block;
+              width: 100%;
+              height: auto;
+              border-radius: 6px;
+              border: 1px solid var(--code-border);
+              background: var(--surface);
+            "
+          >
+            <title id="m3-stage-title">
+              M3 Pro 28.16 s Fast track wall-clock time and CPU+ANE stage
+              breakdown
+            </title>
+            <desc id="m3-stage-desc">
+              Horizontal bar chart on a 0 to 46 second axis with a vertical
+              dashed real-time line at 28.16 seconds (RTF 1.0). The initial
+              GPU-concurrent baseline takes 38.9 to 45.4 seconds (RTF 1.38 to
+              1.61). The clean CPU+ANE sequential run finishes in 26.76 seconds
+              (RTF 0.950), faster than real time, broken down into 14.8 seconds
+              (55.3%) for the 6x4L ANE LM, 4.9 seconds (18.3%) for the 6x4L ANE
+              Flow/DiT, 6.1 seconds (22.8%) for the FP16 ANE Vocoder, and 0.96
+              seconds (3.6%) for the remainder outside the three reported
+              stages.
+            </desc>
+
+            <defs>
+              <clipPath id="m3-base-clip">
+                <rect x="16" y="96" width="343.46" height="18" rx="3" />
+              </clipPath>
+              <clipPath id="m3-clean-clip">
+                <rect x="16" y="144" width="202.45" height="20" rx="3" />
+              </clipPath>
+            </defs>
+
+            <g
+              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
+            >
+              <!-- Header -->
+              <text
+                x="16"
+                y="24"
+                font-size="13.5"
+                font-weight="600"
+                fill="var(--ink-strong)"
+                font-family="Georgia, 'Times New Roman', serif"
+              >
+                M3 Pro · 28.16 s Fast track stage breakdown
+              </text>
+              <text x="16" y="42" font-size="11.5" fill="var(--ink-muted)">
+                Wall-clock time on 0–46 s axis · beats 28.16 s real-time line
+              </text>
+
+              <line
+                x1="16"
+                y1="52"
+                x2="364"
+                y2="52"
+                stroke="var(--rule)"
+                stroke-width="1"
+              />
+
+              <!-- Real-time reference callout & vertical dashed line (28.16 s -> x=229.04) -->
+              <text
+                x="229.04"
+                y="68"
+                text-anchor="middle"
+                font-size="11.5"
+                font-weight="600"
+                fill="#78443d"
+              >
+                28.16 s real-time (RTF 1.0)
+              </text>
+              <line
+                x1="229.04"
+                y1="74"
+                x2="229.04"
+                y2="176"
+                stroke="#78443d"
+                stroke-width="1.5"
+                stroke-dasharray="4 3"
+              />
+
+              <!-- Bar 1: Initial GPU-concurrent baseline (38.9–45.4 s) -->
+              <text x="16" y="89" font-size="11.5" fill="var(--ink)">
+                GPU baseline (RTF 1.38–1.61)
+              </text>
+              <text
+                x="364"
+                y="89"
+                text-anchor="end"
+                font-size="11.5"
+                fill="var(--ink-muted)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                38.9–45.4 s
+              </text>
+              <rect
+                x="16"
+                y="96"
+                width="348"
+                height="18"
+                rx="3"
+                fill="var(--bar-track)"
+              />
+              <g clip-path="url(#m3-base-clip)">
+                <rect
+                  x="16"
+                  y="96"
+                  width="294.29"
+                  height="18"
+                  fill="var(--bar-before)"
+                />
+                <rect
+                  x="310.29"
+                  y="96"
+                  width="49.17"
+                  height="18"
+                  fill="#bdb9ae"
+                />
+                <line
+                  x1="310.29"
+                  y1="96"
+                  x2="310.29"
+                  y2="114"
+                  stroke="var(--surface)"
+                  stroke-width="1.5"
+                  stroke-dasharray="2 2"
+                />
+              </g>
+              <!-- Re-draw dashed line over baseline bar for crisp reference -->
+              <line
+                x1="229.04"
+                y1="96"
+                x2="229.04"
+                y2="114"
+                stroke="var(--surface)"
+                stroke-width="2"
+                stroke-dasharray="4 3"
+              />
+              <line
+                x1="229.04"
+                y1="96"
+                x2="229.04"
+                y2="114"
+                stroke="#78443d"
+                stroke-width="1.5"
+                stroke-dasharray="4 3"
+              />
+
+              <!-- Bar 2: Clean CPU+ANE sequential run (26.76 s stacked) -->
+              <text
+                x="16"
+                y="137"
+                font-size="11.5"
+                font-weight="600"
+                fill="var(--ink-strong)"
+              >
+                CPU+ANE (RTF 0.950)
+              </text>
+              <text
+                x="364"
+                y="137"
+                text-anchor="end"
+                font-size="11.5"
+                font-weight="600"
+                fill="var(--accent)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                26.76 s
+              </text>
+              <rect
+                x="16"
+                y="144"
+                width="348"
+                height="20"
+                rx="3"
+                fill="var(--bar-track)"
+              />
+              <g clip-path="url(#m3-clean-clip)">
+                <!-- LM: 14.8 s -> 111.97 px -->
+                <rect
+                  x="16"
+                  y="144"
+                  width="111.97"
+                  height="20"
+                  fill="#4f6b84"
+                />
+                <!-- Flow / DiT: 4.9 s -> 37.07 px -->
+                <rect
+                  x="127.97"
+                  y="144"
+                  width="37.07"
+                  height="20"
+                  fill="#2d5954"
+                />
+                <!-- Vocoder: 6.1 s -> 46.15 px -->
+                <rect
+                  x="165.04"
+                  y="144"
+                  width="46.15"
+                  height="20"
+                  fill="#846548"
+                />
+                <!-- Other (remainder outside reported stages): 0.96 s -> 7.26 px -->
+                <rect
+                  x="211.19"
+                  y="144"
+                  width="7.26"
+                  height="20"
+                  fill="#5b486b"
+                />
+              </g>
+
+              <!-- X-axis (0–46 s) -->
+              <line
+                x1="16"
+                y1="176"
+                x2="364"
+                y2="176"
+                stroke="var(--rule-strong)"
+                stroke-width="1"
+              />
+              <g
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+                font-size="11.5"
+                fill="var(--ink-muted)"
+              >
+                <line
+                  x1="16"
+                  y1="176"
+                  x2="16"
+                  y2="180"
+                  stroke="var(--rule-strong)"
+                  stroke-width="1"
+                />
+                <text x="16" y="192" text-anchor="start">0s</text>
+
+                <line
+                  x1="91.65"
+                  y1="176"
+                  x2="91.65"
+                  y2="180"
+                  stroke="var(--rule-strong)"
+                  stroke-width="1"
+                />
+                <text x="91.65" y="192" text-anchor="middle">10s</text>
+
+                <line
+                  x1="167.30"
+                  y1="176"
+                  x2="167.30"
+                  y2="180"
+                  stroke="var(--rule-strong)"
+                  stroke-width="1"
+                />
+                <text x="167.30" y="192" text-anchor="middle">20s</text>
+
+                <line
+                  x1="242.96"
+                  y1="176"
+                  x2="242.96"
+                  y2="180"
+                  stroke="var(--rule-strong)"
+                  stroke-width="1"
+                />
+                <text x="242.96" y="192" text-anchor="middle">30s</text>
+
+                <line
+                  x1="318.61"
+                  y1="176"
+                  x2="318.61"
+                  y2="180"
+                  stroke="var(--rule-strong)"
+                  stroke-width="1"
+                />
+                <text x="318.61" y="192" text-anchor="middle">40s</text>
+              </g>
+
+              <line
+                x1="16"
+                y1="204"
+                x2="364"
+                y2="204"
+                stroke="var(--rule)"
+                stroke-width="1"
+              />
+
+              <!-- Stacked legend -->
+              <text
+                x="16"
+                y="221"
+                font-size="11.5"
+                font-weight="600"
+                letter-spacing="0.04em"
+                fill="var(--ink-muted)"
+              >
+                CLEAN RUN STAGES (26.76 s TOTAL)
+              </text>
+
+              <rect
+                x="16"
+                y="231"
+                width="10"
+                height="10"
+                rx="2"
+                fill="#4f6b84"
+              />
+              <text x="32" y="240" font-size="12" fill="var(--ink-strong)">
+                LM (6×4L ANE)
+              </text>
+              <text
+                x="364"
+                y="240"
+                text-anchor="end"
+                font-size="11.5"
+                font-weight="600"
+                fill="var(--ink-strong)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                14.8 s (55.3%)
+              </text>
+
+              <rect
+                x="16"
+                y="251"
+                width="10"
+                height="10"
+                rx="2"
+                fill="#2d5954"
+              />
+              <text x="32" y="260" font-size="12" fill="var(--ink)">
+                Flow / DiT (6×4L ANE)
+              </text>
+              <text
+                x="364"
+                y="260"
+                text-anchor="end"
+                font-size="11.5"
+                fill="var(--ink)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                4.9 s (18.3%)
+              </text>
+
+              <rect
+                x="16"
+                y="271"
+                width="10"
+                height="10"
+                rx="2"
+                fill="#846548"
+              />
+              <text x="32" y="280" font-size="12" fill="var(--ink)">
+                Vocoder (FP16 ANE)
+              </text>
+              <text
+                x="364"
+                y="280"
+                text-anchor="end"
+                font-size="11.5"
+                fill="var(--ink)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                6.1 s (22.8%)
+              </text>
+
+              <rect
+                x="16"
+                y="291"
+                width="10"
+                height="10"
+                rx="2"
+                fill="#5b486b"
+              />
+              <text x="32" y="300" font-size="12" fill="var(--ink-muted)">
+                Other (remainder)
+              </text>
+              <text
+                x="364"
+                y="300"
+                text-anchor="end"
+                font-size="11.5"
+                fill="var(--ink-muted)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                0.96 s (3.6%)
+              </text>
+            </g>
+          </svg>
+          <figcaption>
+            M3 Pro wall-clock time on the <code>28.16 s</code> Fast track. The
+            top bar shows the initial GPU-concurrent baseline
+            (<code>38.9–45.4 s</code>; lighter segment marks the upper end of
+            the observed range). The bottom bar breaks down the clean CPU+ANE
+            sequential run (<code>26.76 s</code>, <code>RTF 0.950</code>), where
+            <code>Other</code> (<code>0.96 s</code>) is the remainder outside
+            the three core ANE stages (<code>26.76 − 25.80 s</code>).
+          </figcaption>
+        </figure>
 
         <h2>2. M4 Pro: Why a Newer Chip Ran Ten Times Slower</h2>
 
@@ -261,319 +786,6 @@
           cache ceiling or a smaller memory budget on a future Apple chip ships
           as a data-only bundle update with zero app code changes.
         </p>
-
-        <figure
-          class="article-figure"
-          style="max-width: 540px; margin-left: auto; margin-right: auto"
-        >
-          <svg
-            viewBox="0 0 380 390"
-            role="img"
-            aria-labelledby="chip-chart-title chip-chart-desc"
-            style="
-              display: block;
-              width: 100%;
-              height: auto;
-              border-radius: 6px;
-              border: 1px solid var(--code-border);
-              background: var(--surface);
-            "
-          >
-            <title id="chip-chart-title">
-              Before and after metrics across M3 Pro, M4 Pro, and 8 GB M1 iPad
-              Pro
-            </title>
-            <desc id="chip-chart-desc">
-              Stacked horizontal bar comparison across three Apple Silicon
-              chips: M3 Pro peak SoC power drops from 41.7 to 43.8 watts to 19.9
-              watts (26.8 seconds, 368 joules); M4 Pro end-to-end latency drops
-              from 163 to 338 seconds to 19.2 seconds; 8 GB M1 iPad Pro vocoder
-              peak memory drops from 6.6 GiB to 1.75 GiB; and 8 GB M1 iPad Pro
-              initModel footprint drops from about 4.2 GiB to 125 MB.
-            </desc>
-
-            <g
-              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
-            >
-              <text
-                x="16"
-                y="24"
-                font-size="13.5"
-                font-weight="600"
-                fill="var(--ink-strong)"
-                font-family="Georgia, 'Times New Roman', serif"
-              >
-                Before vs. after across three Apple chips
-              </text>
-
-              <rect
-                x="16"
-                y="33"
-                width="10"
-                height="10"
-                rx="2"
-                fill="var(--bar-before)"
-              />
-              <text x="31" y="42" font-size="12" fill="var(--ink-muted)">
-                Before
-              </text>
-              <rect
-                x="86"
-                y="33"
-                width="10"
-                height="10"
-                rx="2"
-                fill="var(--bar-after)"
-              />
-              <text x="101" y="42" font-size="12" fill="var(--ink-muted)">
-                After
-              </text>
-
-              <line
-                x1="16"
-                y1="54"
-                x2="364"
-                y2="54"
-                stroke="var(--rule)"
-                stroke-width="1"
-              />
-
-              <!-- Row 1: M3 Pro Peak SoC Power -->
-              <text
-                x="16"
-                y="73"
-                font-size="12.5"
-                font-weight="600"
-                fill="var(--ink-strong)"
-              >
-                M3 Pro · Peak SoC power (28.16 s Fast)
-              </text>
-              <text x="16" y="90" font-size="12" fill="var(--ink-muted)">
-                41.7–43.8 W →
-                <tspan font-weight="600" fill="var(--accent)">19.9 W</tspan>
-                (26.8 s, 368 J)
-              </text>
-              <rect
-                x="16"
-                y="97"
-                width="348"
-                height="12"
-                rx="3"
-                fill="var(--bar-track)"
-              />
-              <rect
-                x="16"
-                y="97"
-                width="348"
-                height="12"
-                rx="3"
-                fill="var(--bar-before)"
-              />
-              <rect
-                x="16"
-                y="113"
-                width="348"
-                height="12"
-                rx="3"
-                fill="var(--bar-track)"
-              />
-              <rect
-                x="16"
-                y="113"
-                width="158"
-                height="12"
-                rx="3"
-                fill="var(--bar-after)"
-              />
-
-              <line
-                x1="16"
-                y1="137"
-                x2="364"
-                y2="137"
-                stroke="var(--rule)"
-                stroke-width="1"
-              />
-
-              <!-- Row 2: M4 Pro End-to-End Latency -->
-              <text
-                x="16"
-                y="156"
-                font-size="12.5"
-                font-weight="600"
-                fill="var(--ink-strong)"
-              >
-                M4 Pro · End-to-end latency (Fast)
-              </text>
-              <text x="16" y="173" font-size="12" fill="var(--ink-muted)">
-                163–338 s →
-                <tspan font-weight="600" fill="var(--accent)">19.2 s</tspan>
-                (11.1 W avg, 0 evictions)
-              </text>
-              <rect
-                x="16"
-                y="180"
-                width="348"
-                height="12"
-                rx="3"
-                fill="var(--bar-track)"
-              />
-              <rect
-                x="16"
-                y="180"
-                width="348"
-                height="12"
-                rx="3"
-                fill="var(--bar-before)"
-              />
-              <line
-                x1="184"
-                y1="180"
-                x2="184"
-                y2="192"
-                stroke="var(--surface)"
-                stroke-width="1.5"
-                stroke-dasharray="2 2"
-              />
-              <rect
-                x="16"
-                y="196"
-                width="348"
-                height="12"
-                rx="3"
-                fill="var(--bar-track)"
-              />
-              <rect
-                x="16"
-                y="196"
-                width="20"
-                height="12"
-                rx="3"
-                fill="var(--bar-after)"
-              />
-
-              <line
-                x1="16"
-                y1="220"
-                x2="364"
-                y2="220"
-                stroke="var(--rule)"
-                stroke-width="1"
-              />
-
-              <!-- Row 3: 8 GB M1 iPad Pro Vocoder Peak -->
-              <text
-                x="16"
-                y="239"
-                font-size="12.5"
-                font-weight="600"
-                fill="var(--ink-strong)"
-              >
-                8 GB M1 iPad Pro · Vocoder peak memory
-              </text>
-              <text x="16" y="256" font-size="12" fill="var(--ink-muted)">
-                6.6 GiB (OOM) →
-                <tspan font-weight="600" fill="var(--accent)">1.75 GiB</tspan>
-                (pure FP16)
-              </text>
-              <rect
-                x="16"
-                y="263"
-                width="348"
-                height="12"
-                rx="3"
-                fill="var(--bar-track)"
-              />
-              <rect
-                x="16"
-                y="263"
-                width="348"
-                height="12"
-                rx="3"
-                fill="var(--bar-before)"
-              />
-              <rect
-                x="16"
-                y="279"
-                width="348"
-                height="12"
-                rx="3"
-                fill="var(--bar-track)"
-              />
-              <rect
-                x="16"
-                y="279"
-                width="92"
-                height="12"
-                rx="3"
-                fill="var(--bar-after)"
-              />
-
-              <line
-                x1="16"
-                y1="303"
-                x2="364"
-                y2="303"
-                stroke="var(--rule)"
-                stroke-width="1"
-              />
-
-              <!-- Row 4: 8 GB M1 iPad Pro initModel -->
-              <text
-                x="16"
-                y="322"
-                font-size="12.5"
-                font-weight="600"
-                fill="var(--ink-strong)"
-              >
-                8 GB M1 iPad Pro · initModel footprint
-              </text>
-              <text x="16" y="339" font-size="12" fill="var(--ink-muted)">
-                ~4.2 GiB →
-                <tspan font-weight="600" fill="var(--accent)">125 MB</tspan>
-                (0 memory warnings)
-              </text>
-              <rect
-                x="16"
-                y="346"
-                width="348"
-                height="12"
-                rx="3"
-                fill="var(--bar-track)"
-              />
-              <rect
-                x="16"
-                y="346"
-                width="348"
-                height="12"
-                rx="3"
-                fill="var(--bar-before)"
-              />
-              <rect
-                x="16"
-                y="362"
-                width="348"
-                height="12"
-                rx="3"
-                fill="var(--bar-track)"
-              />
-              <rect
-                x="16"
-                y="362"
-                width="10"
-                height="12"
-                rx="3"
-                fill="var(--bar-after)"
-              />
-            </g>
-          </svg>
-          <figcaption>
-            Single-run before-and-after measurements across our three tested
-            Apple Silicon devices. Each pair scales to its own baseline; the
-            dashed mark on M4 Pro marks the lower end (<code>163 s</code>) of
-            the observed <code>163–338 s</code> cache-thrash range.
-          </figcaption>
-        </figure>
 
         <p>
           What we proved still has clear edges. Every E5RT cache ceiling above
