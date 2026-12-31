@@ -1,0 +1,869 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>
+      Mobile GPU Tuning Flips CUDA Intuition: Splitting Winograd Dispatches to
+      Pin L2 · bellbird engineering
+    </title>
+    <meta
+      name="description"
+      content="Why merging launches, Winograd-everywhere, and separate scratch buffers backfired on Xiaomi 15’s Adreno 830—and how splitting Winograd dispatches, halo tiling, and static arena aliasing cut decoder latency to 2.37 s and planned scratch memory to 378 MiB."
+    />
+    <link
+      rel="canonical"
+      href="https://keanji-x.github.io/bellbird/blog/mobile-gpu-flips-cuda-intuition/"
+    />
+    <meta property="og:site_name" content="bellbird" />
+    <meta property="og:type" content="article" />
+    <meta
+      property="og:title"
+      content="Mobile GPU Tuning Flips CUDA Intuition: Splitting Winograd Dispatches to Pin L2"
+    />
+    <meta
+      property="og:description"
+      content="Why merging launches, Winograd-everywhere, and separate scratch buffers backfired on Xiaomi 15’s Adreno 830—and how splitting Winograd dispatches, halo tiling, and static arena aliasing cut decoder latency to 2.37 s and planned scratch memory to 378 MiB."
+    />
+    <meta
+      property="og:url"
+      content="https://keanji-x.github.io/bellbird/blog/mobile-gpu-flips-cuda-intuition/"
+    />
+    <meta
+      property="og:image"
+      content="https://keanji-x.github.io/bellbird/social/en.jpg"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" href="../../bellbird_logo.svg" />
+    <link rel="stylesheet" href="../blog.css" />
+    <script src="../copy.js" defer></script>
+    <link
+      rel="alternate"
+      type="application/rss+xml"
+      title="bellbird engineering"
+      href="../feed.xml"
+    />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+
+    <header class="site-header">
+      <a class="brand" href="../../">
+        <img width="28" height="28" alt="" src="../../bellbird_logo.svg" />
+        <span>bellbird</span>
+        <span class="brand-section">engineering</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../">Articles</a>
+        <a
+          href="https://github.com/keanji-x/bellbird"
+          target="_blank"
+          rel="noopener"
+          >GitHub ↗</a
+        >
+      </nav>
+    </header>
+
+    <main id="main" class="page-main">
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <a href="../">← All engineering articles</a>
+      </nav>
+
+      <article class="prose">
+        <header class="article-header">
+          <p class="eyebrow eyebrow-topics">
+            Vulkan Compute · Adreno 830 · Mobile GPU
+          </p>
+          <h1>
+            Mobile GPU Tuning Flips CUDA Intuition: Splitting Winograd
+            Dispatches to Pin L2
+          </h1>
+          <p class="article-subtitle">
+            Why merging launches, applying Winograd everywhere, and allocating
+            separate scratch buffers backfired on Xiaomi 15’s Adreno 830—and how
+            flipping each habit cut decoder latency and memory without hurting
+            audio fidelity.
+          </p>
+          <p class="article-byline">
+            <a class="byline-author" href="https://github.com/keanji-x"
+              >keanji-x</a
+            >
+            <span class="byline-sep" aria-hidden="true">·</span>
+            <time datetime="2026-12-31">Dec 31, 2026</time>
+            <span class="byline-sep" aria-hidden="true">·</span>
+            <span>5 min read</span>
+          </p>
+        </header>
+
+        <p>
+          Three desktop CUDA reflexes we brought to mobile Vulkan compute
+          backfired on Xiaomi 15’s Adreno 830. Merge small launches into one
+          batched dispatch, turn every spatial convolution into Winograd, and
+          leave intermediate scratch tensors in separate buffers—on a phone GPU,
+          each habit ran headfirst into a modest L2 cache, amplified FP16
+          upsampling error, or shared LPDDR memory. Flipping all three cut
+          bellbird’s standalone offline music decoder from
+          <code>4.35 s</code> down to <code>2.37 s</code> while holding
+          <code>56–58 dB</code> SNR against FP32-accumulating direct
+          convolution. Here is what broke, why it broke, and how we kept one
+          phone’s cache tuning from leaking onto other Android GPUs.
+        </p>
+
+        <figure class="table-figure">
+          <div
+            class="table-wrap"
+            tabindex="0"
+            role="region"
+            aria-label="Xiaomi 15 Adreno 830 before and after Vulkan decoder scorecard"
+          >
+            <table class="compare-table compare-table--3data">
+              <thead>
+                <tr>
+                  <th scope="col">Benchmark</th>
+                  <th scope="col">Before</th>
+                  <th scope="col">After</th>
+                  <th scope="col">Takeaway</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <strong>Full decoder</strong> · Xiaomi 15 solo
+                  </th>
+                  <td data-label="Before">
+                    <span class="metric-val"><code>4.35 s</code></span>
+                    <span class="metric-sub">baseline solo decode</span>
+                  </td>
+                  <td data-label="After">
+                    <span class="metric-val"><code>2.37 s</code></span>
+                    <span class="metric-sub">tuned solo decode</span>
+                  </td>
+                  <td data-label="Takeaway">
+                    <span class="metric-val"><code>1.84×</code> faster</span>
+                    <span class="metric-sub"
+                      ><code>56–58 dB</code> SNR vs. FP32 direct</span
+                    >
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <strong>Winograd GEMM</strong> · <code>block.4..7</code>
+                  </th>
+                  <td data-label="Before">
+                    <span class="metric-val"
+                      ><code>gz = 16</code> single launch</span
+                    >
+                    <span class="metric-sub"
+                      >16 <code>U[p]</code> slices thrash L2</span
+                    >
+                  </td>
+                  <td data-label="After">
+                    <span class="metric-val"
+                      ><code>16 × gz = 1</code> serial loop</span
+                    >
+                    <span class="metric-sub"
+                      >1 trailing barrier after <code>p = 15</code></span
+                    >
+                  </td>
+                  <td data-label="Takeaway">
+                    <span class="metric-val"
+                      ><code>1.83–1.92</code> TFLOPS</span
+                    >
+                    <span class="metric-sub">FP32 sustained on Adreno 830</span>
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <strong>Output <code>7×7</code> conv</strong> ·
+                    <code>block.7</code>
+                  </th>
+                  <td data-label="Before">
+                    <span class="metric-val"><code>763 ms</code></span>
+                    <span class="metric-sub">repeated global reads</span>
+                  </td>
+                  <td data-label="After">
+                    <span class="metric-val"><code>110 ms</code></span>
+                    <span class="metric-sub"
+                      ><code>4.9 KB</code> shared-mem halo</span
+                    >
+                  </td>
+                  <td data-label="Takeaway">
+                    <span class="metric-val"><code>6.9×</code> faster</span>
+                    <span class="metric-sub">FP32-accumulating LDS tile</span>
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <strong>Static arena plan</strong> · 128-frame
+                  </th>
+                  <td data-label="Before">
+                    <span class="metric-val"><code>616 MiB</code></span>
+                    <span class="metric-sub"
+                      >separate scratch allocations</span
+                    >
+                  </td>
+                  <td data-label="After">
+                    <span class="metric-val"
+                      ><code>378 MiB</code> Wino /
+                      <code>370 MiB</code> Direct</span
+                    >
+                    <span class="metric-sub">single aliased allocation</span>
+                  </td>
+                  <td data-label="Takeaway">
+                    <span class="metric-val"
+                      ><code>−38.6%</code> / <code>−39.9%</code></span
+                    >
+                    <span class="metric-sub">256 B aligned, zero speed loss</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <figcaption>
+            Latency and throughput rows reflect Xiaomi 15 (Adreno 830)
+            measurements for bellbird’s standalone Vulkan 1.2 audio decoder; SNR
+            is measured against FP32-accumulating direct convolution. The final
+            row reports the 128-frame, 256-byte-aligned static arena plan
+            verified in unit tests (the runtime prefers a larger 256-frame
+            budget when supported).
+          </figcaption>
+        </figure>
+
+        <h2>1. Split Dispatches to Pin L2 (Why gz = 16 Thrashed)</h2>
+
+        <p>
+          When we wired Winograd <code>F(2×2, 3×3)</code> into the late decoder
+          blocks on Adreno 830, we reached for the textbook CUDA move: pack all
+          <code>16</code> frequency positions (<code>p = 0..15</code>) into one
+          batched GEMM launch at <code>gz = 16</code> so the GPU stays saturated
+          and dispatch overhead disappears.
+        </p>
+
+        <p>
+          Throughput fell flat instead. Each frequency position carries its own
+          transformed weight slice <code>U[p]</code>, weighing
+          <code>64–512 KiB</code>. A single <code>gz = 16</code> launch lets
+          workgroups across all 16 positions race through Adreno’s modest L2
+          cache at the same time. Instead of reusing one hot weight slice across
+          spatial tiles, all 16 slices evict each other and spill straight into
+          random LPDDR reads.
+        </p>
+
+        <p>
+          We flipped the launch upside down. Rather than one
+          <code>gz = 16</code> dispatch, the decoder loops
+          <code>for (int pi = 0; pi &lt; 16; ++pi)</code> and submits 16 serial
+          <code>gz = 1</code> dispatches. Because each position writes to a
+          disjoint output slice, there is no hazard across
+          <code>pi = 0..14</code>; we skip barriers on the first 15 passes and
+          emit a single trailing barrier only after <code>pi = 15</code>. Inside
+          the GEMM shader, a <code>16×4</code> workgroup matches Adreno 830’s
+          64-thread subgroup, while a <code>4×8</code> register tile and
+          1-<code>k</code> register staging keep live register pressure tight.
+          With one <code>U[p]</code> slice pinned in L2 per pass, Adreno 830
+          sustains <code>1.83–1.92 TFLOPS FP32</code>.
+        </p>
+
+        <figure
+          class="article-figure"
+          style="max-width: 540px; margin-left: auto; margin-right: auto"
+        >
+          <svg
+            viewBox="0 0 380 274"
+            role="img"
+            aria-labelledby="l2-pin-title l2-pin-desc"
+            style="
+              display: block;
+              width: 100%;
+              height: auto;
+              border-radius: 6px;
+              border: 1px solid var(--code-border);
+              background: var(--surface);
+            "
+          >
+            <title id="l2-pin-title">
+              Winograd F(2x2, 3x3) GEMM: gz=16 L2 thrash versus 16x gz=1 serial
+              L2 pinning
+            </title>
+            <desc id="l2-pin-desc">
+              Two-panel comparison for 16 Winograd weight slices U[0..15] of 64
+              to 512 KiB each on Adreno 830. The top panel shows a single gz=16
+              launch where all 16 slices compete simultaneously in L2 cache and
+              evict to LPDDR. The bottom panel shows 16 serial gz=1 launches
+              that keep one U[p] slice pinned in L2 at a time, with zero
+              barriers on p=0..14 across disjoint output slices and a single
+              trailing barrier after p=15, sustaining 1.83 to 1.92 TFLOPS FP32.
+            </desc>
+
+            <g
+              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
+            >
+              <!-- Header -->
+              <text
+                x="16"
+                y="24"
+                font-size="13.5"
+                font-weight="600"
+                fill="var(--ink-strong)"
+                font-family="Georgia, 'Times New Roman', serif"
+              >
+                Winograd F(2×2, 3×3) GEMM · L2 residency
+              </text>
+              <text x="16" y="42" font-size="11.5" fill="var(--ink-muted)">
+                16 weight slices U[0..15] (64–512 KiB each) on Adreno 830
+              </text>
+
+              <line
+                x1="16"
+                y1="52"
+                x2="364"
+                y2="52"
+                stroke="var(--rule)"
+                stroke-width="1"
+              />
+
+              <!-- Panel A: gz = 16 concurrent L2 thrash -->
+              <text
+                x="16"
+                y="70"
+                font-size="11.5"
+                font-weight="600"
+                fill="#78443d"
+              >
+                Before · 1 launch (gz = 16)
+              </text>
+              <text
+                x="364"
+                y="70"
+                text-anchor="end"
+                font-size="11.5"
+                fill="#78443d"
+              >
+                L2 thrash → LPDDR
+              </text>
+
+              <!-- Crowded L2 box -->
+              <rect
+                x="16"
+                y="79"
+                width="206"
+                height="48"
+                rx="4"
+                fill="#f4ecea"
+                stroke="#78443d"
+                stroke-width="1"
+                stroke-dasharray="4 3"
+              />
+              <text x="24" y="95" font-size="11.5" fill="#78443d">
+                L2 cache: all 16 U[p] compete
+              </text>
+              <!-- 16 crowded slices competing -->
+              <g>
+                <rect x="24" y="103" width="10" height="16" rx="1.5" fill="#78443d" opacity="0.82" />
+                <rect x="36" y="103" width="10" height="16" rx="1.5" fill="#9a968b" />
+                <rect x="48" y="103" width="10" height="16" rx="1.5" fill="#78443d" opacity="0.82" />
+                <rect x="60" y="103" width="10" height="16" rx="1.5" fill="#9a968b" />
+                <rect x="72" y="103" width="10" height="16" rx="1.5" fill="#78443d" opacity="0.82" />
+                <rect x="84" y="103" width="10" height="16" rx="1.5" fill="#9a968b" />
+                <rect x="96" y="103" width="10" height="16" rx="1.5" fill="#78443d" opacity="0.82" />
+                <rect x="108" y="103" width="10" height="16" rx="1.5" fill="#9a968b" />
+                <rect x="120" y="103" width="10" height="16" rx="1.5" fill="#78443d" opacity="0.82" />
+                <rect x="132" y="103" width="10" height="16" rx="1.5" fill="#9a968b" />
+                <rect x="144" y="103" width="10" height="16" rx="1.5" fill="#78443d" opacity="0.82" />
+                <rect x="156" y="103" width="10" height="16" rx="1.5" fill="#9a968b" />
+                <rect x="168" y="103" width="10" height="16" rx="1.5" fill="#78443d" opacity="0.82" />
+                <rect x="180" y="103" width="10" height="16" rx="1.5" fill="#9a968b" />
+                <rect x="192" y="103" width="10" height="16" rx="1.5" fill="#78443d" opacity="0.82" />
+                <rect x="204" y="103" width="10" height="16" rx="1.5" fill="#9a968b" />
+              </g>
+
+              <!-- Arrow to LPDDR -->
+              <line
+                x1="227"
+                y1="103"
+                x2="248"
+                y2="103"
+                stroke="#78443d"
+                stroke-width="1.5"
+              />
+              <polygon points="247,99 254,103 247,107" fill="#78443d" />
+
+              <!-- LPDDR spill box -->
+              <rect
+                x="257"
+                y="79"
+                width="107"
+                height="48"
+                rx="4"
+                fill="var(--code-bg)"
+                stroke="var(--rule-strong)"
+                stroke-width="1"
+              />
+              <text
+                x="310.5"
+                y="99"
+                text-anchor="middle"
+                font-size="11.5"
+                font-weight="600"
+                fill="#78443d"
+              >
+                Evicted
+              </text>
+              <text
+                x="310.5"
+                y="115"
+                text-anchor="middle"
+                font-size="11.5"
+                fill="var(--ink-muted)"
+              >
+                LPDDR spills
+              </text>
+
+              <line
+                x1="16"
+                y1="141"
+                x2="364"
+                y2="141"
+                stroke="var(--rule)"
+                stroke-width="1"
+              />
+
+              <!-- Panel B: 16 x gz = 1 serial L2 pinning -->
+              <text
+                x="16"
+                y="160"
+                font-size="11.5"
+                font-weight="600"
+                fill="var(--accent)"
+              >
+                After · 16 launches (gz = 1)
+              </text>
+              <text
+                x="364"
+                y="160"
+                text-anchor="end"
+                font-size="11.5"
+                font-weight="600"
+                fill="#2d5954"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                1.83–1.92 TFLOPS
+              </text>
+
+              <!-- p = 0 -->
+              <rect
+                x="16"
+                y="171"
+                width="60"
+                height="42"
+                rx="4"
+                fill="#edf2f5"
+                stroke="#4f6b84"
+                stroke-width="1.2"
+              />
+              <text
+                x="46"
+                y="189"
+                text-anchor="middle"
+                font-size="11.5"
+                font-weight="600"
+                fill="var(--ink-strong)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                p = 0
+              </text>
+              <text
+                x="46"
+                y="204"
+                text-anchor="middle"
+                font-size="11.5"
+                fill="var(--ink-muted)"
+              >
+                U[0] L2
+              </text>
+
+              <!-- Arrow 0 -> 1 -->
+              <line
+                x1="79"
+                y1="192"
+                x2="88"
+                y2="192"
+                stroke="#4f6b84"
+                stroke-width="1.3"
+              />
+              <polygon points="87,189 92,192 87,195" fill="#4f6b84" />
+
+              <!-- p = 1 -->
+              <rect
+                x="94"
+                y="171"
+                width="60"
+                height="42"
+                rx="4"
+                fill="#edf2f5"
+                stroke="#4f6b84"
+                stroke-width="1.2"
+              />
+              <text
+                x="124"
+                y="189"
+                text-anchor="middle"
+                font-size="11.5"
+                font-weight="600"
+                fill="var(--ink-strong)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                p = 1
+              </text>
+              <text
+                x="124"
+                y="204"
+                text-anchor="middle"
+                font-size="11.5"
+                fill="var(--ink-muted)"
+              >
+                U[1] L2
+              </text>
+
+              <!-- Ellipsis -->
+              <text
+                x="176"
+                y="196"
+                text-anchor="middle"
+                font-size="14"
+                font-weight="600"
+                fill="var(--ink-muted)"
+              >
+                ···
+              </text>
+
+              <!-- p = 15 -->
+              <rect
+                x="198"
+                y="171"
+                width="64"
+                height="42"
+                rx="4"
+                fill="#edf2f5"
+                stroke="#4f6b84"
+                stroke-width="1.2"
+              />
+              <text
+                x="230"
+                y="189"
+                text-anchor="middle"
+                font-size="11.5"
+                font-weight="600"
+                fill="var(--ink-strong)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                p = 15
+              </text>
+              <text
+                x="230"
+                y="204"
+                text-anchor="middle"
+                font-size="11.5"
+                fill="var(--ink-muted)"
+              >
+                U[15] L2
+              </text>
+
+              <!-- Arrow to single trailing barrier -->
+              <line
+                x1="265"
+                y1="192"
+                x2="274"
+                y2="192"
+                stroke="#2d5954"
+                stroke-width="1.3"
+              />
+              <polygon points="273,189 278,192 273,195" fill="#2d5954" />
+
+              <!-- Barrier bar + pill -->
+              <line
+                x1="281"
+                y1="168"
+                x2="281"
+                y2="216"
+                stroke="#2d5954"
+                stroke-width="2.5"
+              />
+              <rect
+                x="286"
+                y="171"
+                width="78"
+                height="42"
+                rx="4"
+                fill="#e7f0ee"
+                stroke="#2d5954"
+                stroke-width="1.2"
+              />
+              <text
+                x="325"
+                y="189"
+                text-anchor="middle"
+                font-size="11.5"
+                font-weight="600"
+                fill="#2d5954"
+              >
+                1 barrier
+              </text>
+              <text
+                x="325"
+                y="204"
+                text-anchor="middle"
+                font-size="11.5"
+                fill="var(--ink)"
+              >
+                after p=15
+              </text>
+
+              <!-- Footer notes -->
+              <text x="16" y="238" font-size="11.5" fill="var(--ink)">
+                0 barriers on p = 0..14 (disjoint output slices)
+              </text>
+              <text x="16" y="256" font-size="11.5" fill="var(--ink-muted)">
+                1 U[p] slice pinned in L2 per pass
+              </text>
+            </g>
+          </svg>
+          <figcaption>
+            Splitting the 16-position Winograd GEMM into serial
+            <code>gz = 1</code> launches lets each <code>64–512 KiB</code>
+            weight slice <code>U[p]</code> stay resident in Adreno 830’s L2
+            cache, with a single trailing barrier after <code>p = 15</code>.
+          </figcaption>
+        </figure>
+
+        <div class="code-block">
+          <div class="code-label">
+            <span class="code-lang"
+              >C++ · tools/ace-flash/npu/vk_decoder/vk_decoder_lib.cpp</span
+            >
+            <div class="code-actions">
+              <span class="copy-status" role="status" aria-live="polite"></span>
+              <button
+                type="button"
+                class="copy-code"
+                aria-label="Copy C++ code"
+              >
+                Copy
+              </button>
+            </div>
+          </div>
+          <div
+            class="code-scroll"
+            tabindex="0"
+            role="region"
+            aria-label="C++ loop splitting Winograd GEMM into 16 serial gz=1 dispatches with a single trailing barrier"
+          >
+            <pre><code><span class="tok-kw">for</span> (<span class="tok-type">int</span> pi = <span class="tok-num">0</span>; pi &lt; <span class="tok-num">16</span>; ++pi) {
+    <span class="tok-kw">const</span> <span class="tok-type">bool</span> emit_bar = !plan.single_trailing_wino_barrier || (pi == <span class="tok-num">15</span>);
+    <span class="tok-type">int</span> pc_gm[<span class="tok-num">4</span>] = {T_strip, co4, ci4, pi};
+    vk.<span class="tok-fn">dispatch</span>(cb, p_wino_c1_gemm, {v_sl, W_c1_u[idx], m_sl}, pc_gm, <span class="tok-kw">sizeof</span>(pc_gm),
+                <span class="tok-kw">static_cast</span>&lt;<span class="tok-type">uint32_t</span>&gt;((co4 / <span class="tok-num">2</span> + <span class="tok-num">15</span>) / <span class="tok-num">16</span>),
+                <span class="tok-kw">static_cast</span>&lt;<span class="tok-type">uint32_t</span>&gt;(((T_strip + <span class="tok-num">3</span>) / <span class="tok-num">4</span> + <span class="tok-num">3</span>) / <span class="tok-num">4</span>), <span class="tok-num">1u</span>, emit_bar);
+}</code></pre>
+          </div>
+        </div>
+
+        <h2>
+          2. Direct Conv Early, Fused Winograd Late—and a 4.9 KB Halo Tile
+        </h2>
+
+        <p>
+          The second desktop reflex is just as tempting: replace every
+          <code>3×3</code> convolution in the eight-block decoder with Winograd.
+          That broke audio quality. Early
+          blocks (<code>block.0..3</code>) run at low spatial resolution with
+          wide feature dynamic range; small FP16 Winograd transform errors there
+          get magnified through every downstream upsampling stage and drag down
+          output SNR.
+        </p>
+
+        <p>
+          Late blocks (<code>block.4..7</code>) flip the trade-off. Output
+          widths grow across <code>128 / 512 / 1024 / 2048</code>, carrying
+          <code>85%+</code> of total compute and memory traffic while staying
+          numerically calm. We kept <code>block.0..3</code> on direct
+          convolution for fidelity and enabled fused Winograd only on
+          <code>block.4..7</code>. On those late blocks, fused 2D Winograd folds
+          bias, Snake activation, and zero-padding directly into its output
+          pass, removing a second activation-and-padding sweep. For upsampling,
+          fused 1D Winograd <code>F(2, 3)</code> folds vectorized
+          <code>f16vec4</code> pixel-shuffle into the output transform,
+          eliminating a <code>143 MB</code> intermediate feature-map round-trip
+          in <code>block.6</code> and <code>block.7</code>.
+        </p>
+
+        <p>
+          One subtle rounding choice kept that upsample fusion faithful to the
+          baseline. In the unfused path, upsample stores FP16 values to memory
+          before pixel-shuffle adds the shortcut and bias. In the fused output
+          shader, we round the Winograd result back to <code>f16vec4</code>
+          before the residual add and keep the exact
+          <code>(up + sc) + bias</code> order. Across the full chain, the
+          decoder holds <code>56–58 dB</code> SNR against FP32-accumulating
+          direct convolution.
+        </p>
+
+        <p>
+          At the tail of the decoder, the final <code>7×7</code> output
+          convolution hit a different bandwidth wall: a naive sweep re-reads the
+          <code>143 MB</code> <code>block.7</code> feature map repeatedly from
+          global memory. We rewrote it around a 2D LDS halo tile
+          (<code>TH = 8</code>, <code>TW = 16</code>, <code>KC = 2</code>): each
+          workgroup cooperatively loads a
+          <code>(8 + 6) × (16 + 6) = 308</code>-pixel halo ×
+          <code>2 f16vec4</code> × <code>8 B</code> = <code>4,928 B</code>
+          (<code>4.9 KB</code>) of shared memory with FP32 accumulation. That
+          single shader dropped from <code>763 ms</code> to
+          <code>110 ms</code> (<code>6.9×</code> faster on Xiaomi 15).
+        </p>
+
+        <p>
+          Together, split dispatches, selective late-block fusion, and the LDS
+          halo tile cut decoder compute latency nearly in half—leaving memory
+          footprint as the next constraint on a phone.
+        </p>
+
+        <h2>3. Static Arena Aliasing on Shared Phone RAM</h2>
+
+        <p>
+          Speed fixes only solve half the mobile GPU problem; the other half is
+          surviving on shared phone RAM. On a workstation GPU with dedicated
+          VRAM, separate <code>vkAllocateMemory</code> calls for every scratch
+          tensor barely register. On a phone where CPU, GPU, and NPU share one
+          LPDDR package, holding hundreds of megabytes of separate intermediate
+          buffers crowds out the rest of the pipeline and invites Android’s LMKD
+          to kill the process.
+        </p>
+
+        <p>
+          Because the decoder graph runs in a fixed static order, every
+          intermediate buffer has an exact closed lifetime
+          <code>[birth, death]</code>. Our static arena planner packs
+          non-overlapping intervals into one device-local allocation and binds
+          each <code>VkBuffer</code> at its planned offset via
+          <code>vkBindBufferMemory</code>. One detail separates a quick
+          prototype from a safe driver contract: combining a buffer’s logical
+          alignment with Vulkan’s hardware requirement
+          (<code>VkMemoryRequirements::alignment</code>). A naive
+          <code>max(a, b)</code> only works when the larger value is divisible
+          by the smaller one; for a <code>6 B</code> logical alignment and a
+          <code>256 B</code> minimum alignment, <code>max</code> yields
+          <code>256</code> (not a multiple of 6), whereas overflow-checked
+          <code>LCM(6, 256) = 768 B</code> satisfies both.
+        </p>
+
+        <p>
+          For the 128-frame, 256-byte-aligned static arena plan verified in
+          <code>test_vk_decoder.py</code>, lifetime aliasing shrinks planned
+          device-local scratch from <code>616 MiB</code> to
+          <code>378 MiB</code> in Winograd mode (<code>−38.6%</code>) and
+          <code>370 MiB</code> in Direct mode (<code>−39.9%</code>), with zero
+          dispatch overhead. At runtime, the decoder prefers a larger 256-frame
+          arena budget on GPUs that support it.
+        </p>
+
+        <h2>4. Don’t Hardcode One Phone’s L2 into Everyone Else’s Driver</h2>
+
+        <p>
+          Aggressive microarchitectural tuning creates its own trap: baking one
+          phone’s L2 sweet spot into the default path for every Android GPU.
+          Strip heights, 64-thread subgroup layouts, and Winograd scratch
+          budgets depend tightly on cache geometry and driver limits. If you
+          ship Adreno 830’s schedule unconditionally to every handset, you risk
+          stalling—or blowing past storage-buffer limits—on other silicon.
+        </p>
+
+        <p>
+          Dispatch therefore flows declaratively through
+          <code>VkKernelPlan</code>. Auto-selection enables the Adreno
+          Winograd profile on <code>block.4..7</code> only when FP32
+          accumulation is active, the Vulkan vendor ID matches Qualcomm Adreno
+          (<code>0x5143</code>), storage-buffer range is at least
+          <code>72 MiB</code>, and the reported subgroup size is at least
+          <code>32</code> (or unreported). Arm Mali (<code>0x13B5</code>),
+          Imagination PowerVR (<code>0x1010</code>), and unknown GPUs default to
+          the portable direct path; we have not benchmarked Winograd on those
+          chips yet, so enabling it there waits for real-device numbers rather
+          than extrapolating from Adreno’s L2 hierarchy. For bring-up or
+          profiling on new silicon without recompiling,
+          <code>BELLBIRD_VK_KERNEL_PROFILE</code> acts as an explicit diagnostic
+          override while keeping buffer-range validation intact.
+        </p>
+
+        <hr class="article-divider" />
+
+        <p>
+          The Vulkan decoder, capability planner, static memory arena, arena
+          planner tests, and full heterogeneous engineering notes live in
+          <a
+            href="https://github.com/keanji-x/bellbird/blob/main/tools/ace-flash/npu/vk_decoder/vk_decoder_lib.cpp"
+            target="_blank"
+            rel="noopener"
+            ><code>vk_decoder_lib.cpp</code></a
+          >,
+          <a
+            href="https://github.com/keanji-x/bellbird/blob/main/tools/ace-flash/npu/vk_decoder/vk_kernel_plan.h"
+            target="_blank"
+            rel="noopener"
+            ><code>vk_kernel_plan.h</code></a
+          >,
+          <a
+            href="https://github.com/keanji-x/bellbird/blob/main/tools/ace-flash/npu/vk_decoder/vk_memory_arena.h"
+            target="_blank"
+            rel="noopener"
+            ><code>vk_memory_arena.h</code></a
+          >,
+          <a
+            href="https://github.com/keanji-x/bellbird/blob/main/tools/ace-flash/npu/tests/test_vk_decoder.py"
+            target="_blank"
+            rel="noopener"
+            ><code>test_vk_decoder.py</code></a
+          >, and
+          <a
+            href="https://github.com/keanji-x/bellbird/blob/main/docs/ENGINEERING_KNOWHOW.md"
+            target="_blank"
+            rel="noopener"
+            ><code>docs/ENGINEERING_KNOWHOW.md</code></a
+          >
+          in the public
+          <a
+            href="https://github.com/keanji-x/bellbird"
+            target="_blank"
+            rel="noopener"
+            ><code>keanji-x/bellbird</code></a
+          >
+          repository.
+        </p>
+
+        <p>
+          Curious how it sounds?
+          <a href="../../en.html"
+            >Listen to offline music samples generated on-device with
+            bellbird.</a
+          >
+        </p>
+      </article>
+    </main>
+
+    <footer class="site-footer">
+      <span>bellbird · Open-source offline neural audio</span>
+      <div class="footer-links">
+        <a href="../feed.xml">RSS</a>
+        <a href="../">← All articles</a>
+        <a href="../../">bellbird home</a>
+        <a
+          href="https://github.com/keanji-x/bellbird"
+          target="_blank"
+          rel="noopener"
+          >GitHub ↗</a
+        >
+      </div>
+    </footer>
+  </body>
+</html>

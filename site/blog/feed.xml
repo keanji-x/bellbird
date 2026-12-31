@@ -7,6 +7,13 @@
     <description>Notes on building an offline audio engine for phones and laptops.</description>
     <language>en</language>
     <item>
+      <title>Mobile GPU Tuning Flips CUDA Intuition: Splitting Winograd Dispatches to Pin L2</title>
+      <link>https://keanji-x.github.io/bellbird/blog/mobile-gpu-flips-cuda-intuition/</link>
+      <guid isPermaLink="true">https://keanji-x.github.io/bellbird/blog/mobile-gpu-flips-cuda-intuition/</guid>
+      <pubDate>Thu, 31 Dec 2026 01:45:00 GMT</pubDate>
+      <description>Why merging launches, Winograd-everywhere, and separate scratch buffers backfired on Xiaomi 15’s Adreno 830—and how splitting Winograd dispatches, halo tiling, and static arena aliasing cut decoder latency to 2.37 s and planned scratch memory to 378 MiB.</description>
+    </item>
+    <item>
       <title>Quantizing ACE Music v1 Flash on Apple Silicon</title>
       <link>https://keanji-x.github.io/bellbird/blog/quantizing-ace-music-apple-silicon/</link>
       <guid isPermaLink="true">https://keanji-x.github.io/bellbird/blog/quantizing-ace-music-apple-silicon/</guid>
