@@ -264,6 +264,61 @@ def check_export_receipt(in_dir: Path, jobs: Sequence[CompileJob], model_fp: str
     return receipt
 
 
+_VALID_OPT_MODES: Tuple[str, ...] = ("1", "2", "3")
+
+
+def _validate_opt_mode(requested_opt_mode: str) -> str:
+    if not isinstance(requested_opt_mode, str) or requested_opt_mode not in _VALID_OPT_MODES:
+        raise ValueError(
+            f"opt_mode must be a string in {_VALID_OPT_MODES}, got {requested_opt_mode!r}"
+        )
+    return requested_opt_mode
+
+
+def _effective_opt_mode_validated(
+    job: CompileJob,
+    target: HexagonTarget,
+    validated_mode: str,
+) -> str:
+    if target.name == "v85" and job.subgraph == "dspark_draft" and validated_mode == "3":
+        return "2"
+    return validated_mode
+
+
+def resolve_effective_opt_mode(
+    job: CompileJob,
+    target: HexagonTarget,
+    requested_opt_mode: str,
+) -> str:
+    """Resolve effective QNN HTP optimization mode for a compile job.
+
+    On Hexagon v85 (SM8950, QAIRT 2.53.0), compiling `dspark_draft` with
+    `htp_graph_finalization_optimization_mode=3` produces a context binary
+    rejected on-device by `libQnnHtpV85Skel.so` (QnnDsp error 5005 -> ORT
+    1002). Use mode `"2"` instead; lower modes (`"1"`, `"2"`), other targets,
+    and all other subgraphs keep the requested mode.
+    """
+    return _effective_opt_mode_validated(job, target, _validate_opt_mode(requested_opt_mode))
+
+
+def resolve_batch_opt_modes(
+    jobs: Sequence[CompileJob],
+    target: HexagonTarget,
+    requested_opt_mode: str,
+) -> Tuple[List[str], str, Dict[str, str]]:
+    """Resolve per-job effective opt_modes, bundle default opt_mode, and overrides."""
+    mode = _validate_opt_mode(requested_opt_mode)
+    job_opt_modes = [_effective_opt_mode_validated(job, target, mode) for job in jobs]
+    unique_modes = set(job_opt_modes)
+    bundle_opt_mode = next(iter(unique_modes)) if len(unique_modes) == 1 else mode
+    overrides = {
+        job.subgraph: effective
+        for job, effective in zip(jobs, job_opt_modes, strict=True)
+        if effective != bundle_opt_mode
+    }
+    return job_opt_modes, bundle_opt_mode, overrides
+
+
 def resolve_vtcm_mb(target: HexagonTarget, vtcm_mb: Optional[int] = None) -> int:
     """Resolve and validate effective QNN HTP VTCM size in MB (0 omits `vtcm_mb` option)."""
     resolved = target.vtcm_mb if vtcm_mb is None else vtcm_mb
@@ -371,6 +426,9 @@ def execute_jobs(
     _derive_b4 = derive_lm_b4_fn or derive_lm_b4
 
     resolved_vtcm_mb = resolve_vtcm_mb(target, vtcm_mb)
+    job_opt_modes, bundle_opt_mode, opt_mode_overrides = resolve_batch_opt_modes(
+        jobs, target, opt_mode
+    )
     validate_inputs_and_dirs(in_dir, out_dir, jobs)
     validate_pf16_inputs(jobs)
     export = None
@@ -391,7 +449,7 @@ def execute_jobs(
 
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    for job in jobs:
+    for job, job_opt_mode in zip(jobs, job_opt_modes, strict=True):
         t0 = time.time()
 
         if job.kind in ("lm_weight_shared", "full_npu_b4"):
@@ -399,7 +457,7 @@ def execute_jobs(
             qnn_opts = {
                 "backend_type": "htp",
                 "soc_model": target.soc_model,
-                "htp_graph_finalization_optimization_mode": opt_mode,
+                "htp_graph_finalization_optimization_mode": job_opt_mode,
                 "enable_htp_fp16_precision": "1",
                 "enable_htp_weight_sharing": "1",
             }
@@ -445,7 +503,7 @@ def execute_jobs(
             qnn_opts = {
                 "backend_type": "htp",
                 "soc_model": target.soc_model,
-                "htp_graph_finalization_optimization_mode": opt_mode,
+                "htp_graph_finalization_optimization_mode": job_opt_mode,
                 "enable_htp_fp16_precision": "1",
             }
             if resolved_vtcm_mb > 0:
@@ -481,7 +539,7 @@ def execute_jobs(
         rss_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
         print(
             f"[{job.subgraph} {target.name} {job.kind}] compiled in {time.time() - t0:.1f}s "
-            f"| peak_rss={rss_mib:.1f} MiB",
+            f"| opt_mode={job_opt_mode} | peak_rss={rss_mib:.1f} MiB",
             flush=True,
         )
 
@@ -506,9 +564,10 @@ def execute_jobs(
             target=target,
             jobs=jobs,
             model_fp=model_fp,
-            opt_mode=opt_mode,
+            opt_mode=bundle_opt_mode,
             max_ir_version=ir_version,
             qnn_sdk_version=expected_qnn_sdk_version,
+            opt_mode_overrides=opt_mode_overrides or None,
             _verified=verified,
         )
         bundle_path = out_dir / "accel_bundle_manifest.json"

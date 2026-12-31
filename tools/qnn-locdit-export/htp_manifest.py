@@ -751,6 +751,7 @@ def build_accel_bundle_manifest(
     max_ir_version: int = ANDROID_COMPAT_IR_VERSION,
     qnn_sdk_version: Optional[str] = None,
     *,
+    opt_mode_overrides: Optional[Dict[str, str]] = None,
     _verified: Optional[VerifiedBundleArtifacts] = None,
 ) -> Dict[str, Any]:
     """Build runtime-verified `accel_bundle_manifest.json` from REAL graph metadata.
@@ -772,6 +773,14 @@ def build_accel_bundle_manifest(
         "fp16_precision": True,
         "onnx_ir_version": verified.onnx_ir_version,
     }
+    if opt_mode_overrides:
+        effective_overrides = {
+            str(sg): str(mode)
+            for sg, mode in sorted(opt_mode_overrides.items())
+            if str(mode) != str(opt_mode)
+        }
+        if effective_overrides:
+            compile_options["opt_mode_overrides"] = effective_overrides
     if len(verified.lm_max_seqs) == 1:
         compile_options["lm_max_seq"] = int(verified.lm_max_seqs[0])
     return {

@@ -66,8 +66,6 @@ def test_resolve_ort_htp_arch_version_gate(
 
 
 def test_execute_jobs_omits_htp_arch_for_v85_on_ort_qnn_290(tmp_path: Path, monkeypatch) -> None:
-    from types import SimpleNamespace
-
     in_dir = tmp_path / "in"
     out_dir = tmp_path / "out"
     in_dir.mkdir()
@@ -102,18 +100,7 @@ def test_execute_jobs_omits_htp_arch_for_v85_on_ort_qnn_290(tmp_path: Path, monk
             _make_lm_epctx_onnx(shared, 512, ep_sdk_version="v2.53.0.260801", metadata=meta)
         )
 
-    ort = SimpleNamespace(
-        __version__="test",
-        SessionOptions=Options,
-        InferenceSession=session,
-        register_execution_provider_library=lambda *_: None,
-        get_ep_devices=lambda: [SimpleNamespace(ep_name="QNNExecutionProvider")],
-    )
-    monkeypatch.setitem(sys.modules, "onnxruntime", ort)
-    monkeypatch.setitem(sys.modules, "onnxruntime_qnn", SimpleNamespace(__file__=__file__))
-    monkeypatch.setattr(cho, "_detect_qnn_versions", lambda: ("2.9.0", "2.53.0"))
-    monkeypatch.setattr(cho, "cap_ir_version", lambda *_: False)
-    monkeypatch.setattr(cho, "stamp_onnx_metadata", lambda *_: None)
+    _install_fake_ort(monkeypatch, Options, session)
 
     cho.execute_jobs(jobs, target, in_dir, out_dir, opt_mode="3", intra_threads=1, ir_version=10)
     assert len(seen_opts) == 2
@@ -1656,8 +1643,6 @@ def test_cli_vtcm_mb_override_and_validation(tmp_path: Path, monkeypatch: pytest
 def test_execute_jobs_standalone_uses_external_ctx_bin_and_cleans_stale(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from types import SimpleNamespace
-
     in_dir = tmp_path / "in"
     out_dir = tmp_path / "out"
     in_dir.mkdir()
@@ -1707,18 +1692,7 @@ def test_execute_jobs_standalone_uses_external_ctx_bin_and_cleans_stale(
         if emit_bin:
             (ctx_path.parent / bin_name).write_bytes(b"EXT_BIN_PAYLOAD")
 
-    ort = SimpleNamespace(
-        __version__="test",
-        SessionOptions=Options,
-        InferenceSession=session,
-        register_execution_provider_library=lambda *_: None,
-        get_ep_devices=lambda: [SimpleNamespace(ep_name="QNNExecutionProvider")],
-    )
-    monkeypatch.setitem(sys.modules, "onnxruntime", ort)
-    monkeypatch.setitem(sys.modules, "onnxruntime_qnn", SimpleNamespace(__file__=__file__))
-    monkeypatch.setattr(cho, "_detect_qnn_versions", lambda: ("2.9.0", "2.53.0"))
-    monkeypatch.setattr(cho, "cap_ir_version", lambda *_: False)
-    monkeypatch.setattr(cho, "stamp_onnx_metadata", lambda *_: None)
+    _install_fake_ort(monkeypatch, Options, session)
 
     # 1. Missing external `.ctx_qnn.bin` in staging dir fails closed even though a stale
     #    file exists in `out_dir`, leaving `out_dir` untouched.
@@ -1787,3 +1761,259 @@ def test_execute_jobs_standalone_uses_external_ctx_bin_and_cleans_stale(
     (in_dir / "a.ctx_b.onnx").write_bytes(b"ab")
     with pytest.raises(ValueError, match="Overlapping external context prefix"):
         cho.plan_compile_jobs(in_dir, out_dir, target, ["a", "a.ctx_b"])
+
+
+@pytest.mark.parametrize(
+    ("arch", "subgraph", "requested", "expected"),
+    [
+        ("v85", "dspark_draft", "3", "2"),
+        ("v85", "dspark_draft", "2", "2"),
+        ("v85", "dspark_draft", "1", "1"),
+        ("v79", "dspark_draft", "3", "3"),
+        ("v81", "dspark_draft", "3", "3"),
+        ("v85", "dspark_append", "3", "3"),
+        ("v85", "lyrics0", "3", "3"),
+        ("v85", "ming.dec0", "3", "3"),
+    ],
+)
+def test_resolve_effective_opt_mode(
+    tmp_path: Path, arch: str, subgraph: str, requested: str, expected: str
+) -> None:
+    target = cho.HEXAGON_TARGETS[arch]
+    job = cho.CompileJob(
+        subgraph=subgraph,
+        kind="standalone",
+        is_lm=False,
+        inputs=(tmp_path / f"{subgraph}.onnx",),
+        outputs=(tmp_path / f"{subgraph}.ctx.onnx",),
+    )
+    assert cho.resolve_effective_opt_mode(job, target, requested) == expected
+
+
+@pytest.mark.parametrize("bad_mode", ["0", "4", "", "auto", 2, 3, None])
+def test_resolve_effective_opt_mode_rejects_invalid(tmp_path: Path, bad_mode: object) -> None:
+    target = cho.HEXAGON_TARGETS["v85"]
+    job = cho.CompileJob(
+        subgraph="dspark_draft",
+        kind="standalone",
+        is_lm=False,
+        inputs=(tmp_path / "dspark_draft.onnx",),
+        outputs=(tmp_path / "dspark_draft.ctx.onnx",),
+    )
+    with pytest.raises(ValueError, match="opt_mode"):
+        cho.resolve_effective_opt_mode(job, target, bad_mode)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="opt_mode"):
+        cho.resolve_batch_opt_modes([job], target, bad_mode)  # type: ignore[arg-type]
+
+
+def _install_fake_ort(
+    monkeypatch: pytest.MonkeyPatch,
+    session_options_cls: type,
+    inference_session_fn: object,
+) -> None:
+    from types import SimpleNamespace
+
+    ort = SimpleNamespace(
+        __version__="test",
+        SessionOptions=session_options_cls,
+        InferenceSession=inference_session_fn,
+        register_execution_provider_library=lambda *_: None,
+        get_ep_devices=lambda: [SimpleNamespace(ep_name="QNNExecutionProvider")],
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", ort)
+    monkeypatch.setitem(sys.modules, "onnxruntime_qnn", SimpleNamespace(__file__=__file__))
+    monkeypatch.setattr(cho, "_detect_qnn_versions", lambda: ("2.9.0", "2.53.0"))
+    monkeypatch.setattr(cho, "cap_ir_version", lambda *_: False)
+    monkeypatch.setattr(cho, "stamp_onnx_metadata", lambda *_: None)
+
+
+def _install_fake_ort_qnn_opt_recorder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[str, str]]:
+    seen_opts: list[tuple[str, str]] = []
+
+    class Options(dict):
+        add_session_config_entry = dict.__setitem__
+
+        def add_provider_for_devices(self, devices, opts):
+            self["_provider_opts"] = dict(opts)
+
+    def session(path, sess_options):
+        ctx_path = Path(sess_options["ep.context_file_path"])
+        sg_name = ctx_path.name.removesuffix(".ctx.onnx")
+        seen_opts.append(
+            (sg_name, sess_options["_provider_opts"]["htp_graph_finalization_optimization_mode"])
+        )
+        bin_name = f"{sg_name}.ctx_qnn.bin"
+        (ctx_path.parent / bin_name).write_bytes(b"BIN")
+        ctx_path.write_bytes(
+            _make_epctx_onnx(0, bin_name, ir_version=10, ep_sdk_version="v2.53.0.260801")
+        )
+
+    _install_fake_ort(monkeypatch, Options, session)
+    return seen_opts
+
+
+@pytest.mark.parametrize(
+    ("arch", "subgraph", "expected_opt_mode"),
+    [
+        ("v85", "dspark_draft", "2"),
+        ("v79", "dspark_draft", "3"),
+        ("v85", "lyrics0", "3"),
+    ],
+)
+def test_execute_jobs_applies_effective_opt_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    arch: str,
+    subgraph: str,
+    expected_opt_mode: str,
+) -> None:
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    (in_dir / f"{subgraph}.onnx").write_bytes(b"src")
+    target = cho.HEXAGON_TARGETS[arch]
+    jobs = cho.plan_compile_jobs(in_dir, out_dir, target, [subgraph])
+    seen_opts = _install_fake_ort_qnn_opt_recorder(monkeypatch)
+    fp = "0123456789abcdef0123456789abcdef"
+
+    cho.execute_jobs(
+        jobs,
+        target,
+        in_dir,
+        out_dir,
+        opt_mode="3",
+        intra_threads=1,
+        ir_version=10,
+        model_fp=fp,
+    )
+    assert seen_opts == [(subgraph, expected_opt_mode)]
+    bundle = json.loads((out_dir / "accel_bundle_manifest.json").read_text(encoding="utf-8"))
+    assert bundle["compile_options"]["opt_mode"] == expected_opt_mode
+    assert "opt_mode_overrides" not in bundle["compile_options"]
+
+
+def test_execute_jobs_mixed_batch_records_opt_mode_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    for sg in ("dspark_draft", "lyrics0"):
+        (in_dir / f"{sg}.onnx").write_bytes(b"src")
+    target = cho.HEXAGON_TARGETS["v85"]
+    jobs = cho.plan_compile_jobs(in_dir, out_dir, target, ["dspark_draft", "lyrics0"])
+    seen_opts = _install_fake_ort_qnn_opt_recorder(monkeypatch)
+    fp = "0123456789abcdef0123456789abcdef"
+
+    cho.execute_jobs(
+        jobs,
+        target,
+        in_dir,
+        out_dir,
+        opt_mode="3",
+        intra_threads=1,
+        ir_version=10,
+        model_fp=fp,
+    )
+    assert seen_opts == [("dspark_draft", "2"), ("lyrics0", "3")]
+    bundle = json.loads((out_dir / "accel_bundle_manifest.json").read_text(encoding="utf-8"))
+    assert bundle["compile_options"]["opt_mode"] == "3"
+    assert bundle["compile_options"]["opt_mode_overrides"] == {"dspark_draft": "2"}
+
+
+@pytest.mark.parametrize(
+    ("subgraphs", "expected_opt_mode", "expected_overrides"),
+    [
+        (["dspark_draft"], "2", None),
+        (["dspark_draft", "lyrics0"], "3", {"dspark_draft": "2"}),
+    ],
+)
+def test_emit_bundle_manifest_only_records_effective_opt_mode(
+    tmp_path: Path,
+    subgraphs: list[str],
+    expected_opt_mode: str,
+    expected_overrides: dict[str, str] | None,
+) -> None:
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    for sg in subgraphs:
+        bin_name = f"{sg}.ctx_qnn.bin"
+        (out_dir / bin_name).write_bytes(b"BIN")
+        (out_dir / f"{sg}.ctx.onnx").write_bytes(
+            _make_epctx_onnx(0, bin_name, ir_version=10, ep_sdk_version="v2.53.0.260801")
+        )
+    fp = "0123456789abcdef0123456789abcdef"
+    assert cho.main([
+        "--emit-bundle-manifest-only",
+        "--arch",
+        "v85",
+        "--out-dir",
+        str(out_dir),
+        "--model-fp",
+        fp,
+        "--opt-mode",
+        "3",
+        "--subgraphs",
+        *subgraphs,
+    ]) == 0
+    bundle = json.loads((out_dir / "accel_bundle_manifest.json").read_text(encoding="utf-8"))
+    assert bundle["compile_options"]["opt_mode"] == expected_opt_mode
+    assert bundle["compile_options"].get("opt_mode_overrides") == expected_overrides
+
+
+def test_ace_compile_htp_records_effective_opt_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from types import SimpleNamespace
+
+    ep_model = SimpleNamespace(
+        graph=SimpleNamespace(
+            node=[SimpleNamespace(op_type="EPContext")],
+            input=[],
+            output=[],
+        )
+    )
+    fake_onnx = SimpleNamespace(
+        ModelProto=object,
+        load=lambda *_a, **_kw: ep_model,
+    )
+    if "onnx" not in sys.modules:
+        try:
+            import onnx  # noqa: F401
+        except ImportError:
+            monkeypatch.setitem(sys.modules, "onnx", fake_onnx)
+
+    ace_npu_dir = str(Path(__file__).resolve().parents[1] / "ace-flash" / "npu")
+    if ace_npu_dir not in sys.path:
+        sys.path.insert(0, ace_npu_dir)
+    import compile_htp as ace_compile
+
+    monkeypatch.setattr(ace_compile.onnx, "load", lambda *_a, **_kw: ep_model)
+
+    src = tmp_path / "dspark_draft.onnx"
+    src.write_bytes(b"src")
+    out_dir = tmp_path / "out_v85_dspark"
+
+    recorded_opt_modes: list[str] = []
+
+    def fake_execute_jobs(jobs, target, in_dir, dst, *, opt_mode, **_kwargs):
+        recorded_opt_modes.append(opt_mode)
+        assert opt_mode == cho.resolve_effective_opt_mode(jobs[0], target, "3")
+        (dst / "dspark_draft.ctx.onnx").write_bytes(b"ctx")
+
+    monkeypatch.setattr(cho, "execute_jobs", fake_execute_jobs)
+    monkeypatch.setattr(ace_compile, "version", lambda _pkg: "2.9.0")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["compile_htp.py", str(src), str(out_dir), "--target", "v85", "--opt-mode", "3"],
+    )
+    ace_compile.main()
+
+    stdout = capsys.readouterr().out
+    audit = json.loads((out_dir / "audit.json").read_text(encoding="utf-8"))
+    assert recorded_opt_modes == ["2"]
+    assert "opt_mode=2" in stdout
+    assert audit["opt_mode"] == "2"

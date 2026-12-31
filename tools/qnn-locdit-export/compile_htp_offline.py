@@ -83,6 +83,8 @@ from htp_runner import (
     plan_compile_jobs,
     plan_full_npu_b4,
     plan_migration_jobs,
+    resolve_batch_opt_modes,
+    resolve_effective_opt_mode,
     resolve_vtcm_mb,
     validate_inputs_and_dirs,
     validate_pf16_inputs,
@@ -254,14 +256,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
 
     if args.emit_bundle_manifest_only:
+        _, bundle_opt_mode, opt_mode_overrides = resolve_batch_opt_modes(
+            jobs, target, args.opt_mode
+        )
         bundle = build_accel_bundle_manifest(
             out_dir=args.out_dir,
             target=target,
             jobs=jobs,
             model_fp=model_fp,
-            opt_mode=args.opt_mode,
+            opt_mode=bundle_opt_mode,
             max_ir_version=args.ir_version,
             qnn_sdk_version=args.qnn_sdk_version,
+            opt_mode_overrides=opt_mode_overrides or None,
         )
         bundle_path = args.out_dir / "accel_bundle_manifest.json"
         _atomic_write_json(bundle_path, bundle)
@@ -328,6 +334,8 @@ __all__ = [
     "plan_full_npu_b4",
     "plan_migration_jobs",
     "read_onnx_metadata_props",
+    "resolve_batch_opt_modes",
+    "resolve_effective_opt_mode",
     "resolve_ort_htp_arch",
     "resolve_target",
     "resolve_vtcm_mb",
