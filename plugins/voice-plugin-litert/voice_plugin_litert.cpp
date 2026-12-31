@@ -458,18 +458,18 @@ int32_t create_env_model_and_compile(
     env_opts.push_back(make_int_option(
         kLiteRtEnvOptionTagAutoRegisterAccelerators,
         static_cast<int64_t>(auto_reg_mask)));
-    const bool is_reload = (out_cache_mutated == nullptr);
-    const bool has_verified_cache = (ctx.verified_cache.leaf_fd.fd >= 0);
-    const bool cache_identity_ok =
-        has_verified_cache &&
-        voice_litert::verify_litert_compile_cache_dir_identity(
-            ctx.cache_dir, ctx.cache_key_tag, ctx.subgraph_id, ctx.verified_cache);
-    if (is_reload && has_verified_cache && !cache_identity_ok) {
+    bool use_cache = false;
+    if (!voice_litert::prepare_verified_compile_cache_use(
+            ctx.cache_dir,
+            ctx.cache_key_tag,
+            ctx.subgraph_id,
+            ctx.verified_cache,
+            &use_cache)) {
         return h->fail(
             VOICE_ACCEL_ERR_IO,
-            "open_v3: compile cache directory replaced before reload");
+            "open_v3: compile cache directory identity changed before environment creation");
     }
-    if (cache_identity_ok) {
+    if (use_cache) {
         env_opts.push_back(make_str_option(
             kLiteRtEnvOptionTagCompilerCacheDir, ctx.verified_cache.path.c_str()));
     }
@@ -595,7 +595,7 @@ int32_t create_env_model_and_compile(
     {
         std::lock_guard<std::mutex> compile_lock(g_compile_mutex);
         rc = voice_litert::run_locked_compile_with_cache_guard(
-            cache_identity_ok,
+            use_cache,
             ctx.kind == voice_litert::TargetKind::Npu ||
                 ctx.kind == voice_litert::TargetKind::Gpu,
             [&]() {

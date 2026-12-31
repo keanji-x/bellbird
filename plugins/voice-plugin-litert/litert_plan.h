@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cmath>
@@ -1718,6 +1719,14 @@ struct CompileCacheEntry {
 
 using CompileCacheSnapshot = std::vector<CompileCacheEntry>;
 
+struct DirIdentity {
+    uint64_t dev = 0u;
+    uint64_t ino = 0u;
+    bool operator==(const DirIdentity& other) const noexcept {
+        return dev == other.dev && ino == other.ino;
+    }
+};
+
 namespace detail {
 
 inline int open_retry_eintr(const char* path, int flags) noexcept {
@@ -1851,13 +1860,91 @@ inline bool snapshot_compile_cache_dir_walk(
     return true;
 }
 
+inline bool walk_compile_cache_dir_chain(
+    const std::string&          cache_dir,
+    const std::string&          litert_version_tag,
+    const std::string&          subgraph_id,
+    bool                        create_missing,
+    ScopedFd*                   out_leaf_fd,
+    std::array<DirIdentity, 4>* out_chain
+) {
+    if (out_leaf_fd == nullptr || out_chain == nullptr) {
+        return false;
+    }
+    *out_leaf_fd = ScopedFd(-1);
+    *out_chain = std::array<DirIdentity, 4>{};
+
+    const std::string ver_tag = sanitize_version_tag(litert_version_tag);
+    std::string app_cache_dir;
+    std::string gen_name;
+    if (ver_tag.empty() || !is_safe_subgraph_id(subgraph_id) ||
+        !resolve_app_cache_root_and_gen_from_cache_dir(cache_dir, &app_cache_dir, &gen_name)) {
+        return false;
+    }
+
+    constexpr int kDirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    auto record_dir_id = [](int fd, DirIdentity* dst) noexcept -> bool {
+        struct stat st {};
+        if (::fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            return false;
+        }
+        dst->dev = static_cast<uint64_t>(st.st_dev);
+        dst->ino = static_cast<uint64_t>(st.st_ino);
+        return true;
+    };
+
+    std::array<DirIdentity, 4> chain{};
+    ScopedFd app_cache_fd(open_retry_eintr(app_cache_dir.c_str(), kDirFlags));
+    if (app_cache_fd.fd < 0 || !record_dir_id(app_cache_fd.fd, &chain[0])) {
+        return false;
+    }
+
+    const std::string gen_leaf = ver_tag + "_" + gen_name;
+    const std::array<const char*, 3> hops = {
+        "litert_compile_cache",
+        gen_leaf.c_str(),
+        subgraph_id.c_str(),
+    };
+    ScopedFd parent_fd(-1);
+    ScopedFd cur_fd(std::move(app_cache_fd));
+    for (size_t i = 0u; i < hops.size(); ++i) {
+        ScopedFd next_fd = create_missing
+            ? open_or_create_subdir_nofollow(cur_fd.fd, hops[i])
+            : ScopedFd(openat_retry_eintr(cur_fd.fd, hops[i], kDirFlags));
+        if (next_fd.fd < 0 || !record_dir_id(next_fd.fd, &chain[i + 1u])) {
+            return false;
+        }
+        parent_fd = std::move(cur_fd);
+        cur_fd = std::move(next_fd);
+    }
+
+    if (create_missing) {
+        struct stat entry_st {};
+        if (fstatat_retry_eintr(
+                parent_fd.fd, subgraph_id.c_str(), &entry_st, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISDIR(entry_st.st_mode) ||
+            static_cast<uint64_t>(entry_st.st_dev) != chain[3].dev ||
+            static_cast<uint64_t>(entry_st.st_ino) != chain[3].ino) {
+            return false;
+        }
+        // Check write/search permission on the pinned `leaf_fd` inode directly (no path
+        // re-lookup, no `AT_SYMLINK_NOFOLLOW` EINVAL portability hazard).
+        if (faccessat_retry_eintr(cur_fd.fd, ".", W_OK | X_OK, 0) != 0) {
+            return false;
+        }
+    }
+
+    *out_leaf_fd = std::move(cur_fd);
+    *out_chain = chain;
+    return true;
+}
+
 }  // namespace detail
 
 struct VerifiedCompileCacheDir {
-    ScopedFd    leaf_fd{-1};
-    std::string path;
-    uint64_t    dev = 0u;
-    uint64_t    ino = 0u;
+    ScopedFd                   leaf_fd{-1};
+    std::string                path;
+    std::array<DirIdentity, 4> chain{};  // [app_cache_dir, litert_compile_cache, <ver>_<gen>, <subgraph_id>]
 };
 
 inline bool snapshot_compile_cache_dir_fd(
@@ -1926,8 +2013,8 @@ inline bool compile_cache_snapshot_mutated(
 
 // Create and verify `<app_cache_dir>/litert_compile_cache/<ver_tag>_<gen_name>/<subgraph_id>`
 // strictly via dirfd-chained `mkdirat`/`openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
-// Keeps `leaf_fd` open and records `(path, dev, ino)` in `*out` so callers can snapshot via
-// `leaf_fd` and re-verify path identity without TOCTOU path re-resolution.
+// Keeps `leaf_fd` open and pins the full 4-level `(dev, ino)` directory chain in `*out` so
+// callers can snapshot via `leaf_fd` and re-verify full path identity without TOCTOU re-lookup.
 inline bool ensure_litert_compile_cache_dir(
     const std::string&       cache_dir,
     const std::string&       litert_version_tag,
@@ -1938,54 +2025,13 @@ inline bool ensure_litert_compile_cache_dir(
         return false;
     }
     *out = VerifiedCompileCacheDir{};
-    const std::string ver_tag = sanitize_version_tag(litert_version_tag);
-    std::string app_cache_dir;
-    std::string gen_name;
-    if (ver_tag.empty() || !is_safe_subgraph_id(subgraph_id) ||
-        !resolve_app_cache_root_and_gen_from_cache_dir(cache_dir, &app_cache_dir, &gen_name)) {
+    ScopedFd leaf_fd(-1);
+    std::array<DirIdentity, 4> chain{};
+    if (!detail::walk_compile_cache_dir_chain(
+            cache_dir, litert_version_tag, subgraph_id, /*create_missing=*/true,
+            &leaf_fd, &chain)) {
         return false;
     }
-
-    constexpr int kRootDirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
-    ScopedFd app_cache_fd(detail::open_retry_eintr(app_cache_dir.c_str(), kRootDirFlags));
-    if (app_cache_fd.fd < 0) {
-        return false;
-    }
-    ScopedFd compile_root_fd(
-        detail::open_or_create_subdir_nofollow(app_cache_fd.fd, "litert_compile_cache"));
-    if (compile_root_fd.fd < 0) {
-        return false;
-    }
-    const std::string gen_leaf = ver_tag + "_" + gen_name;
-    ScopedFd gen_fd(
-        detail::open_or_create_subdir_nofollow(compile_root_fd.fd, gen_leaf.c_str()));
-    if (gen_fd.fd < 0) {
-        return false;
-    }
-    ScopedFd leaf_fd(
-        detail::open_or_create_subdir_nofollow(gen_fd.fd, subgraph_id.c_str()));
-    if (leaf_fd.fd < 0) {
-        return false;
-    }
-
-    struct stat leaf_st {};
-    if (::fstat(leaf_fd.fd, &leaf_st) != 0 || !S_ISDIR(leaf_st.st_mode)) {
-        return false;
-    }
-    struct stat entry_st {};
-    if (detail::fstatat_retry_eintr(
-            gen_fd.fd, subgraph_id.c_str(), &entry_st, AT_SYMLINK_NOFOLLOW) != 0 ||
-        !S_ISDIR(entry_st.st_mode) ||
-        entry_st.st_dev != leaf_st.st_dev ||
-        entry_st.st_ino != leaf_st.st_ino) {
-        return false;
-    }
-    // Check write/search permission on the pinned `leaf_fd` inode directly (no path re-lookup,
-    // no `AT_SYMLINK_NOFOLLOW` EINVAL portability hazard).
-    if (detail::faccessat_retry_eintr(leaf_fd.fd, ".", W_OK | X_OK, 0) != 0) {
-        return false;
-    }
-
     const std::string resolved = resolve_litert_compile_cache_dir(
         cache_dir, litert_version_tag, subgraph_id);
     if (resolved.empty()) {
@@ -1993,13 +2039,12 @@ inline bool ensure_litert_compile_cache_dir(
     }
     out->leaf_fd = std::move(leaf_fd);
     out->path = resolved;
-    out->dev = static_cast<uint64_t>(leaf_st.st_dev);
-    out->ino = static_cast<uint64_t>(leaf_st.st_ino);
+    out->chain = chain;
     return true;
 }
 
-// Re-verify (read-only, no `mkdirat`) that the full `O_NOFOLLOW` dirfd chain still resolves
-// to the exact directory inode pinned in `expected`.
+// Re-verify (read-only, no `mkdirat`) that all 4 hops of the `O_NOFOLLOW` dirfd chain still
+// resolve to the exact `(dev, ino)` identities pinned in `expected`.
 inline bool verify_litert_compile_cache_dir_identity(
     const std::string&             cache_dir,
     const std::string&             litert_version_tag,
@@ -2009,41 +2054,40 @@ inline bool verify_litert_compile_cache_dir_identity(
     if (expected.leaf_fd.fd < 0) {
         return false;
     }
-    const std::string ver_tag = sanitize_version_tag(litert_version_tag);
-    std::string app_cache_dir;
-    std::string gen_name;
-    if (ver_tag.empty() || !is_safe_subgraph_id(subgraph_id) ||
-        !resolve_app_cache_root_and_gen_from_cache_dir(cache_dir, &app_cache_dir, &gen_name)) {
+    ScopedFd leaf_fd(-1);
+    std::array<DirIdentity, 4> chain{};
+    if (!detail::walk_compile_cache_dir_chain(
+            cache_dir, litert_version_tag, subgraph_id, /*create_missing=*/false,
+            &leaf_fd, &chain)) {
         return false;
     }
+    return chain == expected.chain;
+}
 
-    constexpr int kRootDirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
-    ScopedFd app_cache_fd(detail::open_retry_eintr(app_cache_dir.c_str(), kRootDirFlags));
-    if (app_cache_fd.fd < 0) {
+// Shared pre-env gate used by both pass 1 and pass 2 (reload).
+// Returns `true` with `*out_use_cache = false` when no verified cache directory was pinned
+// (`leaf_fd < 0`). When a verified cache directory is pinned, fails closed (returns `false`)
+// if any hop in the 4-level directory chain no longer matches.
+inline bool prepare_verified_compile_cache_use(
+    const std::string&             cache_dir,
+    const std::string&             litert_version_tag,
+    const std::string&             subgraph_id,
+    const VerifiedCompileCacheDir& verified_cache,
+    bool*                          out_use_cache
+) {
+    if (out_use_cache == nullptr) {
         return false;
     }
-    ScopedFd compile_root_fd(
-        detail::openat_retry_eintr(app_cache_fd.fd, "litert_compile_cache", kRootDirFlags));
-    if (compile_root_fd.fd < 0) {
+    *out_use_cache = false;
+    if (verified_cache.leaf_fd.fd < 0) {
+        return true;
+    }
+    if (!verify_litert_compile_cache_dir_identity(
+            cache_dir, litert_version_tag, subgraph_id, verified_cache)) {
         return false;
     }
-    const std::string gen_leaf = ver_tag + "_" + gen_name;
-    ScopedFd gen_fd(
-        detail::openat_retry_eintr(compile_root_fd.fd, gen_leaf.c_str(), kRootDirFlags));
-    if (gen_fd.fd < 0) {
-        return false;
-    }
-    ScopedFd leaf_fd(
-        detail::openat_retry_eintr(gen_fd.fd, subgraph_id.c_str(), kRootDirFlags));
-    if (leaf_fd.fd < 0) {
-        return false;
-    }
-    struct stat st {};
-    if (::fstat(leaf_fd.fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        return false;
-    }
-    return static_cast<uint64_t>(st.st_dev) == expected.dev &&
-           static_cast<uint64_t>(st.st_ino) == expected.ino;
+    *out_use_cache = true;
+    return true;
 }
 
 // Shared guard run while holding the compile mutex. Re-verifies compile-cache
