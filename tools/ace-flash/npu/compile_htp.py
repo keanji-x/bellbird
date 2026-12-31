@@ -103,14 +103,6 @@ def main():
     target = resolve_target(args.target, ort_qnn_version)
     resolved_vtcm_mb = htp.resolve_vtcm_mb(target, args.vtcm_mb)
     dst = args.output.resolve()
-    dst.mkdir(parents=True, exist_ok=False)
-    print(
-        f"Target {target.name} ({target.example_socs}), "
-        f"soc_model={target.soc_model}, htp_arch={target.htp_arch}, "
-        f"vtcm_mb={resolved_vtcm_mb}, opt_mode={args.opt_mode}",
-        flush=True,
-    )
-
     pairs: List[Tuple[str, Path]] = []
     if args.pair_pf16 is not None:
         pairs.append(("pf16", args.pair_pf16.resolve(strict=True)))
@@ -121,9 +113,18 @@ def main():
         pairs.append((tag.strip(), Path(raw_path).resolve(strict=True)))
 
     jobs = plan_ace_compile_jobs(graph, dst, target, pairs)
+    effective_opt_mode = htp.resolve_effective_opt_mode(jobs[0], target, args.opt_mode)
+    dst.mkdir(parents=True, exist_ok=False)
+    print(
+        f"Target {target.name} ({target.example_socs}), "
+        f"soc_model={target.soc_model}, htp_arch={target.htp_arch}, "
+        f"vtcm_mb={resolved_vtcm_mb}, opt_mode={effective_opt_mode}",
+        flush=True,
+    )
+
     sha = digest(graph)
     htp.execute_jobs(
-        jobs, target, graph.parent, dst, opt_mode=args.opt_mode, intra_threads=2, ir_version=10,
+        jobs, target, graph.parent, dst, opt_mode=effective_opt_mode, intra_threads=2, ir_version=10,
         vtcm_mb=args.vtcm_mb, write_manifest=False,
     )
 
@@ -134,7 +135,7 @@ def main():
         "soc_model": target.soc_model,
         "htp_arch": target.htp_arch,
         "vtcm_mb": resolved_vtcm_mb,
-        "opt_mode": args.opt_mode,
+        "opt_mode": effective_opt_mode,
         "source_sha256": sha,
         "context_sha256": digest(ctx),
         "bytes": sum(

@@ -264,6 +264,32 @@ def check_export_receipt(in_dir: Path, jobs: Sequence[CompileJob], model_fp: str
     return receipt
 
 
+_VALID_OPT_MODES: Tuple[str, ...] = ("1", "2", "3")
+
+
+def resolve_effective_opt_mode(
+    job: CompileJob,
+    target: HexagonTarget,
+    requested_opt_mode: str,
+) -> str:
+    """Resolve effective QNN HTP optimization mode for a compile job.
+
+    On Hexagon v85 (SM8950, QAIRT 2.53.0), compiling `dspark_draft` with
+    `htp_graph_finalization_optimization_mode=3` produces a context binary
+    rejected on-device by `libQnnHtpV85Skel.so` (QnnDsp error 5005 -> ORT
+    1002). Use mode `"2"` instead; lower modes (`"1"`, `"2"`), other targets,
+    and all other subgraphs keep the requested mode.
+    """
+    mode = str(requested_opt_mode)
+    if mode not in _VALID_OPT_MODES:
+        raise ValueError(
+            f"opt_mode must be one of {_VALID_OPT_MODES}, got {requested_opt_mode!r}"
+        )
+    if target.name == "v85" and job.subgraph == "dspark_draft" and mode == "3":
+        return "2"
+    return mode
+
+
 def resolve_vtcm_mb(target: HexagonTarget, vtcm_mb: Optional[int] = None) -> int:
     """Resolve and validate effective QNN HTP VTCM size in MB (0 omits `vtcm_mb` option)."""
     resolved = target.vtcm_mb if vtcm_mb is None else vtcm_mb
@@ -371,6 +397,9 @@ def execute_jobs(
     _derive_b4 = derive_lm_b4_fn or derive_lm_b4
 
     resolved_vtcm_mb = resolve_vtcm_mb(target, vtcm_mb)
+    if str(opt_mode) not in _VALID_OPT_MODES:
+        raise ValueError(f"opt_mode must be one of {_VALID_OPT_MODES}, got {opt_mode!r}")
+    job_opt_modes = [resolve_effective_opt_mode(job, target, opt_mode) for job in jobs]
     validate_inputs_and_dirs(in_dir, out_dir, jobs)
     validate_pf16_inputs(jobs)
     export = None
@@ -391,7 +420,7 @@ def execute_jobs(
 
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    for job in jobs:
+    for job, job_opt_mode in zip(jobs, job_opt_modes, strict=True):
         t0 = time.time()
 
         if job.kind in ("lm_weight_shared", "full_npu_b4"):
@@ -399,7 +428,7 @@ def execute_jobs(
             qnn_opts = {
                 "backend_type": "htp",
                 "soc_model": target.soc_model,
-                "htp_graph_finalization_optimization_mode": opt_mode,
+                "htp_graph_finalization_optimization_mode": job_opt_mode,
                 "enable_htp_fp16_precision": "1",
                 "enable_htp_weight_sharing": "1",
             }
@@ -445,7 +474,7 @@ def execute_jobs(
             qnn_opts = {
                 "backend_type": "htp",
                 "soc_model": target.soc_model,
-                "htp_graph_finalization_optimization_mode": opt_mode,
+                "htp_graph_finalization_optimization_mode": job_opt_mode,
                 "enable_htp_fp16_precision": "1",
             }
             if resolved_vtcm_mb > 0:
@@ -481,7 +510,7 @@ def execute_jobs(
         rss_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
         print(
             f"[{job.subgraph} {target.name} {job.kind}] compiled in {time.time() - t0:.1f}s "
-            f"| peak_rss={rss_mib:.1f} MiB",
+            f"| opt_mode={job_opt_mode} | peak_rss={rss_mib:.1f} MiB",
             flush=True,
         )
 
@@ -501,12 +530,18 @@ def execute_jobs(
         # `wheel_qnn_sdk_family` is ONLY a coarse wheel-family fallback (e.g. wheel 2.9.0 bundles
         # QNN 2.53.x). Extract the exact `EPContext.ep_sdk_version` from each compiled `.ctx.onnx`,
         # enforcing exact match only if user explicitly passed `--qnn-sdk-version`.
+        unique_opt_modes = set(job_opt_modes)
+        bundle_opt_mode = (
+            next(iter(unique_opt_modes))
+            if len(unique_opt_modes) == 1
+            else str(opt_mode)
+        )
         bundle = build_accel_bundle_manifest(
             out_dir=out_dir,
             target=target,
             jobs=jobs,
             model_fp=model_fp,
-            opt_mode=opt_mode,
+            opt_mode=bundle_opt_mode,
             max_ir_version=ir_version,
             qnn_sdk_version=expected_qnn_sdk_version,
             _verified=verified,
