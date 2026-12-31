@@ -267,6 +267,14 @@ def check_export_receipt(in_dir: Path, jobs: Sequence[CompileJob], model_fp: str
 _VALID_OPT_MODES: Tuple[str, ...] = ("1", "2", "3")
 
 
+def _validate_opt_mode(requested_opt_mode: str) -> str:
+    if not isinstance(requested_opt_mode, str) or requested_opt_mode not in _VALID_OPT_MODES:
+        raise ValueError(
+            f"opt_mode must be a string in {_VALID_OPT_MODES}, got {requested_opt_mode!r}"
+        )
+    return requested_opt_mode
+
+
 def resolve_effective_opt_mode(
     job: CompileJob,
     target: HexagonTarget,
@@ -280,14 +288,28 @@ def resolve_effective_opt_mode(
     1002). Use mode `"2"` instead; lower modes (`"1"`, `"2"`), other targets,
     and all other subgraphs keep the requested mode.
     """
-    mode = str(requested_opt_mode)
-    if mode not in _VALID_OPT_MODES:
-        raise ValueError(
-            f"opt_mode must be one of {_VALID_OPT_MODES}, got {requested_opt_mode!r}"
-        )
+    mode = _validate_opt_mode(requested_opt_mode)
     if target.name == "v85" and job.subgraph == "dspark_draft" and mode == "3":
         return "2"
     return mode
+
+
+def resolve_batch_opt_modes(
+    jobs: Sequence[CompileJob],
+    target: HexagonTarget,
+    requested_opt_mode: str,
+) -> Tuple[List[str], str, Dict[str, str]]:
+    """Resolve per-job effective opt_modes, bundle default opt_mode, and overrides."""
+    mode = _validate_opt_mode(requested_opt_mode)
+    job_opt_modes = [resolve_effective_opt_mode(job, target, mode) for job in jobs]
+    unique_modes = set(job_opt_modes)
+    bundle_opt_mode = next(iter(unique_modes)) if len(unique_modes) == 1 else mode
+    overrides = {
+        job.subgraph: effective
+        for job, effective in zip(jobs, job_opt_modes, strict=True)
+        if effective != bundle_opt_mode
+    }
+    return job_opt_modes, bundle_opt_mode, overrides
 
 
 def resolve_vtcm_mb(target: HexagonTarget, vtcm_mb: Optional[int] = None) -> int:
@@ -397,9 +419,9 @@ def execute_jobs(
     _derive_b4 = derive_lm_b4_fn or derive_lm_b4
 
     resolved_vtcm_mb = resolve_vtcm_mb(target, vtcm_mb)
-    if str(opt_mode) not in _VALID_OPT_MODES:
-        raise ValueError(f"opt_mode must be one of {_VALID_OPT_MODES}, got {opt_mode!r}")
-    job_opt_modes = [resolve_effective_opt_mode(job, target, opt_mode) for job in jobs]
+    job_opt_modes, bundle_opt_mode, opt_mode_overrides = resolve_batch_opt_modes(
+        jobs, target, opt_mode
+    )
     validate_inputs_and_dirs(in_dir, out_dir, jobs)
     validate_pf16_inputs(jobs)
     export = None
@@ -530,17 +552,6 @@ def execute_jobs(
         # `wheel_qnn_sdk_family` is ONLY a coarse wheel-family fallback (e.g. wheel 2.9.0 bundles
         # QNN 2.53.x). Extract the exact `EPContext.ep_sdk_version` from each compiled `.ctx.onnx`,
         # enforcing exact match only if user explicitly passed `--qnn-sdk-version`.
-        unique_opt_modes = set(job_opt_modes)
-        bundle_opt_mode = (
-            next(iter(unique_opt_modes))
-            if len(unique_opt_modes) == 1
-            else str(opt_mode)
-        )
-        opt_mode_overrides = {
-            job.subgraph: mode
-            for job, mode in zip(jobs, job_opt_modes, strict=True)
-            if mode != bundle_opt_mode
-        }
         bundle = build_accel_bundle_manifest(
             out_dir=out_dir,
             target=target,
