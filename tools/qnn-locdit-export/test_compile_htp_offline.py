@@ -66,8 +66,6 @@ def test_resolve_ort_htp_arch_version_gate(
 
 
 def test_execute_jobs_omits_htp_arch_for_v85_on_ort_qnn_290(tmp_path: Path, monkeypatch) -> None:
-    from types import SimpleNamespace
-
     in_dir = tmp_path / "in"
     out_dir = tmp_path / "out"
     in_dir.mkdir()
@@ -102,18 +100,7 @@ def test_execute_jobs_omits_htp_arch_for_v85_on_ort_qnn_290(tmp_path: Path, monk
             _make_lm_epctx_onnx(shared, 512, ep_sdk_version="v2.53.0.260801", metadata=meta)
         )
 
-    ort = SimpleNamespace(
-        __version__="test",
-        SessionOptions=Options,
-        InferenceSession=session,
-        register_execution_provider_library=lambda *_: None,
-        get_ep_devices=lambda: [SimpleNamespace(ep_name="QNNExecutionProvider")],
-    )
-    monkeypatch.setitem(sys.modules, "onnxruntime", ort)
-    monkeypatch.setitem(sys.modules, "onnxruntime_qnn", SimpleNamespace(__file__=__file__))
-    monkeypatch.setattr(cho, "_detect_qnn_versions", lambda: ("2.9.0", "2.53.0"))
-    monkeypatch.setattr(cho, "cap_ir_version", lambda *_: False)
-    monkeypatch.setattr(cho, "stamp_onnx_metadata", lambda *_: None)
+    _install_fake_ort(monkeypatch, Options, session)
 
     cho.execute_jobs(jobs, target, in_dir, out_dir, opt_mode="3", intra_threads=1, ir_version=10)
     assert len(seen_opts) == 2
@@ -1656,8 +1643,6 @@ def test_cli_vtcm_mb_override_and_validation(tmp_path: Path, monkeypatch: pytest
 def test_execute_jobs_standalone_uses_external_ctx_bin_and_cleans_stale(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from types import SimpleNamespace
-
     in_dir = tmp_path / "in"
     out_dir = tmp_path / "out"
     in_dir.mkdir()
