@@ -327,6 +327,7 @@ status = "detect_only"
 # OnePlus Ace 5 Ultra / PLC110 (Android 16): ro.soc.model=MT6991,
 # vendor public libs expose libneuron_adapter_mgvi.so + libneuron_runtime.8.so (NeuroPilot v8)
 # and Mali-G925-Immortalis MC12 with fp16/int8/cooperative_matrix Vulkan compute.
+# REDMI K Pad (tablet variant): ro.soc.model=MT8799, ro.hardware=mt8799, ro.board.platform=mt6991.
 # Experimental LiteRT NPU target is enabled under `compat` pending community real-device
 # Level 1 verification; `soc_ids` / `qnn_soc_model` / `hexagon_arch` remain unset.
 
@@ -334,7 +335,7 @@ status = "detect_only"
 id = "mt6991"
 vendor = "mediatek"
 marketing_name = "Dimensity 9400+"
-model_tokens = ["MT6991"]
+model_tokens = ["MT6991", "MT8799"]
 soc_ids = []
 qnn_soc_model = 0
 backend = "litert"

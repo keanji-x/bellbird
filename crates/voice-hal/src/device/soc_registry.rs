@@ -1166,4 +1166,36 @@ mod tests {
             AccelAuthPolicy::AllowSelfProbe { vendor: "mediatek" }
         );
     }
+
+    #[test]
+    fn mt8799_alias_resolves_to_mt6991_litert_npu() {
+        let res = resolve_soc_identity(&SocSignals {
+            soc_model: Some("MT8799"),
+            hardware: Some("mt8799"),
+            board_platform: Some("mt6991"),
+            ..Default::default()
+        });
+        assert!(matches!(
+            res,
+            SocIdentityResolution::Matched(e)
+                if e.id == "mt6991"
+                    && e.vendor == "mediatek"
+                    && e.backend == "litert"
+                    && e.target_tag == "litert:npu"
+                    && e.hexagon_arch == 0
+                    && e.status == SocSupportStatus::Compat
+        ));
+        assert_eq!(
+            authorize_accel(&res),
+            AccelAuthPolicy::Authoritative {
+                soc_id: "mt6991",
+                backend_id: "litert",
+                target_tag: "litert:npu",
+                hexagon_arch: 0,
+                native_w4a16: false,
+                native_fp16: CapabilitySupport::Unknown,
+                physical_vtcm_mb: 0,
+            }
+        );
+    }
 }

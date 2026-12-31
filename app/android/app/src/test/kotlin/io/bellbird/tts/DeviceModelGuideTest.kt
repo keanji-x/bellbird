@@ -575,6 +575,23 @@ class DeviceModelGuideTest {
         assertEquals("", mt6991WithLitert.unsupportedReason)
         assertEquals(true, mt6991WithLitert.toMap()["litertPluginBundled"])
 
+        // Registered MT8799 alias (REDMI K Pad, board.platform=mt6991) resolves to mt6991 (litert:npu).
+        val mt8799WithLitert = resolveDeviceModelGuideInfo(
+            socModel = "MT8799",
+            hardware = "mt8799",
+            board = "mt6991",
+            boardPlatform = "mt6991",
+            litertPluginBundled = true,
+        )
+        assertEquals("mediatek", mt8799WithLitert.vendor)
+        assertEquals("litert:npu", mt8799WithLitert.targetTag)
+        assertEquals("", mt8799WithLitert.hexagonArch)
+        assertEquals("compat", mt8799WithLitert.supportTier)
+        assertEquals(CHIP_SUPPORT_SUPPORTED, mt8799WithLitert.chipSupportState)
+        assertEquals("", mt8799WithLitert.unsupportedReason)
+        assertEquals("MT8799", mt8799WithLitert.displaySocCode)
+        assertEquals("https://keanji-x.github.io/bellbird/download.html?chip=mt6991", mt8799WithLitert.downloadUrl)
+
         // Unregistered MediaTek & Google Tensor (AllowSelfProbe) with LiteRT plugin bundled -> supported.
         val mt6989 = resolveDeviceModelGuideInfo(
             socModel = "MT6989",
