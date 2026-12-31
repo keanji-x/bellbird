@@ -1707,18 +1707,7 @@ def test_execute_jobs_standalone_uses_external_ctx_bin_and_cleans_stale(
         if emit_bin:
             (ctx_path.parent / bin_name).write_bytes(b"EXT_BIN_PAYLOAD")
 
-    ort = SimpleNamespace(
-        __version__="test",
-        SessionOptions=Options,
-        InferenceSession=session,
-        register_execution_provider_library=lambda *_: None,
-        get_ep_devices=lambda: [SimpleNamespace(ep_name="QNNExecutionProvider")],
-    )
-    monkeypatch.setitem(sys.modules, "onnxruntime", ort)
-    monkeypatch.setitem(sys.modules, "onnxruntime_qnn", SimpleNamespace(__file__=__file__))
-    monkeypatch.setattr(cho, "_detect_qnn_versions", lambda: ("2.9.0", "2.53.0"))
-    monkeypatch.setattr(cho, "cap_ir_version", lambda *_: False)
-    monkeypatch.setattr(cho, "stamp_onnx_metadata", lambda *_: None)
+    _install_fake_ort(monkeypatch, Options, session)
 
     # 1. Missing external `.ctx_qnn.bin` in staging dir fails closed even though a stale
     #    file exists in `out_dir`, leaving `out_dir` untouched.
@@ -1832,11 +1821,30 @@ def test_resolve_effective_opt_mode_rejects_invalid(tmp_path: Path, bad_mode: ob
         cho.resolve_batch_opt_modes([job], target, bad_mode)  # type: ignore[arg-type]
 
 
+def _install_fake_ort(
+    monkeypatch: pytest.MonkeyPatch,
+    session_options_cls: type,
+    inference_session_fn: object,
+) -> None:
+    from types import SimpleNamespace
+
+    ort = SimpleNamespace(
+        __version__="test",
+        SessionOptions=session_options_cls,
+        InferenceSession=inference_session_fn,
+        register_execution_provider_library=lambda *_: None,
+        get_ep_devices=lambda: [SimpleNamespace(ep_name="QNNExecutionProvider")],
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", ort)
+    monkeypatch.setitem(sys.modules, "onnxruntime_qnn", SimpleNamespace(__file__=__file__))
+    monkeypatch.setattr(cho, "_detect_qnn_versions", lambda: ("2.9.0", "2.53.0"))
+    monkeypatch.setattr(cho, "cap_ir_version", lambda *_: False)
+    monkeypatch.setattr(cho, "stamp_onnx_metadata", lambda *_: None)
+
+
 def _install_fake_ort_qnn_opt_recorder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> list[tuple[str, str]]:
-    from types import SimpleNamespace
-
     seen_opts: list[tuple[str, str]] = []
 
     class Options(dict):
@@ -1857,18 +1865,7 @@ def _install_fake_ort_qnn_opt_recorder(
             _make_epctx_onnx(0, bin_name, ir_version=10, ep_sdk_version="v2.53.0.260801")
         )
 
-    ort = SimpleNamespace(
-        __version__="test",
-        SessionOptions=Options,
-        InferenceSession=session,
-        register_execution_provider_library=lambda *_: None,
-        get_ep_devices=lambda: [SimpleNamespace(ep_name="QNNExecutionProvider")],
-    )
-    monkeypatch.setitem(sys.modules, "onnxruntime", ort)
-    monkeypatch.setitem(sys.modules, "onnxruntime_qnn", SimpleNamespace(__file__=__file__))
-    monkeypatch.setattr(cho, "_detect_qnn_versions", lambda: ("2.9.0", "2.53.0"))
-    monkeypatch.setattr(cho, "cap_ir_version", lambda *_: False)
-    monkeypatch.setattr(cho, "stamp_onnx_metadata", lambda *_: None)
+    _install_fake_ort(monkeypatch, Options, session)
     return seen_opts
 
 

@@ -275,6 +275,16 @@ def _validate_opt_mode(requested_opt_mode: str) -> str:
     return requested_opt_mode
 
 
+def _effective_opt_mode_validated(
+    job: CompileJob,
+    target: HexagonTarget,
+    validated_mode: str,
+) -> str:
+    if target.name == "v85" and job.subgraph == "dspark_draft" and validated_mode == "3":
+        return "2"
+    return validated_mode
+
+
 def resolve_effective_opt_mode(
     job: CompileJob,
     target: HexagonTarget,
@@ -288,10 +298,7 @@ def resolve_effective_opt_mode(
     1002). Use mode `"2"` instead; lower modes (`"1"`, `"2"`), other targets,
     and all other subgraphs keep the requested mode.
     """
-    mode = _validate_opt_mode(requested_opt_mode)
-    if target.name == "v85" and job.subgraph == "dspark_draft" and mode == "3":
-        return "2"
-    return mode
+    return _effective_opt_mode_validated(job, target, _validate_opt_mode(requested_opt_mode))
 
 
 def resolve_batch_opt_modes(
@@ -301,7 +308,7 @@ def resolve_batch_opt_modes(
 ) -> Tuple[List[str], str, Dict[str, str]]:
     """Resolve per-job effective opt_modes, bundle default opt_mode, and overrides."""
     mode = _validate_opt_mode(requested_opt_mode)
-    job_opt_modes = [resolve_effective_opt_mode(job, target, mode) for job in jobs]
+    job_opt_modes = [_effective_opt_mode_validated(job, target, mode) for job in jobs]
     unique_modes = set(job_opt_modes)
     bundle_opt_mode = next(iter(unique_modes)) if len(unique_modes) == 1 else mode
     overrides = {
