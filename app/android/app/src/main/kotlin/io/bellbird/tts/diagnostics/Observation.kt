@@ -119,10 +119,15 @@ internal fun verdict(s: StreamFacts, modelFamily: ModelFamily = ModelFamily.UNKN
     if (pcm.hardJumpCount > 0 || pcm.peakAbs == 0 || pcm.clipCount > 0 || pcm.quarters.any {
             it != null && (it.hf ?: 0.0) >= 0.65 && it.db > -65
         }) return Verdict.PCM_ANOMALY
-    if (o.limit || !o.eos || o.patches == 0L || o.anchorHealthy == null || o.totalMs == null ||
-        (1..5).any { id -> o.ops.none { it.id == id && it.calls > 0 && it.rms != null } })
+    // Ming uses built-in IP voices (anchorHealthy == null) and its own subgraphs
+    // rather than VoxCPM2's fixed operator slots 1..5.
+    val checkVoxOperators = modelFamily != ModelFamily.MING
+    if (o.limit || !o.eos || o.patches == 0L || o.totalMs == null ||
+        (checkVoxOperators && (o.anchorHealthy == null ||
+            (1..5).any { id -> o.ops.none { it.id == id && it.calls > 0 && it.rms != null } })))
         return Verdict.INCOMPLETE
-    if (o.ops.any { it.id in 1..5 && it.backend != Backend.HTP } || o.totalMs > s.audioMs || (s.firstPcmMs ?: 0) > 2000)
+    if ((checkVoxOperators && o.ops.any { it.id in 1..5 && it.backend != Backend.HTP }) ||
+        o.totalMs > s.audioMs || (s.firstPcmMs ?: 0) > 2000)
         return Verdict.SLOW_OR_FALLBACK
     return Verdict.HEALTHY
 }

@@ -889,4 +889,62 @@ class DiagnosticsTest {
             assertTrue(underVox.report.contains("protocol=1 outcome=${check.outcome} verdict=${underVox.verdict}"))
         }
     }
+
+    @Test fun mingVerdictSkipsVoxOperatorsAndAnchorWhileStayingFailClosed() {
+        val vox = standardStream()
+        val voxObs = vox.observation!!
+        val mingOps = (1..5).map { id -> Operator(id, Backend.MISSING, 0, 0, 0L, null, null, 0L, null, false) }
+        val mingObs = voxObs.copy(
+            ops = mingOps,
+            anchorHealthy = null,
+            eos = true,
+            limit = false,
+            patches = 54L,
+            totalMs = 3100.0,
+        )
+        val mingCheck = vox.copy(
+            observation = mingObs,
+            audioMs = 4186.92,
+            firstPcmMs = 1500,
+            modelFamily = ModelFamily.MING,
+        )
+
+        // Healthy Ming self-check (including exact thresholds) and snapshot using check.modelFamily.
+        assertEquals(Verdict.HEALTHY, verdict(mingCheck, ModelFamily.MING))
+        assertEquals(
+            Verdict.HEALTHY,
+            verdict(mingCheck.copy(firstPcmMs = 2000, observation = mingObs.copy(totalMs = 4186.92)), ModelFamily.MING),
+        )
+        val healthySnap = diagnosticSnapshot(env.copy(modelFamily = ModelFamily.VOXCPM2), EngineFacts(), emptyList(), check = mingCheck)
+        assertEquals(Verdict.HEALTHY, healthySnap.verdict)
+        assertTrue(healthySnap.report.contains("outcome=DONE verdict=HEALTHY"))
+
+        // Slow Ming self-check reports SLOW_OR_FALLBACK, not INCOMPLETE.
+        val slowCheck = mingCheck.copy(observation = mingObs.copy(totalMs = 4754.66))
+        assertEquals(Verdict.SLOW_OR_FALLBACK, verdict(slowCheck, ModelFamily.MING))
+        assertEquals(Verdict.SLOW_OR_FALLBACK, verdict(mingCheck.copy(firstPcmMs = 2001), ModelFamily.MING))
+        val slowSnap = diagnosticSnapshot(env.copy(modelFamily = ModelFamily.VOXCPM2), EngineFacts(), emptyList(), check = slowCheck)
+        assertEquals(Verdict.SLOW_OR_FALLBACK, slowSnap.verdict)
+        assertTrue(slowSnap.report.contains("outcome=DONE verdict=SLOW_OR_FALLBACK"))
+
+        // Fail-closed Ming cases.
+        assertEquals(Verdict.INCOMPLETE, verdict(mingCheck.copy(observation = null), ModelFamily.MING))
+        assertEquals(Verdict.INCOMPLETE, verdict(mingCheck.copy(observation = mingObs.copy(eos = false)), ModelFamily.MING))
+        assertEquals(Verdict.INCOMPLETE, verdict(mingCheck.copy(observation = mingObs.copy(limit = true)), ModelFamily.MING))
+        assertEquals(Verdict.INCOMPLETE, verdict(mingCheck.copy(observation = mingObs.copy(patches = 0L)), ModelFamily.MING))
+        assertEquals(Verdict.INCOMPLETE, verdict(mingCheck.copy(observation = mingObs.copy(totalMs = null)), ModelFamily.MING))
+        assertEquals(Verdict.SUBGRAPH_ANOMALY, verdict(mingCheck.copy(observation = mingObs.copy(latentBad = 1L)), ModelFamily.MING))
+        assertEquals(Verdict.STREAM_BOUNDARY_ARTIFACT, verdict(mingCheck.copy(observation = mingObs.copy(boundary = 1L)), ModelFamily.MING))
+        assertEquals(
+            Verdict.PCM_ANOMALY,
+            verdict(mingCheck.copy(health = mingCheck.health!!.copy(hardJumpCount = 1L)), ModelFamily.MING),
+        )
+
+        // VOXCPM2 and UNKNOWN keep strict anchorHealthy and operator 1..5 requirements.
+        for (family in listOf(ModelFamily.VOXCPM2, ModelFamily.UNKNOWN)) {
+            assertEquals(Verdict.INCOMPLETE, verdict(mingCheck.copy(modelFamily = family), family))
+            assertEquals(Verdict.INCOMPLETE, verdict(vox.copy(observation = voxObs.copy(anchorHealthy = null)), family))
+            assertEquals(Verdict.INCOMPLETE, verdict(vox.copy(observation = voxObs.copy(ops = voxObs.ops.drop(1))), family))
+        }
+    }
 }
