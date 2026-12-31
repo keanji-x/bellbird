@@ -1,0 +1,1024 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>
+      4096 Tokens Faster Than 1152: Split-GQA for Mobile NPU KV Caches ·
+      bellbird engineering
+    </title>
+    <meta
+      name="description"
+      content="How two ordinary PyTorch lines—torch.cat and repeat_interleave(4)—materialize 4× as many intermediate KV bytes on static-shape NPUs, and how Split-GQA reshapes the tiny query tensor instead for 3.52× faster 5-layer draft attention on Apple M3 Pro ANE."
+    />
+    <link
+      rel="canonical"
+      href="https://keanji-x.github.io/bellbird/blog/split-gqa-npu-kv-cache/"
+    />
+    <meta property="og:site_name" content="bellbird" />
+    <meta property="og:type" content="article" />
+    <meta
+      property="og:title"
+      content="4096 Tokens Faster Than 1152: Split-GQA for Mobile NPU KV Caches"
+    />
+    <meta
+      property="og:description"
+      content="How two ordinary PyTorch lines—torch.cat and repeat_interleave(4)—materialize 4× as many intermediate KV bytes on static-shape NPUs, and how Split-GQA reshapes the tiny query tensor instead for 3.52× faster 5-layer draft attention on Apple M3 Pro ANE."
+    />
+    <meta
+      property="og:url"
+      content="https://keanji-x.github.io/bellbird/blog/split-gqa-npu-kv-cache/"
+    />
+    <meta
+      property="og:image"
+      content="https://keanji-x.github.io/bellbird/social/en.jpg"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" href="../../bellbird_logo.svg" />
+    <link rel="stylesheet" href="../blog.css" />
+    <script src="../copy.js" defer></script>
+    <link
+      rel="alternate"
+      type="application/rss+xml"
+      title="bellbird engineering"
+      href="../feed.xml"
+    />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+
+    <header class="site-header">
+      <a class="brand" href="../../">
+        <img width="28" height="28" alt="" src="../../bellbird_logo.svg" />
+        <span>bellbird</span>
+        <span class="brand-section">engineering</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../">Articles</a>
+        <a
+          href="https://github.com/keanji-x/bellbird"
+          target="_blank"
+          rel="noopener"
+          >GitHub ↗</a
+        >
+      </nav>
+    </header>
+
+    <main id="main" class="page-main">
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <a href="../">← All engineering articles</a>
+      </nav>
+
+      <article class="prose">
+        <header class="article-header">
+          <p class="eyebrow eyebrow-topics">
+            Core ML · Apple Neural Engine · GQA
+          </p>
+          <h1>
+            4096 Tokens Faster Than 1152: Split-GQA for Mobile NPU KV Caches
+          </h1>
+          <p class="article-subtitle">
+            Why two standard PyTorch lines materialized 4× as many intermediate
+            KV bytes on static-shape NPUs—and how reshaping the tiny query
+            tensor instead gave us more context at lower latency, with zero
+            runtime or ABI changes.
+          </p>
+          <p class="article-byline">
+            <a class="byline-author" href="https://github.com/keanji-x"
+              >keanji-x</a
+            >
+            <span class="byline-sep" aria-hidden="true">·</span>
+            <time datetime="2026-12-31">Dec 31, 2026</time>
+            <span class="byline-sep" aria-hidden="true">·</span>
+            <span>5 min read</span>
+          </p>
+        </header>
+
+        <p>
+          When we stretched our offline music model’s static KV cache from
+          <code>1152</code> to <code>4096</code> tokens, we braced for a steep
+          latency hit. Instead, the composite sum of our core single-graph warm
+          medians came in <em>below</em> our old <code>1152</code>-token
+          reference. The culprit wasn’t the Neural Engine or the compiler—it was
+          two totally ordinary PyTorch lines, <code>torch.cat</code> and
+          <code>repeat_interleave(4)</code>, materializing four times as many
+          intermediate KV bytes inside every Grouped-Query Attention (GQA) layer
+          and piling pressure onto on-chip SRAM and memory bandwidth. Replacing
+          those two lines with <strong>Split-GQA</strong> left the KV cache
+          untouched, reshaped the tiny query tensor instead, and required zero
+          runtime or ABI changes.
+        </p>
+
+        <h2>1. Why Two PyTorch Lines Quadruple KV-Cache Bytes</h2>
+
+        <p>
+          Our autoregressive LM and its 5-layer bidirectional DSpark drafter both
+          use 4:1 Grouped-Query Attention: <code>8</code> query heads sharing
+          <code>2</code> KV heads at <code>head_dim = 256</code>. On a static
+          Core ML graph, every verify or draft step receives the cached prefix
+          <code>k_in, v_in</code> as fixed-shape FP16 inputs alongside a tiny
+          current chunk of length <code>n = 8</code>.
+        </p>
+
+        <p>
+          In eager PyTorch on a big GPU, everyone writes GQA the same way:
+          concatenate the new tokens onto the cache, repeat the 2 KV heads four
+          times to match the 8 query heads, and call <code>matmul</code>. That
+          looks harmless in code review. On a mobile NPU with tight on-chip SRAM
+          and static buffer shapes, it is brutal.
+        </p>
+
+        <p>
+          Do the byte math for FP16 storage (<code>2</code> bytes per element,
+          counting both K and V). In a single full-attention layer at
+          <code>cap = 3072</code>, the 2-head prefix cache is
+          <code>2 × 3072 × 256 × 2 × 2 = 6.0 MiB</code>. Across the 5
+          full-attention layers of <code>dspark_draft</code>, that is
+          <code>30.0 MiB</code> (and <code>40.0 MiB</code> at
+          <code>cap = 4096</code>). The fresh <code>n = 8</code> tokens add only
+          <code>16 KiB</code> per layer—<code>80 KiB</code> across all five—yet
+          <code>torch.cat</code> still forces a contiguous copy of the whole
+          prefix just to tack them on. Then
+          <code>repeat_interleave(4, dim=0)</code> quadruples that cached prefix
+          into <code>120.0 MiB</code> of intermediate KV bytes at
+          <code>cap = 3072</code>, or <code>160.0 MiB</code> at
+          <code>cap = 4096</code>.
+        </p>
+
+        <p>
+          Now compare the expanded cached prefix against the query tensor we
+          actually wanted to group: <code>Q [8, 8, 256]</code> in FP16 is
+          <code>32 KiB</code> per layer, or <code>160 KiB</code> across all 5
+          layers. Comparing like with like across 5 layers, the expanded cached
+          prefix is <strong>768× larger</strong> than <code>Q</code> at
+          <code>cap = 3072</code> (<code>120.0 MiB</code> vs.
+          <code>160 KiB</code>), and <strong>1,024× larger</strong> at
+          <code>cap = 4096</code> (<code>160.0 MiB</code> vs.
+          <code>160 KiB</code>)—the exact same ratio per layer
+          (<code>24.0 MiB</code> and <code>32.0 MiB</code> vs.
+          <code>32 KiB</code>). We were hauling a hundred-plus megabytes of
+          duplicate cache bytes through the graph just to avoid reshaping
+          <code>160 KiB</code> of queries.
+        </p>
+
+        <figure
+          class="article-figure"
+          style="max-width: 580px; margin-left: auto; margin-right: auto"
+        >
+          <svg
+            viewBox="0 0 420 326"
+            role="img"
+            aria-labelledby="split-gqa-title split-gqa-desc"
+            style="
+              display: block;
+              width: 100%;
+              height: auto;
+              border-radius: 6px;
+              border: 1px solid var(--code-border);
+              background: var(--surface);
+            "
+          >
+            <title id="split-gqa-title">
+              Naive GQA versus Split-GQA dataflow on static-shape NPUs
+            </title>
+            <desc id="split-gqa-desc">
+              Two-panel comparison for 5-layer dspark_draft at cap=3072 and n=8.
+              Top panel shows naive GQA concatenating K_in [2, cap, 256] with
+              K_cur [2, 8, 256] and calling repeat_interleave(4), materializing
+              120 MiB of intermediate FP16 K+V bytes. Bottom panel shows
+              Split-GQA reshaping the tiny Q [8, n, 256] tensor (32 KiB per
+              layer) into [2, 4n, 256] and multiplying directly against
+              untouched K_in [2, cap, 256] and K_cur [2, n, 256], then reshaping
+              logits to [2, 4, n, :] for softmax and LM-only align_attn head
+              extraction (dspark_draft does not emit align_attn).
+            </desc>
+
+            <g
+              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
+            >
+              <!-- Header -->
+              <text
+                x="16"
+                y="24"
+                font-size="13.5"
+                font-weight="600"
+                fill="var(--ink-strong)"
+                font-family="Georgia, 'Times New Roman', serif"
+              >
+                4:1 GQA attention · intermediate KV (FP16)
+              </text>
+              <text x="16" y="42" font-size="11.2" fill="var(--ink-muted)">
+                dspark_draft (5 layers, cap = 3072, n = 8, head_dim = 256)
+              </text>
+
+              <line
+                x1="16"
+                y1="52"
+                x2="404"
+                y2="52"
+                stroke="var(--rule)"
+                stroke-width="1"
+              />
+
+              <!-- Panel A: Naive GQA -->
+              <text
+                x="16"
+                y="70"
+                font-size="11.5"
+                font-weight="600"
+                fill="#78443d"
+              >
+                Before · Naive cat + repeat_interleave(4)
+              </text>
+              <text
+                x="404"
+                y="70"
+                text-anchor="end"
+                font-size="11"
+                font-weight="600"
+                fill="#78443d"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                120 MiB K+V
+              </text>
+
+              <!-- K_in + K_cur -->
+              <rect
+                x="16"
+                y="82"
+                width="124"
+                height="26"
+                rx="4"
+                fill="var(--code-bg)"
+                stroke="var(--rule-strong)"
+                stroke-width="1"
+              />
+              <text
+                x="78"
+                y="99"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink-strong)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                K_in [2,cap,256]
+              </text>
+              <rect
+                x="16"
+                y="112"
+                width="124"
+                height="24"
+                rx="4"
+                fill="var(--code-bg)"
+                stroke="var(--rule-strong)"
+                stroke-width="1"
+              />
+              <text
+                x="78"
+                y="128"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink-strong)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                K_cur [2,8,256]
+              </text>
+
+              <!-- Arrow to cat+rep -->
+              <line
+                x1="143"
+                y1="108"
+                x2="159"
+                y2="108"
+                stroke="#78443d"
+                stroke-width="1.4"
+              />
+              <polygon points="158,104.5 164,108 158,111.5" fill="#78443d" />
+
+              <!-- cat + repeat pill -->
+              <rect
+                x="166"
+                y="88"
+                width="78"
+                height="40"
+                rx="4"
+                fill="#f4ecea"
+                stroke="#78443d"
+                stroke-width="1"
+              />
+              <text
+                x="205"
+                y="105"
+                text-anchor="middle"
+                font-size="10.5"
+                font-weight="600"
+                fill="#78443d"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                cat +
+              </text>
+              <text
+                x="205"
+                y="119"
+                text-anchor="middle"
+                font-size="10.5"
+                font-weight="600"
+                fill="#78443d"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                repeat(4)
+              </text>
+
+              <!-- Arrow to bloated KV -->
+              <line
+                x1="247"
+                y1="108"
+                x2="263"
+                y2="108"
+                stroke="#78443d"
+                stroke-width="1.4"
+              />
+              <polygon points="262,104.5 268,108 262,111.5" fill="#78443d" />
+
+              <!-- 4x KV bloat box -->
+              <rect
+                x="270"
+                y="82"
+                width="134"
+                height="54"
+                rx="4"
+                fill="#f4ecea"
+                stroke="#78443d"
+                stroke-width="1.2"
+                stroke-dasharray="4 3"
+              />
+              <text
+                x="337"
+                y="100"
+                text-anchor="middle"
+                font-size="10.5"
+                font-weight="600"
+                fill="#78443d"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                [8,cap+8,256] K+V
+              </text>
+              <text
+                x="337"
+                y="115"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="#78443d"
+              >
+                4× intermediate
+              </text>
+              <text
+                x="337"
+                y="129"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink-muted)"
+              >
+                KV bloat
+              </text>
+
+              <line
+                x1="16"
+                y1="154"
+                x2="404"
+                y2="154"
+                stroke="var(--rule)"
+                stroke-width="1"
+              />
+
+              <!-- Panel B: Split-GQA -->
+              <text
+                x="16"
+                y="173"
+                font-size="11.5"
+                font-weight="600"
+                fill="var(--accent)"
+              >
+                After · Split-GQA (reshape Q, zero KV copy)
+              </text>
+              <text
+                x="404"
+                y="173"
+                text-anchor="end"
+                font-size="11"
+                font-weight="600"
+                fill="#2d5954"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                3.52× faster
+              </text>
+
+              <!-- Tiny Q box -->
+              <rect
+                x="16"
+                y="188"
+                width="98"
+                height="44"
+                rx="4"
+                fill="#e7f0ee"
+                stroke="#2d5954"
+                stroke-width="1.2"
+              />
+              <text
+                x="65"
+                y="206"
+                text-anchor="middle"
+                font-size="10.5"
+                font-weight="600"
+                fill="#2d5954"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                Q [8,n,256]
+              </text>
+              <text
+                x="65"
+                y="222"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink-muted)"
+              >
+                32 KiB/layer
+              </text>
+
+              <!-- Down arrow to reshape -->
+              <line
+                x1="65"
+                y1="234"
+                x2="65"
+                y2="246"
+                stroke="#2d5954"
+                stroke-width="1.3"
+              />
+              <polygon points="61.5,245 65,251 68.5,245" fill="#2d5954" />
+
+              <!-- Q_gqa box -->
+              <rect
+                x="16"
+                y="253"
+                width="98"
+                height="40"
+                rx="4"
+                fill="#edf2f5"
+                stroke="#4f6b84"
+                stroke-width="1.2"
+              />
+              <text
+                x="65"
+                y="270"
+                text-anchor="middle"
+                font-size="10.5"
+                font-weight="600"
+                fill="var(--ink-strong)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                [2,4n,256]
+              </text>
+              <text
+                x="65"
+                y="285"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink-muted)"
+              >
+                reshape Q
+              </text>
+
+              <!-- Split arrows to two matmuls -->
+              <path
+                d="M 116 266 L 126 266 L 126 211 L 134 211"
+                fill="none"
+                stroke="#4f6b84"
+                stroke-width="1.3"
+              />
+              <polygon points="133,207.5 139,211 133,214.5" fill="#4f6b84" />
+
+              <path
+                d="M 116 274 L 134 274"
+                fill="none"
+                stroke="#4f6b84"
+                stroke-width="1.3"
+              />
+              <polygon points="133,270.5 139,274 133,277.5" fill="#4f6b84" />
+
+              <!-- Matmul 1: K_in directly -->
+              <rect
+                x="141"
+                y="188"
+                width="138"
+                height="46"
+                rx="4"
+                fill="#edf2f5"
+                stroke="#4f6b84"
+                stroke-width="1.2"
+              />
+              <text
+                x="210"
+                y="207"
+                text-anchor="middle"
+                font-size="10.5"
+                font-weight="600"
+                fill="var(--ink-strong)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                Q_gqa @ K_in^T
+              </text>
+              <text
+                x="210"
+                y="223"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink-muted)"
+              >
+                2-head (K+V) · 30 MiB
+              </text>
+
+              <!-- Matmul 2: K_cur directly -->
+              <rect
+                x="141"
+                y="251"
+                width="138"
+                height="42"
+                rx="4"
+                fill="#edf2f5"
+                stroke="#4f6b84"
+                stroke-width="1.2"
+              />
+              <text
+                x="210"
+                y="269"
+                text-anchor="middle"
+                font-size="10.5"
+                font-weight="600"
+                fill="var(--ink-strong)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                Q_gqa @ K_cur^T
+              </text>
+              <text
+                x="210"
+                y="285"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink-muted)"
+              >
+                8 fresh (K+V) · 80 KiB
+              </text>
+
+              <!-- Merge arrows to softmax -->
+              <path
+                d="M 281 211 L 290 211 L 290 239 L 296 239"
+                fill="none"
+                stroke="#2d5954"
+                stroke-width="1.3"
+              />
+              <path
+                d="M 281 272 L 290 272 L 290 245 L 296 245"
+                fill="none"
+                stroke="#2d5954"
+                stroke-width="1.3"
+              />
+              <polygon points="295,238.5 301,242 295,245.5" fill="#2d5954" />
+
+              <!-- Softmax + LM align tap box -->
+              <rect
+                x="303"
+                y="204"
+                width="101"
+                height="76"
+                rx="4"
+                fill="#e7f0ee"
+                stroke="#2d5954"
+                stroke-width="1.2"
+              />
+              <text
+                x="353.5"
+                y="224"
+                text-anchor="middle"
+                font-size="10.5"
+                font-weight="600"
+                fill="#2d5954"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                cat logits
+              </text>
+              <text
+                x="353.5"
+                y="240"
+                text-anchor="middle"
+                font-size="10.5"
+                font-weight="600"
+                fill="#2d5954"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                [2,4,n,:]
+              </text>
+              <text
+                x="353.5"
+                y="256"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink)"
+              >
+                softmax → V
+              </text>
+              <text
+                x="353.5"
+                y="271"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink-muted)"
+              >
+                LM: +align_attn
+              </text>
+
+              <!-- Footer note -->
+              <text x="16" y="315" font-size="10.5" fill="var(--ink-muted)">
+                V side splits identically: :cap vs. v_in, cap: vs. v · align_attn
+                is LM-only
+              </text>
+            </g>
+          </svg>
+          <figcaption>
+            Instead of concatenating and quadrupling the 2-head KV prefix across
+            5 layers (<code>120.0 MiB</code> of intermediate FP16 K+V bytes at
+            <code>cap = 3072</code>), Split-GQA folds the 4 query heads per
+            group into the row dimension of <code>Q</code>
+            (<code>32 KiB</code>/layer) and multiplies directly against the
+            resident cache. The <code>align_attn</code> tap is extracted on the
+            LM graph only.
+          </figcaption>
+        </figure>
+
+        <h2>2. Reshape the Query, Leave the KV Cache Alone</h2>
+
+        <p>
+          Four query heads that share one KV head can simply sit as four stacked
+          blocks of rows inside a single matrix multiply. Reshape
+          <code>Q</code> from <code>[8, seq_n, 256]</code> to
+          <code>[2, 4 * seq_n, 256]</code>, multiply against
+          <code>k_in</code> and the fresh <code>k</code> separately, and only
+          concatenate the tiny logits matrix. Do the exact same split on the
+          value side so neither <code>v_in</code> nor <code>v</code> is ever
+          copied or repeated.
+        </p>
+
+        <div class="code-block">
+          <div class="code-label">
+            <span class="code-lang">Python · Before (naive GQA)</span>
+            <div class="code-actions">
+              <span class="copy-status" role="status" aria-live="polite"></span>
+              <button
+                type="button"
+                class="copy-code"
+                aria-label="Copy naive GQA Python code"
+              >
+                Copy
+              </button>
+            </div>
+          </div>
+          <div
+            class="code-scroll"
+            tabindex="0"
+            role="region"
+            aria-label="Before: naive GQA using torch.cat and repeat_interleave"
+          >
+            <pre><code>ka = torch.<span class="tok-fn">cat</span>([k_in, k], dim=<span class="tok-num">1</span>).<span class="tok-fn">repeat_interleave</span>(<span class="tok-num">4</span>, dim=<span class="tok-num">0</span>)
+va = torch.<span class="tok-fn">cat</span>([v_in, v], dim=<span class="tok-num">1</span>).<span class="tok-fn">repeat_interleave</span>(<span class="tok-num">4</span>, dim=<span class="tok-num">0</span>)
+logits = torch.<span class="tok-fn">matmul</span>(q, ka.<span class="tok-fn">transpose</span>(<span class="tok-num">1</span>, <span class="tok-num">2</span>)) * (<span class="tok-num">256.0</span>**<span class="tok-num">-0.5</span>) + attn_mask
+probs = torch.<span class="tok-fn">softmax</span>(logits, dim=<span class="tok-num">-1</span>)
+<span class="tok-kw">if</span> self.emit_align_attn_head <span class="tok-kw">is not None</span>:
+    h = self.emit_align_attn_head
+    align_out = probs[h : h + <span class="tok-num">1</span>, :, : self.align_prefix_cap].<span class="tok-fn">unsqueeze</span>(<span class="tok-num">0</span>)
+gated = torch.<span class="tok-fn">matmul</span>(probs, va) * <span class="tok-fn">sigmoid_fast</span>(gate)</code></pre>
+          </div>
+        </div>
+
+        <p>
+          Here is the Split-GQA replacement in
+          <a
+            href="https://github.com/keanji-x/bellbird/blob/main/tools/ace-flash/coreml/ane_layers.py#L508-L529"
+            target="_blank"
+            rel="noopener"
+            ><code>ane_layers.py</code></a
+          >:
+        </p>
+
+        <div class="code-block">
+          <div class="code-label">
+            <span class="code-lang"
+              >Python · After (tools/ace-flash/coreml/ane_layers.py, L508–529)</span
+            >
+            <div class="code-actions">
+              <span class="copy-status" role="status" aria-live="polite"></span>
+              <button
+                type="button"
+                class="copy-code"
+                aria-label="Copy Split-GQA Python code"
+              >
+                Copy
+              </button>
+            </div>
+          </div>
+          <div
+            class="code-scroll"
+            tabindex="0"
+            role="region"
+            aria-label="After: Split-GQA with pure-4D output path and align_attn head extraction"
+          >
+            <pre><code>q_gqa = q.<span class="tok-fn">reshape</span>(<span class="tok-num">2</span>, <span class="tok-num">4</span> * seq_n, <span class="tok-num">256</span>)
+logits_past = torch.<span class="tok-fn">matmul</span>(q_gqa, k_in.<span class="tok-fn">transpose</span>(<span class="tok-num">1</span>, <span class="tok-num">2</span>))
+logits_cur = torch.<span class="tok-fn">matmul</span>(q_gqa, k.<span class="tok-fn">transpose</span>(<span class="tok-num">1</span>, <span class="tok-num">2</span>))
+logits = (
+    torch.<span class="tok-fn">cat</span>([logits_past, logits_cur], dim=<span class="tok-num">-1</span>) * (<span class="tok-num">256.0</span>**<span class="tok-num">-0.5</span>)
+).<span class="tok-fn">reshape</span>(<span class="tok-num">2</span>, <span class="tok-num">4</span>, seq_n, <span class="tok-num">-1</span>) + attn_mask.<span class="tok-fn">unsqueeze</span>(<span class="tok-num">0</span>)
+probs_4d = torch.<span class="tok-fn">softmax</span>(logits, dim=<span class="tok-num">-1</span>)
+<span class="tok-kw">if</span> self.emit_align_attn_head <span class="tok-kw">is not None</span>:
+    h = self.emit_align_attn_head
+    align_out = probs_4d[h // <span class="tok-num">4</span> : h // <span class="tok-num">4</span> + <span class="tok-num">1</span>, h % <span class="tok-num">4</span> : h % <span class="tok-num">4</span> + <span class="tok-num">1</span>, :, : self.align_prefix_cap]
+probs = probs_4d.<span class="tok-fn">reshape</span>(<span class="tok-num">2</span>, <span class="tok-num">4</span> * seq_n, <span class="tok-num">-1</span>)
+att_4d = (
+    (torch.<span class="tok-fn">matmul</span>(probs[:, :, : self.cap], v_in) + torch.<span class="tok-fn">matmul</span>(probs[:, :, self.cap :], v))
+    .<span class="tok-fn">reshape</span>(<span class="tok-num">1</span>, <span class="tok-num">8</span>, seq_n, <span class="tok-num">256</span>)
+    .<span class="tok-fn">permute</span>(<span class="tok-num">0</span>, <span class="tok-num">1</span>, <span class="tok-num">3</span>, <span class="tok-num">2</span>)
+    .<span class="tok-fn">reshape</span>(<span class="tok-num">1</span>, <span class="tok-num">2048</span>, <span class="tok-num">1</span>, seq_n)
+)
+x = x + blk.<span class="tok-fn">o_proj</span>(att_4d * <span class="tok-fn">sigmoid_fast</span>(gate_4d))</code></pre>
+          </div>
+        </div>
+
+        <p>
+          Two nice side effects fall right out of that rewrite. First, on the
+          LM graph (<code>dspark_draft</code> does not emit it), our single-head
+          lyric alignment tap—<code>align_attn</code>, which feeds the Viterbi
+          aligner we described in
+          <a href="../lyric-alignment-single-head/"
+            ><em>Lyric Alignment from a Single Attention Head</em></a
+          >—comes straight out of <code>probs_4d</code> with one
+          <code>(h // 4, h % 4)</code> slice before flattening back to 3D for
+          the value multiply. Second, the math is exact: our unit test in
+          <a
+            href="https://github.com/keanji-x/bellbird/blob/main/tools/ace-flash/coreml/tests/test_coreml_16slot.py#L1193-L1236"
+            target="_blank"
+            rel="noopener"
+            ><code>test_coreml_16slot.py</code></a
+          >
+          checks every <code>seq_n</code> in <code>(1, 8, 16)</code> and all 8
+          alignment heads against the naive reference, staying below
+          <code>1e-5</code> on attention output and <code>1e-6</code> on
+          <code>align_attn</code>. The 5-layer bidirectional drafter uses the
+          same Split-GQA pattern.
+        </p>
+
+        <h2>3. M3 Pro ANE Scorecard: Five Full Layers vs. One</h2>
+
+        <p>
+          The payoff shows up clearest when you compare a pure full-attention
+          graph against a hybrid shard on Apple M3 Pro ANE.
+          <code>dspark_draft</code> stacks <strong>5 full-attention layers</strong>
+          back to back—so it ate five copies of the 4× intermediate KV bloat.
+          <code>music0.verify_8</code> runs only
+          <strong>1 full-attention layer</strong> alongside 3
+          <code>cap</code>-independent GDN linear-attention layers, giving us a
+          built-in control group on the same silicon.
+        </p>
+
+        <figure class="table-figure">
+          <div
+            class="table-wrap"
+            tabindex="0"
+            role="region"
+            aria-label="Apple M3 Pro ANE warm-median latency before and after Split-GQA"
+          >
+            <table class="compare-table compare-table--4col">
+              <thead>
+                <tr>
+                  <th scope="col">Graph (<code>LUT6_g32</code>)</th>
+                  <th scope="col" class="num">Naive <code>3072</code></th>
+                  <th scope="col" class="num">Split <code>3072</code></th>
+                  <th scope="col" class="num">Split <code>4096</code></th>
+                  <th scope="col" class="num">ANE share</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <strong><code>dspark_draft</code></strong>
+                    <span class="metric-sub"
+                      >5 Full-Attn layers · <code>n&nbsp;=&nbsp;8</code></span
+                    >
+                  </th>
+                  <td class="num" data-label="Naive 3072">
+                    <span class="metric-val"><code>17.09 ms</code></span>
+                  </td>
+                  <td class="num" data-label="Split 3072">
+                    <span class="metric-val"><code>4.86 ms</code></span>
+                    <span class="metric-sub"><code>3.52×</code> faster</span>
+                  </td>
+                  <td class="num" data-label="Split 4096">
+                    <span class="metric-val"><code>5.30 ms</code></span>
+                    <span class="metric-sub"><code>+0.44 ms</code> vs. 3072</span>
+                  </td>
+                  <td class="num" data-label="ANE share">
+                    <span class="metric-val"><code>100.0%</code></span>
+                    <span class="metric-sub">0% GPU</span>
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <strong><code>music0.verify_8</code></strong>
+                    <span class="metric-sub"
+                      >1 Full-Attn + 3 GDN layers</span
+                    >
+                  </th>
+                  <td class="num" data-label="Naive 3072">
+                    <span class="metric-val"><code>8.66 ms</code></span>
+                  </td>
+                  <td class="num" data-label="Split 3072">
+                    <span class="metric-val"><code>6.24 ms</code></span>
+                    <span class="metric-sub"><code>1.39×</code> faster</span>
+                  </td>
+                  <td class="num" data-label="Split 4096">
+                    <span class="metric-val"><code>6.15 ms</code></span>
+                    <span class="metric-sub">flat (−0.09 ms)</span>
+                  </td>
+                  <td class="num" data-label="ANE share">
+                    <span class="metric-val"><code>99.6%</code></span>
+                    <span class="metric-sub">0% GPU</span>
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <strong><code>music4.verify_8</code></strong>
+                    <span class="metric-sub"
+                      >with <code>align_attn</code> tap</span
+                    >
+                  </th>
+                  <td class="num" data-label="Naive 3072">
+                    <span class="metric-val">—</span>
+                  </td>
+                  <td class="num" data-label="Split 3072">
+                    <span class="metric-val">—</span>
+                  </td>
+                  <td class="num" data-label="Split 4096">
+                    <span class="metric-val"><code>6.01 ms</code></span>
+                    <span class="metric-sub">tap preserved</span>
+                  </td>
+                  <td class="num" data-label="ANE share">
+                    <span class="metric-val"><code>99.6%</code></span>
+                    <span class="metric-sub">0% GPU</span>
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <strong>Composite estimate*</strong>
+                    <span class="metric-sub"
+                      ><code>6 × music0 + dspark_draft</code></span
+                    >
+                  </th>
+                  <td class="num" data-label="Naive 3072">
+                    <span class="metric-val"><code>69.05 ms</code></span>
+                  </td>
+                  <td class="num" data-label="Split 3072">
+                    <span class="metric-val"><code>42.30 ms</code></span>
+                    <span class="metric-sub"><code>1.63×</code> vs. naive</span>
+                  </td>
+                  <td class="num" data-label="Split 4096">
+                    <span class="metric-val"><code>42.20 ms</code></span>
+                    <span class="metric-sub"
+                      >vs. <code>43.51 ms</code> @ 1152</span
+                    >
+                  </td>
+                  <td class="num" data-label="ANE share">
+                    <span class="metric-val">estimate</span>
+                    <span class="metric-sub">single-graph sum</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <figcaption>
+            Apple M3 Pro ANE measurements (<code>LUT6_g32</code>, 40-iter warm
+            median per graph). *The composite row sums single-graph warm medians
+            (<code>6 × music0.verify_8 + dspark_draft</code>)—not a directly
+            measured end-to-end Rust step median—and excludes host dispatch, KV
+            scatter, and outer runtime steps. For reference, our earlier
+            same-machine <code>cap = 1152</code> single-graph composite sum was
+            <code>43.51 ms</code> (individual <code>1152</code> sub-graphs
+            were not archived separately, so the A/B comparison anchors on
+            <code>cap = 3072</code> and does not claim every individual graph
+            beat <code>1152</code>). ANE/GPU shares are shown for the Split-GQA
+            <code>cap = 4096</code> graphs.
+          </figcaption>
+        </figure>
+
+        <p>
+          Look at the per-layer savings at <code>cap = 3072</code>:
+          <code>dspark_draft</code> dropped by <code>12.23 ms</code> across 5
+          full-attention layers—<code>2.45 ms</code> per layer on average
+          (<code>12.23 / 5</code>). <code>music0.verify_8</code> dropped by
+          <code>2.42 ms</code> for its single full-attention layer. Whole-graph
+          medians don’t isolate the exact copy cost on their own, yet both
+          per-layer drops match to about thirty microseconds once the same
+          <code>cat</code> + <code>repeat_interleave(4)</code> path is gone.
+        </p>
+
+        <p>
+          Push the capacity from <code>3072</code> to <code>4096</code> and the
+          two graphs separate cleanly. Across five full-attention layers,
+          <code>dspark_draft</code> adds <code>0.44 ms</code>
+          (<code>4.86 ms</code> to <code>5.30 ms</code>). In
+          <code>music0.verify_8</code>, where only one of the four layers uses
+          full attention, latency stays flat (<code>6.24 ms</code> to
+          <code>6.15 ms</code>, a <code>1.4%</code> dip within normal warm
+          run-to-run variance).
+        </p>
+
+        <p>
+          At <code>cap = 4096</code>, that composite sum gives us
+          <code>3.56×</code> the context of <code>1152</code> while shaving
+          <code>1.31 ms</code> off the <code>43.51 ms</code> single-graph
+          composite reference.
+        </p>
+
+        <h2>4. What Transfers—and What We Didn’t Measure</h2>
+
+        <p>
+          The rule is simple enough to carry into any static-shape NPU or
+          mobile GPU backend: <strong>never duplicate the KV cache to fit the
+          query heads.</strong> Whenever GQA group size is larger than 1, fold
+          the group factor into <code>Q</code> instead, and split the
+          prefix/current matmuls so <code>torch.cat</code> never materializes a
+          full-cache scratch copy. It takes a dozen lines of PyTorch, matches
+          the naive math to floating-point noise, and leaves every runtime
+          buffer contract untouched.
+        </p>
+
+        <p>
+          Keep one caveat firmly in view: every latency number here is a
+          single-graph warm median from an Apple M3 Pro ANE, and the
+          <code>42.20 ms</code> vs. <code>43.51 ms</code> comparison is a sum of
+          those medians rather than a directly measured end-to-end step. We did
+          <em>not</em> benchmark these Split-GQA graphs on M1 or iPhone silicon
+          here. Full-pipeline latency scales with each chip’s SRAM bandwidth and
+          runtime overhead—so measure your own target device rather than
+          extrapolating M3 Pro medians.
+        </p>
+
+        <hr class="article-divider" />
+
+        <p>
+          The Split-GQA attention paths for both the LM shards and the 5-layer
+          DSpark drafter—plus the parity tests covering <code>align_attn</code>
+          head slicing—live in
+          <a
+            href="https://github.com/keanji-x/bellbird/blob/main/tools/ace-flash/coreml/ane_layers.py#L508-L529"
+            target="_blank"
+            rel="noopener"
+            ><code>ane_layers.py</code></a
+          >
+          and
+          <a
+            href="https://github.com/keanji-x/bellbird/blob/main/tools/ace-flash/coreml/tests/test_coreml_16slot.py#L1193-L1236"
+            target="_blank"
+            rel="noopener"
+            ><code>test_coreml_16slot.py</code></a
+          >
+          in the public
+          <a
+            href="https://github.com/keanji-x/bellbird"
+            target="_blank"
+            rel="noopener"
+            ><code>keanji-x/bellbird</code></a
+          >
+          repository.
+        </p>
+
+        <p>
+          Curious how it sounds? Listen to offline music samples generated
+          on-device with <a href="../../en.html">bellbird</a>.
+        </p>
+      </article>
+    </main>
+
+    <footer class="site-footer">
+      <span>bellbird · Open-source offline neural audio</span>
+      <div class="footer-links">
+        <a href="../feed.xml">RSS</a>
+        <a href="../">← All articles</a>
+        <a href="../../">bellbird home</a>
+        <a
+          href="https://github.com/keanji-x/bellbird"
+          target="_blank"
+          rel="noopener"
+          >GitHub ↗</a
+        >
+      </div>
+    </footer>
+  </body>
+</html>

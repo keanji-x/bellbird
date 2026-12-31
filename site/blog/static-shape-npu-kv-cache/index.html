@@ -1,0 +1,991 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>
+      Designing a Static-Shape KV Cache for Mobile NPUs · bellbird engineering
+    </title>
+    <meta
+      name="description"
+      content="How bellbird runs fixed-capacity FP16 KV caches for its static-shape recurrent LM and draft paths across Apple Core ML ANE and Qualcomm Hexagon HTP using staging outputs, RAII rollback guards, padding-safe finiteness gates, and uniform CPU I/O for tiny append graphs."
+    />
+    <link
+      rel="canonical"
+      href="https://keanji-x.github.io/bellbird/blog/static-shape-npu-kv-cache/"
+    />
+    <meta property="og:site_name" content="bellbird" />
+    <meta property="og:type" content="article" />
+    <meta
+      property="og:title"
+      content="Designing a Static-Shape KV Cache for Mobile NPUs"
+    />
+    <meta
+      property="og:description"
+      content="How bellbird runs fixed-capacity FP16 KV caches for its static-shape recurrent LM and draft paths across Apple Core ML ANE and Qualcomm Hexagon HTP using staging outputs, RAII rollback guards, padding-safe finiteness gates, and uniform CPU I/O for tiny append graphs."
+    />
+    <meta
+      property="og:url"
+      content="https://keanji-x.github.io/bellbird/blog/static-shape-npu-kv-cache/"
+    />
+    <meta
+      property="og:image"
+      content="https://keanji-x.github.io/bellbird/social/en.jpg"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" href="../../bellbird_logo.svg" />
+    <link rel="stylesheet" href="../blog.css" />
+    <script src="../copy.js" defer></script>
+    <link
+      rel="alternate"
+      type="application/rss+xml"
+      title="bellbird engineering"
+      href="../feed.xml"
+    />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+
+    <header class="site-header">
+      <a class="brand" href="../../">
+        <img width="28" height="28" alt="" src="../../bellbird_logo.svg" />
+        <span>bellbird</span>
+        <span class="brand-section">engineering</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../">Articles</a>
+        <a
+          href="https://github.com/keanji-x/bellbird"
+          target="_blank"
+          rel="noopener"
+          >GitHub ↗</a
+        >
+      </nav>
+    </header>
+
+    <main id="main" class="page-main">
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <a href="../">← All engineering articles</a>
+      </nav>
+
+      <article class="prose">
+        <header class="article-header">
+          <p class="eyebrow eyebrow-topics">
+            NPU Runtime · Core ML ANE · Hexagon HTP
+          </p>
+          <h1>Designing a Static-Shape KV Cache for Mobile NPUs</h1>
+          <p class="article-subtitle">
+            Fixed-capacity FP16 slabs, database-style commit gates, RAII prefix
+            rollbacks, and knowing when zero-copy shared memory breaks on tiny
+            tensors.
+          </p>
+          <p class="article-byline">
+            <a class="byline-author" href="https://github.com/keanji-x"
+              >keanji-x</a
+            >
+            <span class="byline-sep" aria-hidden="true">·</span>
+            <time datetime="2026-12-31">Dec 31, 2026</time>
+            <span class="byline-sep" aria-hidden="true">·</span>
+            <span>6 min read</span>
+          </p>
+        </header>
+
+        <p>
+          In our static-shape recurrent LM and draft paths, we avoid dynamic
+          KV reallocation and tensor concatenation on mobile NPUs. Instead, we
+          pre-allocate fixed-capacity FP16 buffers, pass the full cache
+          (<code>k_in</code>, <code>v_in</code>) back into the graph, and ask
+          for only the newly computed slice (<code>k_new</code>,
+          <code>v_new</code>). That contract looks simple until real silicon
+          bites twice: one transient <code>NaN</code> written in place ruins
+          every remaining token in the audio stream, and mixing zero-copy
+          shared buffers with tiny CPU inputs silently corrupts keys on Hexagon
+          HTP. We ended up treating our KV cache less like a scratch tensor and
+          more like a database table—lazy fixed slots, out-of-place staging,
+          commit-or-rollback gates, and boring CPU copies whenever a buffer is
+          too small to earn shared memory.
+        </p>
+
+        <h2>1. Fixed-Capacity Slabs, Lazy Slots, and Staging Outputs</h2>
+
+        <p>
+          Both our Apple Core ML ANE and Qualcomm Hexagon HTP backends enforce
+          the same host–NPU boundary on these recurrent LM and draft paths:
+          graph shapes are static, and the NPU never writes directly into
+          persistent cache memory. On each recurrent step, the host passes the
+          full-capacity <code>k_in</code> and <code>v_in</code> slabs alongside
+          masking and RoPE controls—Core ML splits them into separate
+          <code>rope_cos</code>, <code>rope_sin</code>, and
+          <code>attn_mask</code> tensors, while QNN packs mask and RoPE into
+          <code>ctrl_in</code>. Our paired draft decoder separates concerns
+          even further: the draft graph only reads persistent KV, and a
+          separate KV-append subgraph produces <code>k_new</code> and
+          <code>v_new</code>.
+        </p>
+
+        <p>
+          Fixed capacity does not mean paying upfront for every possible caller
+          slot. Both backends support up to <code>4</code> logical state slots
+          packed into the top <code>8</code> bits of the existing 32-bit
+          <code>seq_pos</code> field, leaving <code>24</code> bits for sequence
+          position so our frozen C ABI never changes. On Core ML, allocating
+          those slots lazily instead of eagerly immediately saved
+          <code>146–278 MiB</code> of idle physical memory on iOS and macOS.
+        </p>
+
+        <p>
+          Rather than letting a graph mutate persistent buffers in place, we
+          emit compact staging outputs: <code>k_new</code>, <code>v_new</code>,
+          and, for recurrent layers, the next recurrent state into the inactive
+          half of a double buffer (<code>state[nxt]</code> while
+          <code>state[cur]</code> remains read-only). Only after the runtime
+          validates those outputs does the host scatter <code>k_new</code> and
+          <code>v_new</code> into <code>pos..pos+n</code>. Keeping the NPU
+          graph functional from
+          <code>(inputs, old state) → (outputs, staged delta)</code> copies back
+          only newly produced rows and sets up clean failure isolation.
+        </p>
+
+        <h2>2. Database-Style Commits and RAII Rollback</h2>
+
+        <p>
+          A single transient FP16 <code>NaN</code> or <code>±Inf</code> inside
+          an autoregressive KV cache or recurrent state does not stay local—it
+          fans out through attention and poisons the rest of the song. Every
+          step therefore runs as a small transaction: stage outputs away from
+          live state, scan valid FP16 bit patterns after launch, and only then
+          advance state parity and scatter the new KV rows.
+        </p>
+
+        <figure
+          class="article-figure"
+          style="max-width: 560px; margin-left: auto; margin-right: auto"
+        >
+          <svg
+            viewBox="0 0 380 398"
+            role="img"
+            aria-labelledby="kv-tx-title kv-tx-desc"
+            style="
+              display: block;
+              width: 100%;
+              height: auto;
+              border-radius: 6px;
+              border: 1px solid var(--code-border);
+              background: var(--surface);
+            "
+          >
+            <title id="kv-tx-title">
+              QNN recurrent rewind transaction flow
+            </title>
+            <desc id="kv-tx-desc">
+              Flow diagram of the QNN recurrent rewind path in exec_recurrent.cpp.
+              On 0 &lt; pos &lt; valid_len with an explicit state override, the host
+              saves and zeroes the stale KV tail and activates the RAII guard
+              before calling NPU Run. After NPU Run, the host checks hidden_out
+              and FP16 recurrent outputs for finiteness. On success, it updates
+              state parity and valid_len, calls guard.commit(), and only then
+              scatters k_new and v_new into persistent KV. On abort or NaN,
+              staged outputs are dropped and the RAII guard restores the saved
+              KV tail.
+            </desc>
+
+            <g
+              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
+            >
+              <!-- Header -->
+              <text
+                x="14"
+                y="24"
+                font-size="13.5"
+                font-weight="600"
+                fill="var(--ink-strong)"
+                font-family="Georgia, 'Times New Roman', serif"
+              >
+                QNN recurrent rewind transaction
+              </text>
+              <text x="14" y="42" font-size="11" fill="var(--ink-muted)">
+                exec_recurrent.cpp · 0 &lt; pos &lt; valid_len with override
+              </text>
+              <line
+                x1="14"
+                y1="52"
+                x2="366"
+                y2="52"
+                stroke="var(--rule)"
+                stroke-width="1"
+              />
+
+              <!-- Row 0: Pre-run rewind guard -->
+              <rect
+                x="14"
+                y="64"
+                width="352"
+                height="44"
+                rx="4"
+                fill="#edf2f5"
+                stroke="#4f6b84"
+                stroke-width="1.2"
+              />
+              <text
+                x="190"
+                y="82"
+                text-anchor="middle"
+                font-size="11"
+                font-weight="600"
+                fill="var(--ink-strong)"
+              >
+                Pre-run rewind guard (0 &lt; pos &lt; valid_len)
+              </text>
+              <text
+                x="190"
+                y="98"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink-muted)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                save + zero tail → activate guard
+              </text>
+
+              <!-- Connector Row 0 -> NPU Run -->
+              <line
+                x1="190"
+                y1="108"
+                x2="190"
+                y2="117"
+                stroke="#4f6b84"
+                stroke-width="1.4"
+              />
+              <polygon points="186.5,115 190,121 193.5,115" fill="#4f6b84" />
+
+              <!-- Row 1: Fixed-slot -> NPU Run -> Staging -->
+              <rect
+                x="14"
+                y="122"
+                width="116"
+                height="62"
+                rx="4"
+                fill="#edf2f5"
+                stroke="#4f6b84"
+                stroke-width="1.2"
+              />
+              <text
+                x="72"
+                y="141"
+                text-anchor="middle"
+                font-size="11"
+                font-weight="600"
+                fill="var(--ink-strong)"
+              >
+                Fixed-slot state
+              </text>
+              <text
+                x="72"
+                y="158"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                k_in, v_in
+              </text>
+              <text
+                x="72"
+                y="174"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink-muted)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                gdn_buf[cur]
+              </text>
+
+              <!-- Arrow 1 -->
+              <line
+                x1="130"
+                y1="153"
+                x2="142"
+                y2="153"
+                stroke="#4f6b84"
+                stroke-width="1.4"
+              />
+              <polygon points="140,149.5 146,153 140,156.5" fill="#4f6b84" />
+
+              <!-- NPU Run -->
+              <rect
+                x="147"
+                y="122"
+                width="86"
+                height="62"
+                rx="4"
+                fill="var(--surface-alt)"
+                stroke="var(--rule-strong)"
+                stroke-width="1.2"
+              />
+              <text
+                x="190"
+                y="142"
+                text-anchor="middle"
+                font-size="11"
+                font-weight="600"
+                fill="var(--ink-strong)"
+              >
+                NPU Run
+              </text>
+              <text
+                x="190"
+                y="159"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink-muted)"
+              >
+                static cap
+              </text>
+              <text
+                x="190"
+                y="174"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink-muted)"
+              >
+                FP16 slabs
+              </text>
+
+              <!-- Arrow 2 -->
+              <line
+                x1="233"
+                y1="153"
+                x2="245"
+                y2="153"
+                stroke="#4f6b84"
+                stroke-width="1.4"
+              />
+              <polygon points="243,149.5 249,153 243,156.5" fill="#4f6b84" />
+
+              <!-- Staging buffers -->
+              <rect
+                x="250"
+                y="122"
+                width="116"
+                height="62"
+                rx="4"
+                fill="#edf2f5"
+                stroke="#4f6b84"
+                stroke-width="1.2"
+                stroke-dasharray="4 2"
+              />
+              <text
+                x="308"
+                y="141"
+                text-anchor="middle"
+                font-size="11"
+                font-weight="600"
+                fill="var(--ink-strong)"
+              >
+                Staging output
+              </text>
+              <text
+                x="308"
+                y="158"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                k_new, v_new
+              </text>
+              <text
+                x="308"
+                y="174"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink-muted)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                gdn_buf[nxt]
+              </text>
+
+              <!-- Connector Staging -> Commit Gate -->
+              <path
+                d="M 308 184 L 308 196 L 190 196 L 190 203"
+                fill="none"
+                stroke="#4f6b84"
+                stroke-width="1.4"
+              />
+              <polygon points="186.5,201 190,207 193.5,201" fill="#4f6b84" />
+
+              <!-- Commit Gate -->
+              <rect
+                x="26"
+                y="208"
+                width="328"
+                height="48"
+                rx="4"
+                fill="var(--code-bg)"
+                stroke="var(--ink-strong)"
+                stroke-width="1.2"
+              />
+              <text
+                x="190"
+                y="227"
+                text-anchor="middle"
+                font-size="11"
+                font-weight="600"
+                fill="var(--ink-strong)"
+              >
+                Finiteness gates · before commit
+              </text>
+              <text
+                x="190"
+                y="244"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink-muted)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                hidden_out → FP16 outputs (0x7C00)
+              </text>
+
+              <!-- Fork Left: OK -> Commit -->
+              <path
+                d="M 114 256 L 114 269 L 98 269 L 98 279"
+                fill="none"
+                stroke="#2d5954"
+                stroke-width="1.4"
+              />
+              <polygon points="94.5,277 98,283 101.5,277" fill="#2d5954" />
+              <text
+                x="88"
+                y="273"
+                text-anchor="end"
+                font-size="10.5"
+                font-weight="600"
+                fill="#2d5954"
+              >
+                finite
+              </text>
+
+              <!-- Fork Right: Fail -> Rollback -->
+              <path
+                d="M 266 256 L 266 269 L 282 269 L 282 279"
+                fill="none"
+                stroke="#78443d"
+                stroke-width="1.4"
+              />
+              <polygon points="278.5,277 282,283 285.5,277" fill="#78443d" />
+              <text
+                x="292"
+                y="273"
+                text-anchor="start"
+                font-size="10.5"
+                font-weight="600"
+                fill="#78443d"
+              >
+                non-finite / err
+              </text>
+
+              <!-- Commit Box -->
+              <rect
+                x="14"
+                y="284"
+                width="168"
+                height="80"
+                rx="4"
+                fill="#e7f0ee"
+                stroke="#2d5954"
+                stroke-width="1.2"
+              />
+              <text
+                x="98"
+                y="302"
+                text-anchor="middle"
+                font-size="11"
+                font-weight="600"
+                fill="#2d5954"
+              >
+                Commit step
+              </text>
+              <text
+                x="98"
+                y="320"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                1. parity &amp; valid_len
+              </text>
+              <text
+                x="98"
+                y="337"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                2. guard.commit()
+              </text>
+              <text
+                x="98"
+                y="354"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink-muted)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                3. scatter k_new/v_new
+              </text>
+
+              <!-- Rollback Box -->
+              <rect
+                x="198"
+                y="284"
+                width="168"
+                height="80"
+                rx="4"
+                fill="#f4ecea"
+                stroke="#78443d"
+                stroke-width="1.2"
+              />
+              <text
+                x="282"
+                y="302"
+                text-anchor="middle"
+                font-size="11"
+                font-weight="600"
+                fill="#78443d"
+              >
+                Rollback (RAII)
+              </text>
+              <text
+                x="282"
+                y="320"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink)"
+              >
+                drop staged outputs
+              </text>
+              <text
+                x="282"
+                y="337"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                ~guard restores tail
+              </text>
+              <text
+                x="282"
+                y="354"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink-muted)"
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+              >
+                [pos..valid_len)
+              </text>
+
+              <!-- Footer invariant -->
+              <text
+                x="190"
+                y="384"
+                text-anchor="middle"
+                font-size="10.5"
+                fill="var(--ink-muted)"
+              >
+                On rewind abort or NaN, persistent KV stays intact or is restored.
+              </text>
+            </g>
+          </svg>
+          <figcaption>
+            Every stateful NPU call reads fixed-capacity slabs, writes into
+            disjoint staging buffers, and passes a valid-row FP16 finiteness
+            gate before committing new KV or recurrent state.
+          </figcaption>
+        </figure>
+
+        <p>
+          Prefix rewind is where persistent state gets tricky—and where our two
+          backends enforce slightly different bounds. QNN tracks
+          <code>valid_len</code> contiguity: it allows a
+          <code>pos == 0</code> reset, rejects jumps past
+          <code>valid_len</code>, and requires an explicit recurrent state
+          override to rewind. Core ML validates capacity bounds instead. On QNN,
+          <code>pos == 0</code> without an override resets the slot directly,
+          while <code>pos == 0</code> with an override over a non-empty prefix
+          feeds a zero KV buffer and clears persistent KV only after commit. For
+          a mid-stream rewind (<code>0 &lt; pos &lt; prev_valid_len</code>) with
+          an explicit override, QNN backs up and zeroes the stale KV tail
+          <code>[pos .. prev_valid_len)</code> <em>before</em> launching the
+          NPU, arms a scoped rollback guard, and on success follows a strict
+          commit order: verify outputs finite and advance state parity and
+          <code>valid_len</code>, disarm the guard, and only then scatter
+          <code>k_new</code> and <code>v_new</code> into persistent KV.
+        </p>
+
+        <div class="code-block">
+          <div class="code-label">
+            <span class="code-lang"
+              >C++ · plugins/voice-plugin-qnn/src/exec_recurrent.cpp</span
+            >
+            <div class="code-actions">
+              <span class="copy-status" role="status" aria-live="polite"></span>
+              <button
+                type="button"
+                class="copy-code"
+                aria-label="Copy C++ code"
+              >
+                Copy
+              </button>
+            </div>
+          </div>
+          <div
+            class="code-scroll"
+            tabindex="0"
+            role="region"
+            aria-label="C++ RAII KV tail rollback guard and post-run commit gate"
+          >
+            <pre><code><span class="tok-kw">struct</span> <span class="tok-type">RecurrentKvTailGuard</span> {
+    <span class="tok-type">uint16_t</span> *k_buf = <span class="tok-kw">nullptr</span>, *v_buf = <span class="tok-kw">nullptr</span>;
+    <span class="tok-kw">const</span> <span class="tok-type">uint16_t</span> *k_backup = <span class="tok-kw">nullptr</span>, *v_backup = <span class="tok-kw">nullptr</span>;
+    <span class="tok-type">size_t</span> kv_heads = <span class="tok-num">0</span>, max_seq = <span class="tok-num">0</span>, head_dim = <span class="tok-num">0</span>;
+    <span class="tok-type">uint32_t</span> pos = <span class="tok-num">0</span>, valid_len = <span class="tok-num">0</span>;
+    <span class="tok-type">bool</span> active = <span class="tok-kw">false</span>;
+    <span class="tok-kw">void</span> <span class="tok-fn">activate</span>(<span class="tok-type">uint16_t</span>* kb, <span class="tok-type">uint16_t</span>* vb,
+                  <span class="tok-kw">const</span> <span class="tok-type">uint16_t</span>* kbk, <span class="tok-kw">const</span> <span class="tok-type">uint16_t</span>* vbk,
+                  <span class="tok-type">size_t</span> heads, <span class="tok-type">size_t</span> cap, <span class="tok-type">size_t</span> hd,
+                  <span class="tok-type">uint32_t</span> p, <span class="tok-type">uint32_t</span> vlen) <span class="tok-kw">noexcept</span> {
+        k_buf = kb; v_buf = vb; k_backup = kbk; v_backup = vbk;
+        kv_heads = heads; max_seq = cap; head_dim = hd;
+        pos = p; valid_len = vlen; active = <span class="tok-kw">true</span>;
+    }
+    <span class="tok-kw">void</span> <span class="tok-fn">commit</span>() <span class="tok-kw">noexcept</span> { active = <span class="tok-kw">false</span>; }
+    ~<span class="tok-fn">RecurrentKvTailGuard</span>() <span class="tok-kw">noexcept</span> {
+        <span class="tok-kw">if</span> (active) {
+            voice_qnn::<span class="tok-fn">restore_recurrent_kv_tail_u16</span>(
+                k_buf, v_buf, k_backup, v_backup,
+                kv_heads, max_seq, head_dim, pos, valid_len);
+        }
+    }
+} kv_tail_guard;
+
+<span class="tok-kw">if</span> (!is_reset &amp;&amp; g_in != <span class="tok-kw">nullptr</span> &amp;&amp; pos &lt; prev_valid_len) {
+    <span class="tok-kw">if</span> (!voice_qnn::<span class="tok-fn">save_and_zero_recurrent_kv_tail_u16</span>(
+            slot.k_buf.<span class="tok-fn">data</span>(), slot.v_buf.<span class="tok-fn">data</span>(),
+            &amp;bank.k_tail_backup, &amp;bank.v_tail_backup,
+            spec.kv_heads, spec.max_seq, spec.head_dim, pos, prev_valid_len)) {
+        <span class="tok-kw">return</span> <span class="tok-sym">VOICE_ACCEL_ERR_INVALID</span>;
+    }
+    kv_tail_guard.<span class="tok-fn">activate</span>(
+        slot.k_buf.<span class="tok-fn">data</span>(), slot.v_buf.<span class="tok-fn">data</span>(),
+        bank.k_tail_backup.<span class="tok-fn">data</span>(), bank.v_tail_backup.<span class="tok-fn">data</span>(),
+        spec.kv_heads, spec.max_seq, spec.head_dim, pos, prev_valid_len);
+}
+
+active_session-&gt;<span class="tok-fn">Run</span>(<span class="tok-cmt">/* ... */</span>);
+
+<span class="tok-cmt">// 1. Check hidden_out, then FP16 recurrent outputs, before advancing parity / valid_len.</span>
+<span class="tok-kw">if</span> (!<span class="tok-fn">all_finite</span>(h_out-&gt;data, h_elems)) {
+    <span class="tok-kw">return</span> <span class="tok-sym">VOICE_ACCEL_ERR_RUNTIME</span>;  <span class="tok-cmt">// destructor restores KV tail</span>
+}
+<span class="tok-kw">if</span> (!voice_qnn::<span class="tok-fn">try_commit_recurrent_step</span>(
+        &amp;slot.gdn_parity, &amp;slot.valid_len, pos, <span class="tok-kw">static_cast</span>&lt;<span class="tok-type">uint32_t</span>&gt;(n), nxt,
+        slot.gdn_buf[nxt].<span class="tok-fn">data</span>(), gdn_elems,  <span class="tok-cmt">// next recurrent state</span>
+        bank.k_new_buf.<span class="tok-fn">data</span>(), bank.v_new_buf.<span class="tok-fn">data</span>(), kv_new_elems,
+        bank.tap_out_buf.<span class="tok-fn">data</span>(), tap_elems,
+        bank.trace_out_buf.<span class="tok-fn">data</span>(), tr_elems)) {
+    <span class="tok-kw">return</span> <span class="tok-sym">VOICE_ACCEL_ERR_RUNTIME</span>;  <span class="tok-cmt">// checks FP16 recurrent outputs</span>
+}
+
+<span class="tok-cmt">// 2. Disarm rollback guard, then scatter k_new/v_new into persistent KV.</span>
+kv_tail_guard.<span class="tok-fn">commit</span>();
+<span class="tok-kw">const</span> <span class="tok-type">size_t</span> row_u16 = n * spec.head_dim;
+<span class="tok-kw">for</span> (<span class="tok-type">size_t</span> head = <span class="tok-num">0</span>; head &lt; spec.kv_heads; ++head) {
+    <span class="tok-kw">const</span> <span class="tok-type">size_t</span> src_off = head * row_u16;
+    <span class="tok-kw">const</span> <span class="tok-type">size_t</span> dst_off = (head * spec.max_seq + pos) * spec.head_dim;
+    std::<span class="tok-fn">memcpy</span>(slot.k_buf.<span class="tok-fn">data</span>() + dst_off, bank.k_new_buf.<span class="tok-fn">data</span>() + src_off, row_u16 * <span class="tok-kw">sizeof</span>(<span class="tok-type">uint16_t</span>));
+    std::<span class="tok-fn">memcpy</span>(slot.v_buf.<span class="tok-fn">data</span>() + dst_off, bank.v_new_buf.<span class="tok-fn">data</span>() + src_off, row_u16 * <span class="tok-kw">sizeof</span>(<span class="tok-type">uint16_t</span>));
+}</code></pre>
+          </div>
+        </div>
+
+        <p>
+          Inside <code>try_commit_recurrent_step</code>, state parity flips
+          and <code>valid_len</code> advances only after every staged FP16
+          recurrent output passes finiteness checks. Core ML enforces the same
+          discipline across
+          all required outputs and any requested optional outputs before
+          swapping recurrent buffers and scattering the new KV rows. If a
+          multi-chunk prefill fails halfway through after already committing an
+          earlier chunk, Core ML drops the slot outright rather than leaving
+          half-updated state behind.
+        </p>
+
+        <h2>3. Don’t Poison Valid State with Padding Garbage</h2>
+
+        <p>
+          Strict finiteness checks quickly expose an edge case on fixed-batch
+          append graphs: unused padding rows can hold garbage that will never
+          enter the cache. When a KV-append subgraph compiles for a static chunk
+          width (such as <code>n = 4</code> on Core ML, or padded append
+          siblings on QNN) and the caller supplies
+          <code>take &lt; batch_n</code> valid tokens, the trailing rows
+          <code>take..batch_n</code> are zero-padded on input and discarded on
+          output. Scanning the entire <code>k_new</code> buffer can
+          false-positive on an unused tail row and abort a valid step.
+        </p>
+
+        <p>
+          Both backends therefore restrict their FP16 scan to the exact prefix
+          rows <code>0..take</code> that will be committed in each KV plane.
+          Testing the IEEE-754 FP16 exponent mask directly
+          (<code>(b &amp; 0x7C00) == 0x7C00</code>) catches <code>+Inf</code>,
+          <code>-Inf</code>, quiet <code>NaN</code>, and signaling
+          <code>NaN</code> with zero floating-point conversion cost.
+        </p>
+
+        <div class="code-block">
+          <div class="code-label">
+            <span class="code-lang"
+              >Rust · crates/voice-apple-coreml/src/layout.rs</span
+            >
+            <div class="code-actions">
+              <span class="copy-status" role="status" aria-live="polite"></span>
+              <button
+                type="button"
+                class="copy-code"
+                aria-label="Copy Rust code"
+              >
+                Copy
+              </button>
+            </div>
+          </div>
+          <div
+            class="code-scroll"
+            tabindex="0"
+            role="region"
+            aria-label="Rust padding-safe FP16 finiteness check for fixed-batch KV planes"
+          >
+            <pre><code><span class="tok-kw">pub</span>(<span class="tok-kw">crate</span>) <span class="tok-kw">fn</span> <span class="tok-fn">check_f16_slice_finite</span>(label: &amp;<span class="tok-type">str</span>, slice: &amp;[<span class="tok-type">u16</span>]) -&gt; <span class="tok-type">Result</span>&lt;(), <span class="tok-type">TtsError</span>&gt; {
+    <span class="tok-kw">if let</span> <span class="tok-type">Some</span>((idx, &amp;bits)) = slice.<span class="tok-fn">iter</span>().<span class="tok-fn">enumerate</span>().<span class="tok-fn">find</span>(|(_, &amp;b)| (b &amp; <span class="tok-num">0x7C00</span>) == <span class="tok-num">0x7C00</span>) {
+        <span class="tok-kw">return</span> <span class="tok-type">Err</span>(<span class="tok-type">TtsError</span>::<span class="tok-fn">Internal</span>(<span class="tok-fn">format!</span>(<span class="tok-str">"{label}: non-finite 0x{bits:04X} at {idx}"</span>)));
+    }
+    <span class="tok-type">Ok</span>(())
+}
+
+<span class="tok-kw">pub</span>(<span class="tok-kw">crate</span>) <span class="tok-kw">fn</span> <span class="tok-fn">check_dspark_kv_valid_rows_finite</span>(
+    label: &amp;<span class="tok-type">str</span>, kv_new: &amp;[<span class="tok-type">u16</span>], take: <span class="tok-type">usize</span>, batch_n: <span class="tok-type">usize</span>,
+) -&gt; <span class="tok-type">Result</span>&lt;(), <span class="tok-type">TtsError</span>&gt; {
+    <span class="tok-kw">const</span> <span class="tok-sym">PLANES</span>: <span class="tok-type">usize</span> = <span class="tok-num">5</span> * <span class="tok-num">2</span>;
+    <span class="tok-kw">const</span> <span class="tok-sym">HD</span>: <span class="tok-type">usize</span> = <span class="tok-num">256</span>;
+    <span class="tok-cmt">// ... bounds and overflow checks omitted ...</span>
+    <span class="tok-kw">let</span> valid_elems = take * <span class="tok-sym">HD</span>;
+    <span class="tok-kw">for</span> p <span class="tok-kw">in</span> <span class="tok-num">0</span>..<span class="tok-sym">PLANES</span> {
+        <span class="tok-kw">let</span> start = p * batch_n * <span class="tok-sym">HD</span>;
+        <span class="tok-fn">check_f16_slice_finite</span>(label, &amp;kv_new[start..start + valid_elems])?;
+    }
+    <span class="tok-type">Ok</span>(())
+}</code></pre>
+          </div>
+        </div>
+
+        <h2>4. Zero-Copy Where It Pays, Boring CPU I/O Where It Doesn’t</h2>
+
+        <p>
+          Our nastiest KV-cache bug on Android had nothing to do with math or
+          state transitions. It came from enabling zero-copy shared memory
+          (<code>QnnHtpShared</code>) on a tiny KV-append subgraph alongside CPU
+          inputs on Xiaomi 15’s Hexagon v79 (ORT 1.29).
+        </p>
+
+        <p>
+          The draft decoder holds <code>20–40 MiB</code> of K+V input capacity.
+          Its smaller <code>hidden_in</code> and <code>ctrl_in</code> tensors
+          stay in CPU memory while only the large KV slabs optionally use
+          <code>QnnHtpShared</code>, with a CPU fallback. At tens of megabytes,
+          avoiding extra copies pays for itself immediately.
+        </p>
+
+        <p>
+          The KV-append subgraph lives at the opposite scale: a single-row
+          (<code>n = 1</code>) append moves only <code>31 KiB</code> total. When
+          we placed <code>taps_in</code> in <code>QnnHtpShared</code> while
+          leaving <code>rope_in</code> in standard CPU memory, Hexagon
+          silently corrupted <code>rope_in</code>. Worse, the bug was
+          asymmetric: <code>v_new</code> stayed at cosine
+          <code>1.000000</code>, while <code>k_new</code> dropped to
+          <code>0.783435</code>.
+        </p>
+
+        <figure class="table-figure">
+          <div
+            class="table-wrap"
+            tabindex="0"
+            role="region"
+            aria-label="Xiaomi 15 Hexagon v79 QnnHtpShared versus uniform CPU I/O comparison"
+          >
+            <table class="compare-table compare-table--3data">
+              <thead>
+                <tr>
+                  <th scope="col">Subgraph &amp; I/O Mode</th>
+                  <th scope="col">Size / Call</th>
+                  <th scope="col">Accuracy vs. CPU FP16</th>
+                  <th scope="col">Policy</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <strong>Draft decoder</strong> · primary KV
+                  </th>
+                  <td data-label="Size / Call">
+                    <span class="metric-val"><code>20–40 MiB</code></span>
+                    <span class="metric-sub"
+                      >K+V capacity · 5×2×cap×256 FP16 × 2</span
+                    >
+                  </td>
+                  <td data-label="Accuracy">
+                    <span class="metric-val">Clean</span>
+                    <span class="metric-sub"
+                      ><code>hidden_in</code>/<code>ctrl_in</code> on CPU; KV
+                      shared</span
+                    >
+                  </td>
+                  <td data-label="Policy">
+                    <span class="metric-val"><code>QnnHtpShared</code></span>
+                    <span class="metric-sub">CPU fallback</span>
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <strong>Draft KV-append</strong> · mixed I/O
+                  </th>
+                  <td data-label="Size / Call">
+                    <span class="metric-val"><code>31 KiB</code></span>
+                    <span class="metric-sub"
+                      >n=1 (20+1+5+5 KiB) · 124 KiB at n=4</span
+                    >
+                  </td>
+                  <td data-label="Accuracy">
+                    <span class="metric-val"
+                      ><code>k_new</code> <code>0.783435</code></span
+                    >
+                    <span class="metric-sub"
+                      >max_abs <code>11.41</code> · <code>v_new</code>
+                      <code>1.000000</code></span
+                    >
+                  </td>
+                  <td data-label="Policy">
+                    <span class="metric-val">Banned</span>
+                    <span class="metric-sub">silent RoPE corruption</span>
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row" class="change-cell">
+                    <strong>Draft KV-append</strong> · CPU I/O
+                  </th>
+                  <td data-label="Size / Call">
+                    <span class="metric-val"><code>31 KiB</code></span>
+                    <span class="metric-sub"
+                      >n=1 (31,744 B) · 124 KiB at n=4</span
+                    >
+                  </td>
+                  <td data-label="Accuracy">
+                    <span class="metric-val"
+                      ><code>k_new</code> <code>1.000000</code></span
+                    >
+                    <span class="metric-sub"
+                      >max_abs <code>0.0078</code></span
+                    >
+                  </td>
+                  <td data-label="Policy">
+                    <span class="metric-val">CPU I/O</span>
+                    <span class="metric-sub">zero measurable overhead</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <figcaption>
+            Xiaomi 15 (Hexagon v79, ORT 1.29) measurements comparing optional
+            <code>QnnHtpShared</code> KV slabs against mixed and uniform CPU I/O
+            on the KV-append subgraph (<code>taps_in</code> shared with
+            <code>rope_in</code> on CPU triggered the corruption).
+          </figcaption>
+        </figure>
+
+        <p>
+          Once we switched the append graph to uniform CPU I/O,
+          <code>k_new</code>’s cosine similarity returned to
+          <code>1.000000</code> (<code>max_abs = 0.0078</code>) with zero
+          measurable overhead. The rule we carry forward is simple:
+          shared-memory
+          allocators have to earn their complexity in megabytes. Keep zero-copy
+          for large KV slabs, leave tiny append paths on uniform CPU I/O, and
+          isolate vendor allocator quirks inside the vendor plugin while keeping
+          the transactional static-shape state machine consistent across our
+          recurrent LM and draft paths on both mobile backends.
+        </p>
+
+        <hr class="article-divider" />
+
+        <p>
+          The core implementations live in
+          <a
+            href="https://github.com/keanji-x/bellbird/blob/main/plugins/voice-plugin-qnn/src/exec_recurrent.cpp"
+            target="_blank"
+            rel="noopener"
+            ><code>exec_recurrent.cpp</code></a
+          >,
+          <a
+            href="https://github.com/keanji-x/bellbird/blob/main/crates/voice-apple-coreml/src/layout.rs"
+            target="_blank"
+            rel="noopener"
+            ><code>layout.rs</code></a
+          >, and
+          <a
+            href="https://github.com/keanji-x/bellbird/blob/main/plugins/voice-plugin-qnn/graph_plan.h"
+            target="_blank"
+            rel="noopener"
+            ><code>graph_plan.h</code></a
+          >
+          in the public
+          <a
+            href="https://github.com/keanji-x/bellbird"
+            target="_blank"
+            rel="noopener"
+            ><code>keanji-x/bellbird</code></a
+          >
+          repository. For the surrounding Apple Silicon bring-up notes, see
+          <a href="../coreml-ane-checklist/">the Core ML ANE checklist</a> and
+          <a href="../porting-ace-music-apple-silicon/"
+            >Porting ACE Music v1 Flash to Apple Silicon</a
+          >.
+        </p>
+
+        <p>
+          Curious how it sounds? Listen to offline music samples generated
+          on-device with <a href="../../en.html">bellbird</a>.
+        </p>
+      </article>
+    </main>
+
+    <footer class="site-footer">
+      <span>bellbird · Open-source offline neural audio</span>
+      <div class="footer-links">
+        <a href="../feed.xml">RSS</a>
+        <a href="../">← All articles</a>
+        <a href="../../">bellbird home</a>
+        <a
+          href="https://github.com/keanji-x/bellbird"
+          target="_blank"
+          rel="noopener"
+          >GitHub ↗</a
+        >
+      </div>
+    </footer>
+  </body>
+</html>
