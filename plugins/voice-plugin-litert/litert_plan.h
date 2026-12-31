@@ -690,18 +690,21 @@ inline bool resolve_app_cache_root_and_gen_from_cache_dir(
 
 inline std::string resolve_litert_compile_cache_dir(
     const std::string& cache_dir,
-    const std::string& litert_version_tag
+    const std::string& litert_version_tag,
+    const std::string& subgraph_id
 ) {
     const std::string ver_tag = sanitize_version_tag(litert_version_tag);
     std::string app_cache_dir;
     std::string gen_name;
-    if (ver_tag.empty() ||
+    if (ver_tag.empty() || !is_safe_subgraph_id(subgraph_id) ||
         !resolve_app_cache_root_and_gen_from_cache_dir(cache_dir, &app_cache_dir, &gen_name)) {
         return std::string();
     }
     return voice_qnn::join_path_simple(
-        voice_qnn::join_path_simple(app_cache_dir, "litert_compile_cache"),
-        ver_tag + "_" + gen_name);
+        voice_qnn::join_path_simple(
+            voice_qnn::join_path_simple(app_cache_dir, "litert_compile_cache"),
+            ver_tag + "_" + gen_name),
+        subgraph_id);
 }
 
 inline std::string sha256_bytes_hex(const uint8_t* data, size_t len);
@@ -929,14 +932,7 @@ struct ScopedFd {
     ScopedFd(ScopedFd&& other) noexcept : fd(other.fd) {
         other.fd = -1;
     }
-    ScopedFd& operator=(ScopedFd&& other) noexcept {
-        if (this != &other) {
-            if (fd >= 0) ::close(fd);
-            fd = other.fd;
-            other.fd = -1;
-        }
-        return *this;
-    }
+    ScopedFd& operator=(ScopedFd&&) = delete;
 };
 
 struct ScopedFlock {
@@ -1704,9 +1700,13 @@ inline bool verify_litert_bundle_manifest(
 
 struct CompileCacheEntry {
     std::string rel_path;
+    uint64_t    dev = 0u;
+    uint64_t    ino = 0u;
     uint64_t    size = 0u;
     int64_t     mtime_sec = 0;
     int64_t     mtime_nsec = 0;
+    int64_t     ctime_sec = 0;
+    int64_t     ctime_nsec = 0;
 };
 
 using CompileCacheSnapshot = std::vector<CompileCacheEntry>;
@@ -1757,8 +1757,11 @@ inline bool snapshot_compile_cache_dir_walk(
         return false;
     }
     while (true) {
-        errno = 0;
-        const struct dirent* entry = ::readdir(dir.dir);
+        const struct dirent* entry = nullptr;
+        do {
+            errno = 0;
+            entry = ::readdir(dir.dir);
+        } while (entry == nullptr && errno == EINTR);
         if (entry == nullptr) {
             if (errno != 0) {
                 return false;
@@ -1782,13 +1785,19 @@ inline bool snapshot_compile_cache_dir_walk(
             }
             CompileCacheEntry rec;
             rec.rel_path = prefix.empty() ? std::string(dname) : (prefix + "/" + dname);
+            rec.dev = static_cast<uint64_t>(st.st_dev);
+            rec.ino = static_cast<uint64_t>(st.st_ino);
             rec.size = static_cast<uint64_t>(st.st_size);
 #if defined(__APPLE__)
             rec.mtime_sec = static_cast<int64_t>(st.st_mtimespec.tv_sec);
             rec.mtime_nsec = static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+            rec.ctime_sec = static_cast<int64_t>(st.st_ctimespec.tv_sec);
+            rec.ctime_nsec = static_cast<int64_t>(st.st_ctimespec.tv_nsec);
 #else
             rec.mtime_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
             rec.mtime_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+            rec.ctime_sec = static_cast<int64_t>(st.st_ctim.tv_sec);
+            rec.ctime_nsec = static_cast<int64_t>(st.st_ctim.tv_nsec);
 #endif
             out->push_back(std::move(rec));
         } else if (S_ISDIR(st.st_mode) && depth < max_depth) {
@@ -1797,7 +1806,7 @@ inline bool snapshot_compile_cache_dir_walk(
                 prefix.empty() ? std::string(dname) : (prefix + "/" + dname);
             ScopedFd sub_fd(openat_retry_eintr(dfd, dname, kSubDirFlags));
             if (sub_fd.fd < 0) {
-                if (errno == ENOENT || errno == ELOOP || errno == ENOTDIR) {
+                if (errno == ENOENT) {
                     continue;
                 }
                 return false;
@@ -1843,30 +1852,56 @@ inline bool snapshot_compile_cache_dir(
     return true;
 }
 
-// A rare concurrent write by another process into the shared cache dir at worst
+// Precondition: `before` and `after` are sorted by `rel_path` ascending
+// (guaranteed by `snapshot_compile_cache_dir`).
+// A rare concurrent write by another process into a shared cache dir at worst
 // triggers one idempotent, fail-closed cache reload.
 inline bool compile_cache_snapshot_mutated(
     const CompileCacheSnapshot& before,
     const CompileCacheSnapshot& after
 ) noexcept {
+    size_t bi = 0u;
     for (const auto& entry : after) {
         if (entry.size == 0u) {
             continue;
         }
-        bool unchanged = false;
-        for (const auto& prev : before) {
-            if (prev.rel_path == entry.rel_path) {
-                unchanged = (prev.size == entry.size &&
-                             prev.mtime_sec == entry.mtime_sec &&
-                             prev.mtime_nsec == entry.mtime_nsec);
-                break;
-            }
+        while (bi < before.size() && before[bi].rel_path < entry.rel_path) {
+            ++bi;
         }
-        if (!unchanged) {
+        if (bi == before.size() || before[bi].rel_path != entry.rel_path) {
             return true;
         }
+        const auto& prev = before[bi];
+        if (prev.dev != entry.dev ||
+            prev.ino != entry.ino ||
+            prev.size != entry.size ||
+            prev.mtime_sec != entry.mtime_sec ||
+            prev.mtime_nsec != entry.mtime_nsec ||
+            prev.ctime_sec != entry.ctime_sec ||
+            prev.ctime_nsec != entry.ctime_nsec) {
+            return true;
+        }
+        ++bi;
     }
     return false;
+}
+
+// Shared orchestrator enforcing at most one cold-cache teardown + reload pass.
+template <typename CompileFn, typename CacheMutatedFn, typename ReclaimFn>
+inline int32_t run_compile_with_single_cold_cache_reload(
+    CompileFn&&      compile_fn,
+    CacheMutatedFn&& cache_mutated_fn,
+    ReclaimFn&&      reclaim_fn
+) {
+    const int32_t rc = compile_fn(/*is_reload=*/false);
+    if (rc != VOICE_ACCEL_OK) {
+        return rc;
+    }
+    if (!cache_mutated_fn()) {
+        return VOICE_ACCEL_OK;
+    }
+    reclaim_fn();
+    return compile_fn(/*is_reload=*/true);
 }
 
 // ---------------------------------------------------------------------------

@@ -253,24 +253,31 @@ std::string compute_litert_cache_key_tag(const std::string& lib_litert_path, con
 bool ensure_writable_compile_cache_dir(
     const std::string& cache_dir,
     const std::string& cache_key_tag,
+    const std::string& subgraph_id,
     std::string*       out_dir
 ) {
     if (out_dir == nullptr) return false;
     out_dir->clear();
     const std::string resolved = voice_litert::resolve_litert_compile_cache_dir(
-        cache_dir, cache_key_tag);
+        cache_dir, cache_key_tag, subgraph_id);
     if (resolved.empty()) {
         return false;
     }
-    // Create missing parent (e.g. `<app_cache_dir>/litert_compile_cache`) and leaf safely.
-    const size_t slash = resolved.rfind('/');
-    if (slash != std::string::npos && slash > 0) {
-        const std::string parent = resolved.substr(0, slash);
-        if (!ensure_single_non_symlink_dir(parent)) {
-            return false;
-        }
+    // Create `<app_cache_dir>/litert_compile_cache`, `<ver_tag>_<gen_name>`, and
+    // per-subgraph leaf `<subgraph_id>` sequentially without following symlinks.
+    const size_t slash_sg = resolved.rfind('/');
+    if (slash_sg == std::string::npos || slash_sg == 0) {
+        return false;
     }
-    if (!ensure_single_non_symlink_dir(resolved)) {
+    const std::string gen_dir = resolved.substr(0, slash_sg);
+    const size_t slash_gen = gen_dir.rfind('/');
+    if (slash_gen == std::string::npos || slash_gen == 0) {
+        return false;
+    }
+    const std::string cache_root = gen_dir.substr(0, slash_gen);
+    if (!ensure_single_non_symlink_dir(cache_root) ||
+        !ensure_single_non_symlink_dir(gen_dir) ||
+        !ensure_single_non_symlink_dir(resolved)) {
         return false;
     }
     if (::access(resolved.c_str(), W_OK | X_OK) != 0) {
@@ -908,28 +915,31 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         compile_ctx.runtime_dir = rdir;
         compile_ctx.kind = kind;
         compile_ctx.active_vendor = active_vendor;
-        ensure_writable_compile_cache_dir(cdir, cache_key_tag, &compile_ctx.compiler_cache_dir);
+        ensure_writable_compile_cache_dir(
+            cdir, cache_key_tag, sg, &compile_ctx.compiler_cache_dir);
 
         // 3-6. Create environment & model, reflect signature 0 into pure value copies, compile
-        //      under `g_compile_mutex`, and enforce non-CPU full acceleration.
+        //      under `g_compile_mutex`, and enforce non-CPU full acceleration. On a cold JIT
+        //      compile that persists new/updated cache artifact(s), tear down compile-time arena
+        //      state, release allocator pages, and reload ONCE against the warm disk cache.
         SignatureReflection sig_refl;
         bool cache_mutated = false;
-        int32_t rc = create_env_model_and_compile(
-            h.get(), compile_ctx, &sig_refl, &cache_mutated);
+        const int32_t rc = voice_litert::run_compile_with_single_cold_cache_reload(
+            [&](bool is_reload) {
+                return create_env_model_and_compile(
+                    h.get(),
+                    compile_ctx,
+                    is_reload ? nullptr : &sig_refl,
+                    is_reload ? nullptr : &cache_mutated);
+            },
+            [&]() { return cache_mutated; },
+            [&]() {
+                h->destroy_compile_state();
+                h->model_map.advise_dontneed();
+                reclaim_allocator_pages();
+            });
         if (rc != VOICE_ACCEL_OK) {
             return rc;
-        }
-
-        // Cold JIT compile persisted new/updated cache artifact(s): tear down compile-time
-        // arena state, release allocator pages, and reload ONCE against the warm disk cache.
-        if (cache_mutated) {
-            h->destroy_compile_state();
-            h->model_map.advise_dontneed();
-            reclaim_allocator_pages();
-            rc = create_env_model_and_compile(h.get(), compile_ctx, nullptr, nullptr);
-            if (rc != VOICE_ACCEL_OK) {
-                return rc;
-            }
         }
 
         // 7. Allocate managed I/O tensor buffers matching compiled model requirements using the
