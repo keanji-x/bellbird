@@ -1884,3 +1884,122 @@ fn generate_streaming_with_stats_tracks_used_cpu_tail() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn ming_stream_observation_records_accel_or_cpu_fallback_accurately() {
+    let mut out = [0.0; 128];
+
+    // Healthy NPU LM run -> (Accel, false).
+    let healthy = PieceStats {
+        used_npu_lm: true,
+        ..Default::default()
+    };
+    let obs_healthy = observation::Observation::default();
+    let (used_accel, fallback) = obs_healthy
+        .update(|s| finalize_stream_lm_observation(s, &healthy, false, false));
+    assert!(used_accel);
+    assert!(!fallback);
+    assert_eq!(obs_healthy.encode(&mut out), 36 + observation::Op::ALL.len() * 10);
+    assert_eq!(out[34], observation::StreamLmBackend::Accel as u8 as f64);
+    assert_eq!(out[35], 0.0);
+
+    // Design-intended CPU tail (prompt > cap, no fault fallback) stays (Accel, false).
+    let normal_tail = PieceStats {
+        used_npu_lm: true,
+        used_cpu_tail: true,
+        ..Default::default()
+    };
+    let obs_tail = observation::Observation::default();
+    let (used_accel, fallback) = obs_tail
+        .update(|s| finalize_stream_lm_observation(s, &normal_tail, false, false));
+    assert!(used_accel);
+    assert!(!fallback);
+    assert_eq!(obs_tail.encode(&mut out), 36 + observation::Op::ALL.len() * 10);
+    assert_eq!(out[34], observation::StreamLmBackend::Accel as u8 as f64);
+    assert_eq!(out[35], 0.0);
+
+    // Forced CPU LM -> (Cpu, false).
+    let obs_forced_cpu = observation::Observation::default();
+    let (used_accel, fallback) = obs_forced_cpu
+        .update(|s| finalize_stream_lm_observation(s, &healthy, true, false));
+    assert!(!used_accel);
+    assert!(!fallback);
+    assert_eq!(obs_forced_cpu.encode(&mut out), 36 + observation::Op::ALL.len() * 10);
+    assert_eq!(out[34], observation::StreamLmBackend::Cpu as u8 as f64);
+    assert_eq!(out[35], 0.0);
+
+    // Pure-CPU run without force_cpu_lm or fault fallback -> (Cpu, false).
+    let pure_cpu = PieceStats::default();
+    let obs_pure_cpu = observation::Observation::default();
+    let (used_accel, fallback) = obs_pure_cpu
+        .update(|s| finalize_stream_lm_observation(s, &pure_cpu, false, false));
+    assert!(!used_accel);
+    assert!(!fallback);
+    assert_eq!(obs_pure_cpu.encode(&mut out), 36 + observation::Op::ALL.len() * 10);
+    assert_eq!(out[34], observation::StreamLmBackend::Cpu as u8 as f64);
+    assert_eq!(out[35], 0.0);
+
+    // Error-path merge preserves fallback state and pure-CPU defaults before finalize.
+    let mut err_total_fb = PieceStats::default();
+    err_total_fb.merge(&PieceStats {
+        used_npu_lm: true,
+        fallback_triggered: true,
+        ..Default::default()
+    });
+    let obs_err_fb = observation::Observation::default();
+    let (used_accel, fallback) = obs_err_fb
+        .update(|s| finalize_stream_lm_observation(s, &err_total_fb, false, false));
+    assert!(!used_accel);
+    assert!(fallback);
+    assert_eq!(obs_err_fb.encode(&mut out), 36 + observation::Op::ALL.len() * 10);
+    assert_eq!(out[34], observation::StreamLmBackend::Cpu as u8 as f64);
+    assert_eq!(out[35], 1.0);
+
+    let mut err_total_cpu = PieceStats::default();
+    err_total_cpu.merge(&PieceStats::default());
+    let obs_err_cpu = observation::Observation::default();
+    let (used_accel, fallback) = obs_err_cpu
+        .update(|s| finalize_stream_lm_observation(s, &err_total_cpu, false, false));
+    assert!(!used_accel);
+    assert!(!fallback);
+    assert_eq!(obs_err_cpu.encode(&mut out), 36 + observation::Op::ALL.len() * 10);
+    assert_eq!(out[34], observation::StreamLmBackend::Cpu as u8 as f64);
+    assert_eq!(out[35], 0.0);
+
+    // LM fault fallback (both mid-stream fallback_triggered and poisoned health) -> (Cpu, true).
+    for (stats, poisoned) in [
+        (
+            PieceStats {
+                used_npu_lm: true,
+                fallback_triggered: true,
+                ..Default::default()
+            },
+            true,
+        ),
+        (
+            PieceStats {
+                used_npu_lm: false,
+                fallback_triggered: true,
+                ..Default::default()
+            },
+            false,
+        ),
+        (
+            PieceStats {
+                used_npu_lm: true,
+                fallback_triggered: false,
+                ..Default::default()
+            },
+            true,
+        ),
+    ] {
+        let obs_fb = observation::Observation::default();
+        let (used_accel, fallback) = obs_fb
+            .update(|s| finalize_stream_lm_observation(s, &stats, false, poisoned));
+        assert!(!used_accel);
+        assert!(fallback);
+        assert_eq!(obs_fb.encode(&mut out), 36 + observation::Op::ALL.len() * 10);
+        assert_eq!(out[34], observation::StreamLmBackend::Cpu as u8 as f64);
+        assert_eq!(out[35], 1.0);
+    }
+}

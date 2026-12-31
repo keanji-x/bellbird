@@ -14,6 +14,7 @@ internal fun previousBreadcrumb(word: Long): Breadcrumb? {
 }
 
 internal enum class Backend { MISSING, HTP, CPU, FAILED, PLUGIN, UNKNOWN }
+internal enum class StreamLmBackend { UNKNOWN, ACCEL, CPU }
 internal enum class Anchor { NONE, BUNDLED, COLD_GEN, CLONED, DESIGNED, UNKNOWN, IMPORTED }
 internal enum class Verdict {
     HEALTHY, SUBGRAPH_ANOMALY, STREAM_BOUNDARY_ARTIFACT, ANCHOR_CONTAMINATED,
@@ -45,6 +46,8 @@ internal data class Observation(
     val anchorHealthy: Boolean?, val style: Boolean, val speed: Int, val scaler: Boolean,
     val boundary: Long, val totalMs: Double?, val auditMs: Double,
     val firstPatchMs: Double?, val firstEmitMs: Double?, val setupMs: Double?, val anchorFailed: Boolean?,
+    val streamLmBackend: StreamLmBackend = StreamLmBackend.UNKNOWN,
+    val streamFallbackTriggered: Boolean? = null,
 )
 
 // Private v2 numeric wire format. Accept appended scalars and longer operator rows.
@@ -79,6 +82,16 @@ internal fun decodeObservation(a: DoubleArray?): Observation? {
                 if (calls == 0L) null else number(i + 8), flag(i + 9),
             )
         }
+        val streamLmBackend = if (header > 34) {
+            when (code(34)) {
+                1 -> StreamLmBackend.ACCEL
+                2 -> StreamLmBackend.CPU
+                else -> StreamLmBackend.UNKNOWN
+            }
+        } else {
+            StreamLmBackend.UNKNOWN
+        }
+        val streamFallbackTriggered = if (header > 35) flag(35) else null
         Observation(
             ops, number(4), number(5), number(6), number(7), number(8),
             count(9), flag(10), flag(11), number(12), number(13), count(14),
@@ -87,6 +100,8 @@ internal fun decodeObservation(a: DoubleArray?): Observation? {
             if (a[19] == -1.0) null else flag(19), flag(20), code(21), flag(22),
             count(23), time(24), number(25), time(26), time(27), time(28),
             if (header > 29) flag(29) else null,
+            streamLmBackend,
+            streamFallbackTriggered,
         )
     } catch (_: IllegalArgumentException) {
         null
@@ -119,6 +134,19 @@ internal fun verdict(s: StreamFacts, modelFamily: ModelFamily = ModelFamily.UNKN
     if (pcm.hardJumpCount > 0 || pcm.peakAbs == 0 || pcm.clipCount > 0 || pcm.quarters.any {
             it != null && (it.hf ?: 0.0) >= 0.65 && it.db > -65
         }) return Verdict.PCM_ANOMALY
+    // Ming uses built-in IP voices (anchorHealthy == null) and its own subgraphs
+    // rather than VoxCPM2's fixed operator slots 1..5; require per-stream LM
+    // acceleration and zero fault fallback instead.
+    if (modelFamily == ModelFamily.MING) {
+        if (o.limit || !o.eos || o.patches == 0L || o.totalMs == null ||
+            s.firstPcmMs == null || !s.audioMs.isFinite() || s.audioMs <= 0.0 ||
+            o.streamLmBackend == StreamLmBackend.UNKNOWN || o.streamFallbackTriggered == null)
+            return Verdict.INCOMPLETE
+        if (o.streamLmBackend != StreamLmBackend.ACCEL || o.streamFallbackTriggered ||
+            o.totalMs > s.audioMs || s.firstPcmMs > 2000)
+            return Verdict.SLOW_OR_FALLBACK
+        return Verdict.HEALTHY
+    }
     if (o.limit || !o.eos || o.patches == 0L || o.anchorHealthy == null || o.totalMs == null ||
         (1..5).any { id -> o.ops.none { it.id == id && it.calls > 0 && it.rms != null } })
         return Verdict.INCOMPLETE

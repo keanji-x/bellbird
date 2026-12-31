@@ -182,6 +182,23 @@ impl PieceStats {
     }
 }
 
+fn finalize_stream_lm_observation(
+    s: &mut observation::Facts,
+    stats: &PieceStats,
+    force_cpu_lm: bool,
+    lm_poisoned: bool,
+) -> (bool, bool) {
+    let fault_fallback = stats.fallback_triggered || lm_poisoned;
+    let used_accel_lm = !force_cpu_lm && !fault_fallback && stats.used_npu_lm;
+    s.stream_lm_backend = if used_accel_lm {
+        observation::StreamLmBackend::Accel
+    } else {
+        observation::StreamLmBackend::Cpu
+    };
+    s.stream_fallback_triggered = fault_fallback;
+    (used_accel_lm, fault_fallback)
+}
+
 fn is_htp_active_for_state(residency: ResidencyState, healthy: bool) -> bool {
     residency == ResidencyState::Active && healthy
 }
@@ -766,7 +783,7 @@ impl VoicePipeline for MingPipeline {
                                 }
                             });
                         };
-                        resident.generate_streaming_with_stats(
+                        if let Err(err) = resident.generate_streaming_with_stats(
                             lm,
                             &cpu,
                             state_lease.state_mut(),
@@ -781,14 +798,20 @@ impl VoicePipeline for MingPipeline {
                             &mut piece_stats,
                             &mut on_first_frame,
                             &mut emit_pcm,
-                        )?;
-                        boundary.finish_chunk(
+                        ) {
+                            total_stats.merge(&piece_stats);
+                            return Err(err);
+                        }
+                        if let Err(err) = boundary.finish_chunk(
                             piece.break_after,
                             clamped_rate,
                             0.0,
                             &mut obs,
                             &mut emit_bytes,
-                        )?;
+                        ) {
+                            total_stats.merge(&piece_stats);
+                            return Err(err);
+                        }
                         if piece_stats.used_npu_lm {
                             if let Some(anomaly) = detect_ming_waveform_anomaly(
                                 piece_stats.frames,
@@ -833,7 +856,7 @@ impl VoicePipeline for MingPipeline {
                 let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
                 let audio_ms = native_audio_ms(total_stats.sample_count, 44_100);
                 let rtf = compute_rtf(wall_ms, audio_ms);
-                let ttfa_ms = trace_worker.update(|s| {
+                let (used_accel_lm, ttfa_ms) = trace_worker.update(|s| {
                     s.total = Some(wall_ms);
                     s.prefill = total_stats.prefill_ms;
                     s.lm = total_stats.lm_ms;
@@ -841,16 +864,15 @@ impl VoicePipeline for MingPipeline {
                     s.vae = total_stats.wave_ms;
                     s.eos = total_stats.stopped_by_head;
                     s.limit = !total_stats.stopped_by_head && total_stats.frames >= 639;
-                    s.first_emit_ms.unwrap_or(-1.0)
+                    let (used_accel_lm, _) = finalize_stream_lm_observation(
+                        s,
+                        &total_stats,
+                        force_cpu_lm,
+                        resident.lm_health.is_poisoned(),
+                    );
+                    (used_accel_lm, s.first_emit_ms.unwrap_or(-1.0))
                 });
-                let lm_backend = if force_cpu_lm
-                    || resident.lm_health.is_poisoned()
-                    || !total_stats.used_npu_lm
-                {
-                    "cpu"
-                } else {
-                    "npu"
-                };
+                let lm_backend = if used_accel_lm { "npu" } else { "cpu" };
                 let fallback_fault = total_stats.fallback_fault;
                 let backend_safe = diagnostics::sanitize_label(&backend_label);
                 diagnostics::emit_kv(|| {

@@ -2746,7 +2746,7 @@ fn speculative_bundle_resolve_returns_local_catalog_for_cpu_only() {
     obs.update(|f| f.catalog = bundle.catalog);
     let mut enc = [0.0; 128];
     let n = obs.encode(&mut enc);
-    assert_eq!(n, 34 + Op::ALL.len() * 10);
+    assert_eq!(n, 36 + Op::ALL.len() * 10);
     let h = enc[1] as usize;
     for (idx, _) in Op::ALL.iter().enumerate() {
         assert_eq!(enc[h + idx * 10 + 1], Backend::Missing as u8 as f64);

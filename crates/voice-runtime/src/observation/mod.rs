@@ -16,7 +16,7 @@ pub use breadcrumb::{enter, Guard, Phase};
 pub use fault::{Fault, FaultKind};
 pub use voxcpm_wire::{
     checking, public_check, record, Backend, Catalog, CheckScope, Facts, Metric, Observation, Op,
-    Probe, Scope, LATEST,
+    Probe, Scope, StreamLmBackend, LATEST,
 };
 
 #[cfg(test)]

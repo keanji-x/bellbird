@@ -46,6 +46,18 @@ pub enum Backend {
     Plugin,
 }
 
+/// Per-stream LM backend summary carried in observation wire slot `[34]`.
+///
+/// Platform/backend-agnostic so QNN HTP, LiteRT NPU, and CoreML ANE all report `Accel`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamLmBackend {
+    #[default]
+    Unknown = 0,
+    Accel = 1,
+    Cpu = 2,
+}
+
 #[derive(Default, Clone, Copy, Debug)]
 pub(super) struct Identity {
     pub(super) backend: Backend,
@@ -200,6 +212,8 @@ pub struct Facts {
     pub setup_ms: Option<f64>,
     pub anchor_failed: bool,
     pub fault: Fault,
+    pub stream_lm_backend: StreamLmBackend,
+    pub stream_fallback_triggered: bool,
 }
 impl Facts {
     /// Record the first non-empty structured fault on this stream (first fault wins).
@@ -266,6 +280,8 @@ impl Facts {
             self.fault.op.map_or(0, Op::id) as f64,
             self.fault.rc_abs as f64,
             self.fault.vendor_code as f64,
+            self.stream_lm_backend as u8 as f64,
+            self.stream_fallback_triggered as u8 as f64,
         ];
         let len = header.len() + Op::ALL.len() * STRIDE;
         if out.len() < len {
