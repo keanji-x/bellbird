@@ -7,6 +7,20 @@
     <description>Notes on building an offline audio engine for phones and laptops.</description>
     <language>en</language>
     <item>
+      <title>4096 Tokens Faster Than 1152: Split-GQA for Mobile NPU KV Caches</title>
+      <link>https://keanji-x.github.io/bellbird/blog/split-gqa-npu-kv-cache/</link>
+      <guid isPermaLink="true">https://keanji-x.github.io/bellbird/blog/split-gqa-npu-kv-cache/</guid>
+      <pubDate>Thu, 31 Dec 2026 02:35:00 GMT</pubDate>
+      <description>How two ordinary PyTorch lines—torch.cat and repeat_interleave(4)—materialize 4× as many intermediate KV bytes on static-shape NPUs, and how Split-GQA reshapes the tiny query tensor instead for 3.52× faster 5-layer draft attention on Apple M3 Pro ANE.</description>
+    </item>
+    <item>
+      <title>Designing a Static-Shape KV Cache for Mobile NPUs</title>
+      <link>https://keanji-x.github.io/bellbird/blog/static-shape-npu-kv-cache/</link>
+      <guid isPermaLink="true">https://keanji-x.github.io/bellbird/blog/static-shape-npu-kv-cache/</guid>
+      <pubDate>Thu, 31 Dec 2026 02:30:00 GMT</pubDate>
+      <description>How bellbird runs fixed-capacity FP16 KV caches for its static-shape recurrent LM and draft paths across Apple Core ML ANE and Qualcomm Hexagon HTP using staging outputs, RAII rollback guards, padding-safe finiteness gates, and uniform CPU I/O for tiny append graphs.</description>
+    </item>
+    <item>
       <title>Mobile GPU Tuning Flips CUDA Intuition: Splitting Winograd Dispatches to Pin L2</title>
       <link>https://keanji-x.github.io/bellbird/blog/mobile-gpu-flips-cuda-intuition/</link>
       <guid isPermaLink="true">https://keanji-x.github.io/bellbird/blog/mobile-gpu-flips-cuda-intuition/</guid>
