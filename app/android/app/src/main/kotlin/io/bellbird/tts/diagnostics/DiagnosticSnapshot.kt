@@ -11,6 +11,7 @@ import android.system.OsConstants
 import io.bellbird.tts.BuildConfig
 import io.bellbird.tts.EngineBridge
 import io.bellbird.tts.packaging.DeviceModelGuide
+import io.bellbird.tts.packaging.DeviceModelGuideInfo
 import io.bellbird.tts.packaging.SOC_REGISTRY_SEEDS
 import io.bellbird.tts.roles.hasPersistedVoiceAnchor
 import java.io.File
@@ -72,6 +73,11 @@ internal fun resolveNativeTraceState(
     else -> NativeTraceState.NO_TRACE
 }
 
+internal fun resolveDiagnosticSocIndex(hw: DeviceModelGuideInfo?): Int {
+    if (hw == null || hw.canonicalSocCode.isBlank()) return -1
+    return SOC_REGISTRY_SEEDS.indexOfFirst { it.canonicalCode.equals(hw.canonicalSocCode, ignoreCase = true) }
+}
+
 // No model initialization, package discovery, log reading, /vendor/lib64 scanning, or DSP activation on export.
 internal fun buildDiagnosticSnapshot(context: Context): DiagnosticSnapshot {
     runCatching { JvmCrashBreadcrumb.installHandler(context) }
@@ -94,14 +100,7 @@ internal fun buildDiagnosticSnapshot(context: Context): DiagnosticSnapshot {
     val traceState = resolveNativeTraceState(Build.VERSION.SDK_INT, nativeCrash)
 
     val hw = runCatching { DeviceModelGuide.hardware() }.getOrNull()
-    val socIndex = if (hw != null && hw.displaySocCode.isNotBlank()) {
-        SOC_REGISTRY_SEEDS.indexOfFirst { seed ->
-            seed.canonicalCode.equals(hw.displaySocCode, ignoreCase = true) ||
-                (seed.socIds.isNotEmpty() && hw.displaySocCode.startsWith(seed.canonicalCode, ignoreCase = true))
-        }
-    } else {
-        -1
-    }
+    val socIndex = resolveDiagnosticSocIndex(hw)
     val socVendor = hw?.vendor?.let(::mapVendor) ?: SocVendor.UNKNOWN
     val socMatch = when {
         socIndex >= 0 -> SocMatch.EXACT
