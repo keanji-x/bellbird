@@ -1733,10 +1733,6 @@ struct CompileCacheEntry {
     uint64_t    dev = 0u;
     uint64_t    ino = 0u;
     uint64_t    size = 0u;
-    int64_t     mtime_sec = 0;
-    int64_t     mtime_nsec = 0;
-    int64_t     ctime_sec = 0;
-    int64_t     ctime_nsec = 0;
 };
 
 using CompileCacheSnapshot = std::vector<CompileCacheEntry>;
@@ -1850,17 +1846,6 @@ inline bool snapshot_compile_cache_dir_walk(
             rec.dev = static_cast<uint64_t>(st.st_dev);
             rec.ino = static_cast<uint64_t>(st.st_ino);
             rec.size = static_cast<uint64_t>(st.st_size);
-#if defined(__APPLE__)
-            rec.mtime_sec = static_cast<int64_t>(st.st_mtimespec.tv_sec);
-            rec.mtime_nsec = static_cast<int64_t>(st.st_mtimespec.tv_nsec);
-            rec.ctime_sec = static_cast<int64_t>(st.st_ctimespec.tv_sec);
-            rec.ctime_nsec = static_cast<int64_t>(st.st_ctimespec.tv_nsec);
-#else
-            rec.mtime_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
-            rec.mtime_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
-            rec.ctime_sec = static_cast<int64_t>(st.st_ctim.tv_sec);
-            rec.ctime_nsec = static_cast<int64_t>(st.st_ctim.tv_nsec);
-#endif
             out->push_back(std::move(rec));
         } else if (S_ISDIR(st.st_mode) && depth < max_depth) {
             constexpr int kSubDirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
@@ -2004,6 +1989,10 @@ inline bool snapshot_compile_cache_dir_fd(
 // (guaranteed by `snapshot_compile_cache_dir_fd`).
 // A rare concurrent write by another process into a shared cache dir at worst
 // triggers one idempotent, fail-closed cache reload.
+// Timestamps (`mtime`/`ctime`) are intentionally excluded: LiteRT 2.5.0 calls
+// `utimensat` on warm cache hits for LRU tracking, whereas cold compilation or
+// corrupted-cache rebuild creates a new file, replaces the inode, or changes
+// file size.
 inline bool compile_cache_snapshot_mutated(
     const CompileCacheSnapshot& before,
     const CompileCacheSnapshot& after
@@ -2022,11 +2011,7 @@ inline bool compile_cache_snapshot_mutated(
         const auto& prev = before[bi];
         if (prev.dev != entry.dev ||
             prev.ino != entry.ino ||
-            prev.size != entry.size ||
-            prev.mtime_sec != entry.mtime_sec ||
-            prev.mtime_nsec != entry.mtime_nsec ||
-            prev.ctime_sec != entry.ctime_sec ||
-            prev.ctime_nsec != entry.ctime_nsec) {
+            prev.size != entry.size) {
             return true;
         }
         ++bi;

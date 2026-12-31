@@ -1080,7 +1080,7 @@ int main() {
             ::open(cache_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
         assert(cache_fd.fd >= 0);
         assert(!voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, nullptr));
-        snap.push_back({"stale", 0u, 0u, 1u, 1, 1, 1, 1});
+        snap.push_back({"stale", 0u, 0u, 1u});
         assert(!voice_litert::snapshot_compile_cache_dir_fd(-1, &snap));
         assert(snap.empty());
 
@@ -1088,7 +1088,7 @@ int main() {
         write_file(regular_root, "bytes");
         voice_litert::ScopedFd reg_fd(::open(regular_root.c_str(), O_RDONLY | O_CLOEXEC));
         assert(reg_fd.fd >= 0);
-        snap.push_back({"stale", 0u, 0u, 1u, 1, 1, 1, 1});
+        snap.push_back({"stale", 0u, 0u, 1u});
         assert(!voice_litert::snapshot_compile_cache_dir_fd(reg_fd.fd, &snap));
         assert(snap.empty());
 
@@ -1156,24 +1156,53 @@ int main() {
         assert(after.size() == 3u && after[0].rel_path == "a_sub/d2/blob.bin");
         assert(voice_litert::compile_cache_snapshot_mutated(before, after));
 
-        // Modified existing file: size change -> true
+        // Modified existing file: grown & shrunk (same ino, different size) -> true
+        const auto find_entry = [](const voice_litert::CompileCacheSnapshot& s,
+                                   const std::string& rel) -> const voice_litert::CompileCacheEntry* {
+            for (const auto& e : s) {
+                if (e.rel_path == rel) return &e;
+            }
+            return nullptr;
+        };
         before = after;
+        const auto* top_before_grow = find_entry(before, "z_top.bin");
+        assert(top_before_grow != nullptr);
+        const uint64_t top_orig_dev = top_before_grow->dev;
+        const uint64_t top_orig_ino = top_before_grow->ino;
         write_file(top_bin, "abcdef");
         set_file_mtime(top_bin, 1700000100, 123456789L);
         assert(voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, &after));
+        const auto* top_after_grow = find_entry(after, "z_top.bin");
+        assert(top_after_grow != nullptr && top_after_grow->dev == top_orig_dev &&
+               top_after_grow->ino == top_orig_ino && top_after_grow->size == 6u);
         assert(voice_litert::compile_cache_snapshot_mutated(before, after));
 
-        // Modified existing file: mtime_sec change (same size) -> true
+        before = after;
+        write_file(top_bin, "ab");
+        set_file_mtime(top_bin, 1700000100, 123456789L);
+        assert(voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, &after));
+        const auto* top_after_shrink = find_entry(after, "z_top.bin");
+        assert(top_after_shrink != nullptr && top_after_shrink->dev == top_orig_dev &&
+               top_after_shrink->ino == top_orig_ino && top_after_shrink->size == 2u);
+        assert(voice_litert::compile_cache_snapshot_mutated(before, after));
+
+        // Warm cache hit utimensat simulation: mtime_sec / mtime_nsec (and ctime) bumped while
+        // (rel_path, dev, ino, size) remain identical -> false
         before = after;
         set_file_mtime(top_bin, 1700000101, 123456789L);
         assert(voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, &after));
-        assert(voice_litert::compile_cache_snapshot_mutated(before, after));
+        const auto* top_after_touch_sec = find_entry(after, "z_top.bin");
+        assert(top_after_touch_sec != nullptr && top_after_touch_sec->dev == top_orig_dev &&
+               top_after_touch_sec->ino == top_orig_ino && top_after_touch_sec->size == 2u);
+        assert(!voice_litert::compile_cache_snapshot_mutated(before, after));
 
-        // Modified existing file: mtime_nsec change (same size & mtime_sec) -> true
         before = after;
         set_file_mtime(top_bin, 1700000101, 987654321L);
         assert(voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, &after));
-        assert(voice_litert::compile_cache_snapshot_mutated(before, after));
+        const auto* top_after_touch_nsec = find_entry(after, "z_top.bin");
+        assert(top_after_touch_nsec != nullptr && top_after_touch_nsec->dev == top_orig_dev &&
+               top_after_touch_nsec->ino == top_orig_ino && top_after_touch_nsec->size == 2u);
+        assert(!voice_litert::compile_cache_snapshot_mutated(before, after));
 
         // Removed entry only -> false
         before = after;
@@ -1207,28 +1236,33 @@ int main() {
 
         // Direct check: 0-byte entry passed in `after` does not trigger mutation
         voice_litert::CompileCacheSnapshot synthetic_after = before;
-        synthetic_after.push_back({"placeholder.bin", 0u, 0u, 0u, 999, 999, 999, 999});
+        synthetic_after.push_back({"placeholder.bin", 0u, 0u, 0u});
         assert(!voice_litert::compile_cache_snapshot_mutated(before, synthetic_after));
 
         // Direct check: file deletion (present in `before`, absent in `after`) returns false
         voice_litert::CompileCacheSnapshot deleted_before = {
-            {"a.bin", 1u, 10u, 12u, 100, 1, 100, 1},
-            {"b.bin", 1u, 20u, 24u, 200, 2, 200, 2},
+            {"a.bin", 1u, 10u, 12u},
+            {"b.bin", 1u, 20u, 24u},
         };
         voice_litert::CompileCacheSnapshot deleted_after = {
-            {"a.bin", 1u, 10u, 12u, 100, 1, 100, 1},
+            {"a.bin", 1u, 10u, 12u},
         };
         assert(!voice_litert::compile_cache_snapshot_mutated(deleted_before, deleted_after));
 
-        // Equal-size atomic rename replacement preserving mtime must be detected via ino/ctime
+        // Equal-size atomic rename replacement preserving mtime must be detected via ino
         before = after;
         const std::string replacement_tmp =
             voice_qnn::join_path_simple(cache_root, "top_replacement.bin");
-        write_file(replacement_tmp, "ABCDEF");
+        write_file(replacement_tmp, "AB");
         set_file_mtime(replacement_tmp, 1700000101, 987654321L);
         assert(::rename(replacement_tmp.c_str(), top_bin.c_str()) == 0);
         set_file_mtime(top_bin, 1700000101, 987654321L);
         assert(voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, &after));
+        const auto* top_before_rename = find_entry(before, "z_top.bin");
+        const auto* top_after_rename = find_entry(after, "z_top.bin");
+        assert(top_before_rename != nullptr && top_after_rename != nullptr);
+        assert(top_after_rename->size == top_before_rename->size);
+        assert(top_after_rename->ino != top_before_rename->ino);
         assert(voice_litert::compile_cache_snapshot_mutated(before, after));
 
         // Unreadable nested subdirectory fails closed (false + cleared snapshot)
@@ -1237,7 +1271,7 @@ int main() {
             const std::string unreadable_dir = voice_qnn::join_path_simple(cache_dir, "no_access");
             assert(::mkdir(unreadable_dir.c_str(), 0700) == 0);
             assert(::chmod(unreadable_dir.c_str(), 0000) == 0);
-            snap.push_back({"stale", 0u, 0u, 1u, 1, 1, 1, 1});
+            snap.push_back({"stale", 0u, 0u, 1u});
             const bool snap_ok = voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, &snap);
             assert(::chmod(unreadable_dir.c_str(), 0700) == 0);
             assert(!snap_ok);
@@ -2087,6 +2121,74 @@ int main() {
             assert(verify_pass2 == 2);
             assert(snapshot_pass1 == 2);
             assert(snapshot_pass2 == 0);
+            assert(mismatches == 0);
+        }
+
+        // (e) Warm cache hit `utimensat` LRU touch on existing cache file (same rel_path/dev/ino/size)
+        //     composed with `run_compile_with_single_cold_cache_reload` -> compiles EXACTLY ONCE
+        //     (0 teardown, 0 reload).
+        {
+            voice_litert::VerifiedCompileCacheDir v;
+            const std::string sg_case = reset_case("warm_hit_utimensat", &v);
+            const std::string warm_file = voice_qnn::join_path_simple(v.path, "warm.bin");
+            write_file(warm_file, "cached-model-bytes");
+            struct timespec init_ts[2] = {{1700000100, 111}, {1700000100, 111}};
+            assert(::utimensat(AT_FDCWD, warm_file.c_str(), init_ts, AT_SYMLINK_NOFOLLOW) == 0);
+            struct stat st_before {};
+            assert(::lstat(warm_file.c_str(), &st_before) == 0);
+
+            std::vector<bool> passes;
+            int reclaims = 0;
+            int mismatches = 0;
+            bool orch_mutated = true;
+            const int32_t orch_rc = voice_litert::run_compile_with_single_cold_cache_reload(
+                [&](bool is_reload) {
+                    passes.push_back(is_reload);
+                    bool pass_use_cache = false;
+                    if (!voice_litert::prepare_verified_compile_cache_use(
+                            gen_cache, ver_tag, sg_case, v, &pass_use_cache)) {
+                        return VOICE_ACCEL_ERR_IO;
+                    }
+                    assert(pass_use_cache);
+                    return voice_litert::run_locked_compile_with_cache_guard(
+                        pass_use_cache,
+                        /*track_mutation=*/true,
+                        [&]() {
+                            return voice_litert::verify_litert_compile_cache_dir_identity(
+                                gen_cache, ver_tag, sg_case, v);
+                        },
+                        [&](voice_litert::CompileCacheSnapshot* out) {
+                            return voice_litert::snapshot_compile_cache_dir_fd(v.leaf_fd.fd, out);
+                        },
+                        [&]() -> int32_t {
+                            // Simulate LiteRT 2.5.0 LRU touch via utimensat on warm hit.
+                            struct timespec touch_ts[2] = {{1700000999, 987654321}, {1700000999, 987654321}};
+                            assert(::utimensat(
+                                       AT_FDCWD, warm_file.c_str(), touch_ts, AT_SYMLINK_NOFOLLOW) == 0);
+                            return VOICE_ACCEL_OK;
+                        },
+                        [&]() -> int32_t {
+                            ++mismatches;
+                            return VOICE_ACCEL_ERR_IO;
+                        },
+                        is_reload ? nullptr : &orch_mutated);
+                },
+                [&]() { return orch_mutated; },
+                [&]() { ++reclaims; });
+            struct stat st_after {};
+            assert(::lstat(warm_file.c_str(), &st_after) == 0);
+            assert(st_after.st_dev == st_before.st_dev);
+            assert(st_after.st_ino == st_before.st_ino);
+            assert(st_after.st_size == st_before.st_size);
+#if defined(__APPLE__)
+            assert(st_after.st_mtimespec.tv_sec != st_before.st_mtimespec.tv_sec);
+#else
+            assert(st_after.st_mtim.tv_sec != st_before.st_mtim.tv_sec);
+#endif
+            assert(orch_rc == VOICE_ACCEL_OK);
+            assert(!orch_mutated);
+            assert(passes.size() == 1u && !passes[0]);
+            assert(reclaims == 0);
             assert(mismatches == 0);
         }
 
