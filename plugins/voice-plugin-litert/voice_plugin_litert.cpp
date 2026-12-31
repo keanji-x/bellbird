@@ -407,7 +407,10 @@ struct CompileContext {
     std::string dispatch_dir;
     std::string compiler_dir;
     std::string runtime_dir;
-    std::string compiler_cache_dir;
+    std::string cache_dir;
+    std::string cache_key_tag;
+    std::string subgraph_id;
+    voice_litert::VerifiedCompileCacheDir verified_cache;
     voice_litert::TargetKind kind = voice_litert::TargetKind::Unsupported;
     voice_litert::NpuVendor active_vendor = voice_litert::NpuVendor::None;
 };
@@ -455,9 +458,12 @@ int32_t create_env_model_and_compile(
     env_opts.push_back(make_int_option(
         kLiteRtEnvOptionTagAutoRegisterAccelerators,
         static_cast<int64_t>(auto_reg_mask)));
-    if (!ctx.compiler_cache_dir.empty()) {
+    const bool cache_identity_ok =
+        voice_litert::verify_litert_compile_cache_dir_identity(
+            ctx.cache_dir, ctx.cache_key_tag, ctx.subgraph_id, ctx.verified_cache);
+    if (cache_identity_ok) {
         env_opts.push_back(make_str_option(
-            kLiteRtEnvOptionTagCompilerCacheDir, ctx.compiler_cache_dir.c_str()));
+            kLiteRtEnvOptionTagCompilerCacheDir, ctx.verified_cache.path.c_str()));
     }
 
     LiteRtStatus st = LiteRtCreateEnvironment(
@@ -579,7 +585,7 @@ int32_t create_env_model_and_compile(
 
     const bool track_cache =
         out_cache_mutated != nullptr &&
-        !ctx.compiler_cache_dir.empty() &&
+        cache_identity_ok &&
         (ctx.kind == voice_litert::TargetKind::Npu ||
          ctx.kind == voice_litert::TargetKind::Gpu);
     {
@@ -587,7 +593,8 @@ int32_t create_env_model_and_compile(
         voice_litert::CompileCacheSnapshot before_cache;
         const bool has_before_cache =
             track_cache &&
-            voice_litert::snapshot_compile_cache_dir(ctx.compiler_cache_dir, &before_cache);
+            voice_litert::snapshot_compile_cache_dir_fd(
+                ctx.verified_cache.leaf_fd.fd, &before_cache);
 
         st = LiteRtCreateCompiledModel(h->env, h->model, opts.get(), &h->compiled);
         if (st != kLiteRtStatusOk || h->compiled == nullptr) {
@@ -617,7 +624,13 @@ int32_t create_env_model_and_compile(
 
         if (has_before_cache) {
             voice_litert::CompileCacheSnapshot after_cache;
-            if (voice_litert::snapshot_compile_cache_dir(ctx.compiler_cache_dir, &after_cache)) {
+            if (voice_litert::verify_litert_compile_cache_dir_identity(
+                    ctx.cache_dir,
+                    ctx.cache_key_tag,
+                    ctx.subgraph_id,
+                    ctx.verified_cache) &&
+                voice_litert::snapshot_compile_cache_dir_fd(
+                    ctx.verified_cache.leaf_fd.fd, &after_cache)) {
                 *out_cache_mutated =
                     voice_litert::compile_cache_snapshot_mutated(before_cache, after_cache);
             }
@@ -861,10 +874,16 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         compile_ctx.dispatch_dir = std::move(dispatch_dir);
         compile_ctx.compiler_dir = std::move(compiler_dir);
         compile_ctx.runtime_dir = rdir;
+        compile_ctx.cache_dir = cdir;
+        compile_ctx.cache_key_tag = cache_key_tag;
+        compile_ctx.subgraph_id = sg;
         compile_ctx.kind = kind;
         compile_ctx.active_vendor = active_vendor;
-        voice_litert::ensure_litert_compile_cache_dir(
-            cdir, cache_key_tag, sg, &compile_ctx.compiler_cache_dir);
+        (void)voice_litert::ensure_litert_compile_cache_dir(
+            compile_ctx.cache_dir,
+            compile_ctx.cache_key_tag,
+            compile_ctx.subgraph_id,
+            &compile_ctx.verified_cache);
 
         // 3-6. Create environment & model, reflect signature 0 into pure value copies, compile
         //      under `g_compile_mutex`, and enforce non-CPU full acceleration. On a cold JIT

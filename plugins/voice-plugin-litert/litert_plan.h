@@ -932,7 +932,14 @@ struct ScopedFd {
     ScopedFd(ScopedFd&& other) noexcept : fd(other.fd) {
         other.fd = -1;
     }
-    ScopedFd& operator=(ScopedFd&&) = delete;
+    ScopedFd& operator=(ScopedFd&& other) noexcept {
+        if (this != &other) {
+            if (fd >= 0) ::close(fd);
+            fd = other.fd;
+            other.fd = -1;
+        }
+        return *this;
+    }
 };
 
 struct ScopedFlock {
@@ -1846,20 +1853,27 @@ inline bool snapshot_compile_cache_dir_walk(
 
 }  // namespace detail
 
-inline bool snapshot_compile_cache_dir(
-    const std::string&    cache_dir,
+struct VerifiedCompileCacheDir {
+    ScopedFd    leaf_fd{-1};
+    std::string path;
+    uint64_t    dev = 0u;
+    uint64_t    ino = 0u;
+};
+
+inline bool snapshot_compile_cache_dir_fd(
+    int                   leaf_dir_fd,
     CompileCacheSnapshot* out
 ) {
     if (out == nullptr) {
         return false;
     }
     out->clear();
-    if (cache_dir.empty()) {
+    if (leaf_dir_fd < 0) {
         return false;
     }
-    constexpr int kRootDirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    constexpr int kRootDirFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
     constexpr int kMaxCacheDepth = 3;
-    ScopedFd root_fd(detail::open_retry_eintr(cache_dir.c_str(), kRootDirFlags));
+    ScopedFd root_fd(detail::openat_retry_eintr(leaf_dir_fd, ".", kRootDirFlags));
     if (root_fd.fd < 0) {
         return false;
     }
@@ -1877,7 +1891,7 @@ inline bool snapshot_compile_cache_dir(
 }
 
 // Precondition: `before` and `after` are sorted by `rel_path` ascending
-// (guaranteed by `snapshot_compile_cache_dir`).
+// (guaranteed by `snapshot_compile_cache_dir_fd`).
 // A rare concurrent write by another process into a shared cache dir at worst
 // triggers one idempotent, fail-closed cache reload.
 inline bool compile_cache_snapshot_mutated(
@@ -1912,16 +1926,18 @@ inline bool compile_cache_snapshot_mutated(
 
 // Create and verify `<app_cache_dir>/litert_compile_cache/<ver_tag>_<gen_name>/<subgraph_id>`
 // strictly via dirfd-chained `mkdirat`/`openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
+// Keeps `leaf_fd` open and records `(path, dev, ino)` in `*out` so callers can snapshot via
+// `leaf_fd` and re-verify path identity without TOCTOU path re-resolution.
 inline bool ensure_litert_compile_cache_dir(
-    const std::string& cache_dir,
-    const std::string& litert_version_tag,
-    const std::string& subgraph_id,
-    std::string*       out_dir
+    const std::string&       cache_dir,
+    const std::string&       litert_version_tag,
+    const std::string&       subgraph_id,
+    VerifiedCompileCacheDir* out
 ) {
-    if (out_dir == nullptr) {
+    if (out == nullptr) {
         return false;
     }
-    out_dir->clear();
+    *out = VerifiedCompileCacheDir{};
     const std::string ver_tag = sanitize_version_tag(litert_version_tag);
     std::string app_cache_dir;
     std::string gen_name;
@@ -1975,8 +1991,59 @@ inline bool ensure_litert_compile_cache_dir(
     if (resolved.empty()) {
         return false;
     }
-    *out_dir = resolved;
+    out->leaf_fd = std::move(leaf_fd);
+    out->path = resolved;
+    out->dev = static_cast<uint64_t>(leaf_st.st_dev);
+    out->ino = static_cast<uint64_t>(leaf_st.st_ino);
     return true;
+}
+
+// Re-verify (read-only, no `mkdirat`) that the full `O_NOFOLLOW` dirfd chain still resolves
+// to the exact directory inode pinned in `expected`.
+inline bool verify_litert_compile_cache_dir_identity(
+    const std::string&             cache_dir,
+    const std::string&             litert_version_tag,
+    const std::string&             subgraph_id,
+    const VerifiedCompileCacheDir& expected
+) {
+    if (expected.leaf_fd.fd < 0) {
+        return false;
+    }
+    const std::string ver_tag = sanitize_version_tag(litert_version_tag);
+    std::string app_cache_dir;
+    std::string gen_name;
+    if (ver_tag.empty() || !is_safe_subgraph_id(subgraph_id) ||
+        !resolve_app_cache_root_and_gen_from_cache_dir(cache_dir, &app_cache_dir, &gen_name)) {
+        return false;
+    }
+
+    constexpr int kRootDirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    ScopedFd app_cache_fd(detail::open_retry_eintr(app_cache_dir.c_str(), kRootDirFlags));
+    if (app_cache_fd.fd < 0) {
+        return false;
+    }
+    ScopedFd compile_root_fd(
+        detail::openat_retry_eintr(app_cache_fd.fd, "litert_compile_cache", kRootDirFlags));
+    if (compile_root_fd.fd < 0) {
+        return false;
+    }
+    const std::string gen_leaf = ver_tag + "_" + gen_name;
+    ScopedFd gen_fd(
+        detail::openat_retry_eintr(compile_root_fd.fd, gen_leaf.c_str(), kRootDirFlags));
+    if (gen_fd.fd < 0) {
+        return false;
+    }
+    ScopedFd leaf_fd(
+        detail::openat_retry_eintr(gen_fd.fd, subgraph_id.c_str(), kRootDirFlags));
+    if (leaf_fd.fd < 0) {
+        return false;
+    }
+    struct stat st {};
+    if (::fstat(leaf_fd.fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return false;
+    }
+    return static_cast<uint64_t>(st.st_dev) == expected.dev &&
+           static_cast<uint64_t>(st.st_ino) == expected.ino;
 }
 
 // Shared orchestrator enforcing at most one cold-cache teardown + reload pass.

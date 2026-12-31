@@ -1074,39 +1074,36 @@ int main() {
             assert(::utimensat(AT_FDCWD, path.c_str(), ts, AT_SYMLINK_NOFOLLOW) == 0);
         };
 
-        // Invalid / missing / non-dir / symlink root directory fail closed
+        // Invalid / negative / non-dir fd inputs fail closed
         voice_litert::CompileCacheSnapshot snap;
-        assert(!voice_litert::snapshot_compile_cache_dir(cache_dir, nullptr));
-        assert(!voice_litert::snapshot_compile_cache_dir("", &snap));
+        voice_litert::ScopedFd cache_fd(
+            ::open(cache_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        assert(cache_fd.fd >= 0);
+        assert(!voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, nullptr));
         snap.push_back({"stale", 0u, 0u, 1u, 1, 1, 1, 1});
-        assert(!voice_litert::snapshot_compile_cache_dir(
-            voice_qnn::join_path_simple(cache_root, "does_not_exist"), &snap));
+        assert(!voice_litert::snapshot_compile_cache_dir_fd(-1, &snap));
         assert(snap.empty());
 
         const std::string regular_root = voice_qnn::join_path_simple(cache_root, "not_a_dir");
         write_file(regular_root, "bytes");
+        voice_litert::ScopedFd reg_fd(::open(regular_root.c_str(), O_RDONLY | O_CLOEXEC));
+        assert(reg_fd.fd >= 0);
         snap.push_back({"stale", 0u, 0u, 1u, 1, 1, 1, 1});
-        assert(!voice_litert::snapshot_compile_cache_dir(regular_root, &snap));
-        assert(snap.empty());
-
-        const std::string sym_root = voice_qnn::join_path_simple(cache_root, "sym_cache_root");
-        assert(::symlink(cache_dir.c_str(), sym_root.c_str()) == 0);
-        snap.push_back({"stale", 0u, 0u, 1u, 1, 1, 1, 1});
-        assert(!voice_litert::snapshot_compile_cache_dir(sym_root, &snap));
+        assert(!voice_litert::snapshot_compile_cache_dir_fd(reg_fd.fd, &snap));
         assert(snap.empty());
 
         // Empty cache dir -> unchanged (false), then top-level new non-empty file -> true
         voice_litert::CompileCacheSnapshot before;
         voice_litert::CompileCacheSnapshot after;
-        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &before));
+        assert(voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, &before));
         assert(before.empty());
-        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, &after));
         assert(!voice_litert::compile_cache_snapshot_mutated(before, after));
 
         // 0-byte placeholder file added -> ignored (false)
         const std::string zero_placeholder = voice_qnn::join_path_simple(cache_dir, "lock.tmp");
         write_file(zero_placeholder, "");
-        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, &after));
         assert(after.empty());
         assert(!voice_litert::compile_cache_snapshot_mutated(before, after));
 
@@ -1120,7 +1117,7 @@ int main() {
                          voice_qnn::join_path_simple(cache_dir, "link.bin").c_str()) == 0);
         assert(::symlink(ext_subdir.c_str(),
                          voice_qnn::join_path_simple(cache_dir, "link_dir").c_str()) == 0);
-        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, &after));
         assert(after.empty());
         assert(!voice_litert::compile_cache_snapshot_mutated(before, after));
 
@@ -1128,13 +1125,13 @@ int main() {
         const std::string top_bin = voice_qnn::join_path_simple(cache_dir, "z_top.bin");
         write_file(top_bin, "abcd");
         set_file_mtime(top_bin, 1700000100, 123456789L);
-        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, &after));
         assert(after.size() == 1u && after[0].rel_path == "z_top.bin" && after[0].size == 4u);
         assert(voice_litert::compile_cache_snapshot_mutated(before, after));
 
         // Warm hit (identical snapshot) -> false
         before = after;
-        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, &after));
         assert(!voice_litert::compile_cache_snapshot_mutated(before, after));
 
         // Nested subdirectory (depth 1 and depth 2) new non-empty files -> true & sorted
@@ -1143,7 +1140,7 @@ int main() {
         const std::string f1 = voice_qnn::join_path_simple(d1, "model.bin");
         write_file(f1, "123456");
         set_file_mtime(f1, 1700000200, 111L);
-        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, &after));
         assert(after.size() == 2u);
         assert(after[0].rel_path == "a_sub/model.bin");
         assert(after[1].rel_path == "z_top.bin");
@@ -1155,7 +1152,7 @@ int main() {
         const std::string f2 = voice_qnn::join_path_simple(d2, "blob.bin");
         write_file(f2, "xyz");
         set_file_mtime(f2, 1700000300, 222L);
-        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, &after));
         assert(after.size() == 3u && after[0].rel_path == "a_sub/d2/blob.bin");
         assert(voice_litert::compile_cache_snapshot_mutated(before, after));
 
@@ -1163,25 +1160,25 @@ int main() {
         before = after;
         write_file(top_bin, "abcdef");
         set_file_mtime(top_bin, 1700000100, 123456789L);
-        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, &after));
         assert(voice_litert::compile_cache_snapshot_mutated(before, after));
 
         // Modified existing file: mtime_sec change (same size) -> true
         before = after;
         set_file_mtime(top_bin, 1700000101, 123456789L);
-        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, &after));
         assert(voice_litert::compile_cache_snapshot_mutated(before, after));
 
         // Modified existing file: mtime_nsec change (same size & mtime_sec) -> true
         before = after;
         set_file_mtime(top_bin, 1700000101, 987654321L);
-        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, &after));
         assert(voice_litert::compile_cache_snapshot_mutated(before, after));
 
         // Removed entry only -> false
         before = after;
         assert(::unlink(f2.c_str()) == 0);
-        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, &after));
         assert(!voice_litert::compile_cache_snapshot_mutated(before, after));
 
         // Depth > max_depth (3) is safely bounded: depth 3 recorded, depth 4+ ignored
@@ -1194,7 +1191,7 @@ int main() {
         assert(::mkdir(d5.c_str(), 0700) == 0);
         const std::string f3 = voice_qnn::join_path_simple(d3, "at_max.bin");
         write_file(f3, "d3");
-        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, &after));
         assert(voice_litert::compile_cache_snapshot_mutated(before, after));
         bool saw_d3 = false;
         for (const auto& e : after) {
@@ -1205,7 +1202,7 @@ int main() {
         before = after;
         write_file(voice_qnn::join_path_simple(d4, "too_deep4.bin"), "d4");
         write_file(voice_qnn::join_path_simple(d5, "too_deep5.bin"), "d5");
-        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, &after));
         assert(!voice_litert::compile_cache_snapshot_mutated(before, after));
 
         // Direct check: 0-byte entry passed in `after` does not trigger mutation
@@ -1231,7 +1228,7 @@ int main() {
         set_file_mtime(replacement_tmp, 1700000101, 987654321L);
         assert(::rename(replacement_tmp.c_str(), top_bin.c_str()) == 0);
         set_file_mtime(top_bin, 1700000101, 987654321L);
-        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, &after));
         assert(voice_litert::compile_cache_snapshot_mutated(before, after));
 
         // Unreadable nested subdirectory fails closed (false + cleared snapshot)
@@ -1241,7 +1238,7 @@ int main() {
             assert(::mkdir(unreadable_dir.c_str(), 0700) == 0);
             assert(::chmod(unreadable_dir.c_str(), 0000) == 0);
             snap.push_back({"stale", 0u, 0u, 1u, 1, 1, 1, 1});
-            const bool snap_ok = voice_litert::snapshot_compile_cache_dir(cache_dir, &snap);
+            const bool snap_ok = voice_litert::snapshot_compile_cache_dir_fd(cache_fd.fd, &snap);
             assert(::chmod(unreadable_dir.c_str(), 0700) == 0);
             assert(!snap_ok);
             assert(snap.empty());
@@ -1354,7 +1351,12 @@ int main() {
         }
     }
 
-    // 11. TOCTOU-free dirfd-chained `ensure_litert_compile_cache_dir`
+    // 11. TOCTOU-free dirfd-chained `ensure_litert_compile_cache_dir` and
+    //     `verify_litert_compile_cache_dir_identity`
+    static_assert(!std::is_copy_constructible_v<voice_litert::VerifiedCompileCacheDir>);
+    static_assert(!std::is_copy_assignable_v<voice_litert::VerifiedCompileCacheDir>);
+    static_assert(std::is_move_constructible_v<voice_litert::VerifiedCompileCacheDir>);
+    static_assert(std::is_move_assignable_v<voice_litert::VerifiedCompileCacheDir>);
     {
         const std::string ec_root_raw = voice_qnn::join_path_simple(tmp, "ensure_cache_test");
         std::filesystem::remove_all(ec_root_raw);
@@ -1378,67 +1380,142 @@ int main() {
                    std::filesystem::directory_iterator();
         };
 
-        // Invalid arguments rejected before touching disk
-        std::string out_dir;
-        assert(!voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, nullptr));
-        assert(!voice_litert::ensure_litert_compile_cache_dir(gen_cache, "", sg_id, &out_dir));
-        assert(!voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, "../bad", &out_dir));
-        assert(!voice_litert::ensure_litert_compile_cache_dir("/non/accel/dir", ver_tag, sg_id, &out_dir));
+        auto assert_verified_empty = [](const voice_litert::VerifiedCompileCacheDir& v) {
+            assert(v.leaf_fd.fd < 0);
+            assert(v.path.empty());
+            assert(v.dev == 0u);
+            assert(v.ino == 0u);
+        };
 
-        // Clean creation of all 3 levels
-        assert(voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, &out_dir));
-        assert(out_dir == sg_dir);
+        // Invalid arguments rejected before touching disk
+        voice_litert::VerifiedCompileCacheDir verified;
+        assert(!voice_litert::verify_litert_compile_cache_dir_identity(
+            gen_cache, ver_tag, sg_id, verified));
+        assert(!voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, nullptr));
+        assert(!voice_litert::ensure_litert_compile_cache_dir(gen_cache, "", sg_id, &verified));
+        assert_verified_empty(verified);
+        assert(!voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, "../bad", &verified));
+        assert_verified_empty(verified);
+        assert(!voice_litert::ensure_litert_compile_cache_dir("/non/accel/dir", ver_tag, sg_id, &verified));
+        assert_verified_empty(verified);
+
+        // Clean creation of all 3 levels pins `leaf_fd` and `(dev, ino)`
+        assert(voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, &verified));
+        assert(verified.leaf_fd.fd >= 0);
+        assert(verified.path == sg_dir);
         struct stat st {};
         assert(::lstat(compile_root.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
         assert(::lstat(gen_dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
         assert(::lstat(sg_dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+        assert(verified.dev == static_cast<uint64_t>(st.st_dev));
+        assert(verified.ino == static_cast<uint64_t>(st.st_ino));
+        assert(voice_litert::verify_litert_compile_cache_dir_identity(
+            gen_cache, ver_tag, sg_id, verified));
+        assert(!voice_litert::verify_litert_compile_cache_dir_identity(
+            gen_cache, "", sg_id, verified));
+        assert(!voice_litert::verify_litert_compile_cache_dir_identity(
+            gen_cache, ver_tag, "../bad", verified));
+        assert(!voice_litert::verify_litert_compile_cache_dir_identity(
+            "/non/accel/dir", ver_tag, sg_id, verified));
 
-        // Idempotent re-call succeeds
-        assert(voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, &out_dir));
-        assert(out_dir == sg_dir);
+        // Idempotent re-call succeeds and keeps identity consistent
+        assert(voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, &verified));
+        assert(verified.leaf_fd.fd >= 0 && verified.path == sg_dir);
+        assert(voice_litert::verify_litert_compile_cache_dir_identity(
+            gen_cache, ver_tag, sg_id, verified));
+
+        // Post-validation replacement Case 1a: leaf replaced with a symlink ->
+        // identity check returns false, while snapshot_compile_cache_dir_fd stays bound to orig inode
+        write_file(voice_qnn::join_path_simple(sg_dir, "orig.bin"), "orig-bytes");
+        const std::string sg_moved = voice_qnn::join_path_simple(ec_root, "sg_moved_1a");
+        assert(::rename(sg_dir.c_str(), sg_moved.c_str()) == 0);
+        assert(::symlink(sym_target.c_str(), sg_dir.c_str()) == 0);
+        assert(!voice_litert::verify_litert_compile_cache_dir_identity(
+            gen_cache, ver_tag, sg_id, verified));
+        voice_litert::CompileCacheSnapshot pinned_snap;
+        assert(voice_litert::snapshot_compile_cache_dir_fd(verified.leaf_fd.fd, &pinned_snap));
+        assert(pinned_snap.size() == 1u && pinned_snap[0].rel_path == "orig.bin");
+        assert(::unlink(sg_dir.c_str()) == 0);
+
+        // Post-validation replacement Case 1b: leaf replaced with a fresh directory ->
+        // identity check returns false, while snapshot_compile_cache_dir_fd still sees ONLY orig.bin
+        assert(::mkdir(sg_dir.c_str(), 0700) == 0);
+        write_file(voice_qnn::join_path_simple(sg_dir, "swapped.bin"), "swapped-bytes");
+        assert(!voice_litert::verify_litert_compile_cache_dir_identity(
+            gen_cache, ver_tag, sg_id, verified));
+        assert(voice_litert::snapshot_compile_cache_dir_fd(verified.leaf_fd.fd, &pinned_snap));
+        assert(pinned_snap.size() == 1u && pinned_snap[0].rel_path == "orig.bin");
+        std::filesystem::remove_all(sg_dir);
+        assert(::rename(sg_moved.c_str(), sg_dir.c_str()) == 0);
+        assert(voice_litert::verify_litert_compile_cache_dir_identity(
+            gen_cache, ver_tag, sg_id, verified));
+
+        // Post-validation replacement Case 2a: `<ver>_<gen>` parent replaced with symlink ->
+        // identity check returns false, while snapshot_compile_cache_dir_fd stays bound to orig inode
+        const std::string gen_moved = voice_qnn::join_path_simple(ec_root, "gen_moved_2a");
+        assert(::mkdir(voice_qnn::join_path_simple(sym_target, sg_id).c_str(), 0700) == 0);
+        assert(::rename(gen_dir.c_str(), gen_moved.c_str()) == 0);
+        assert(::symlink(sym_target.c_str(), gen_dir.c_str()) == 0);
+        assert(!voice_litert::verify_litert_compile_cache_dir_identity(
+            gen_cache, ver_tag, sg_id, verified));
+        assert(voice_litert::snapshot_compile_cache_dir_fd(verified.leaf_fd.fd, &pinned_snap));
+        assert(pinned_snap.size() == 1u && pinned_snap[0].rel_path == "orig.bin");
+        assert(::unlink(gen_dir.c_str()) == 0);
+
+        // Post-validation replacement Case 2b: `<ver>_<gen>` parent replaced with fresh dir
+        // containing `<subgraph_id>` -> identity check returns false
+        assert(::mkdir(gen_dir.c_str(), 0700) == 0);
+        assert(::mkdir(sg_dir.c_str(), 0700) == 0);
+        assert(!voice_litert::verify_litert_compile_cache_dir_identity(
+            gen_cache, ver_tag, sg_id, verified));
+        std::filesystem::remove_all(gen_dir);
+        assert(::rename(gen_moved.c_str(), gen_dir.c_str()) == 0);
+        std::filesystem::remove_all(voice_qnn::join_path_simple(sym_target, sg_id));
+        assert(voice_litert::verify_litert_compile_cache_dir_identity(
+            gen_cache, ver_tag, sg_id, verified));
 
         // Rejects read-only leaf directory (`chmod 0500`, non-root host)
         assert(::geteuid() != 0);
         assert(::chmod(sg_dir.c_str(), 0500) == 0);
-        out_dir = "stale";
+        verified.path = "stale";
         const bool ro_ok =
-            voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, &out_dir);
+            voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, &verified);
         assert(::chmod(sg_dir.c_str(), 0700) == 0);
         assert(!ro_ok);
-        assert(out_dir.empty());
+        assert_verified_empty(verified);
 
         // Rejects when `<subgraph_id>` leaf is a symlink
         std::filesystem::remove_all(sg_dir);
         assert(::symlink(sym_target.c_str(), sg_dir.c_str()) == 0);
-        out_dir = "stale";
-        assert(!voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, &out_dir));
-        assert(out_dir.empty());
+        verified.path = "stale";
+        assert(!voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, &verified));
+        assert_verified_empty(verified);
         assert(::lstat(sg_dir.c_str(), &st) == 0 && S_ISLNK(st.st_mode));
         assert(::unlink(sg_dir.c_str()) == 0);
 
         // Rejects when `<subgraph_id>` leaf is a regular file
         write_file(sg_dir, "not-a-dir");
-        out_dir = "stale";
-        assert(!voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, &out_dir));
-        assert(out_dir.empty());
+        verified.path = "stale";
+        assert(!voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, &verified));
+        assert_verified_empty(verified);
         assert(::lstat(sg_dir.c_str(), &st) == 0 && S_ISREG(st.st_mode));
         assert(::unlink(sg_dir.c_str()) == 0);
 
         // Rejects when `<ver>_<gen>` parent dir is a symlink (nothing created at symlink target)
         std::filesystem::remove_all(gen_dir);
         assert(::symlink(sym_target.c_str(), gen_dir.c_str()) == 0);
-        out_dir = "stale";
-        assert(!voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, &out_dir));
-        assert(out_dir.empty());
+        verified.path = "stale";
+        assert(!voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, &verified));
+        assert_verified_empty(verified);
         assert(is_dir_empty(sym_target));
         assert(::unlink(gen_dir.c_str()) == 0);
 
         // Rejects when `litert_compile_cache` is a symlink (nothing created at symlink target)
         std::filesystem::remove_all(compile_root);
         assert(::symlink(sym_target.c_str(), compile_root.c_str()) == 0);
-        out_dir = "stale";
-        assert(!voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, &out_dir));
-        assert(out_dir.empty());
+        verified.path = "stale";
+        assert(!voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, &verified));
+        assert_verified_empty(verified);
         assert(is_dir_empty(sym_target));
 
         std::filesystem::remove_all(ec_root);
