@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cmath>
@@ -650,6 +651,21 @@ inline std::string sanitize_version_tag(const std::string& raw) {
     return out;
 }
 
+namespace detail {
+
+// POSIX `open(..., O_NOFOLLOW)` follows symlinks when the path ends with `/` or `/.`
+// (or traverses `..`). Reject any non-normalized trailing slash (except `"/"`) or dot leaf.
+inline bool is_safe_nofollow_dir_path(const std::string& p) noexcept {
+    if (p.empty()) return false;
+    if (p.size() > 1u && p.back() == '/') return false;
+    if (p == "." || p == "..") return false;
+    if (p.size() >= 2u && p.compare(p.size() - 2u, 2u, "/.") == 0) return false;
+    if (p.size() >= 3u && p.compare(p.size() - 3u, 3u, "/..") == 0) return false;
+    return true;
+}
+
+}  // namespace detail
+
 inline bool resolve_app_cache_root_and_gen_from_cache_dir(
     const std::string& cache_dir,
     std::string*       out_app_cache_dir,
@@ -665,11 +681,18 @@ inline bool resolve_app_cache_root_and_gen_from_cache_dir(
     while (cur.size() > 1u && cur.back() == '/') {
         cur.pop_back();
     }
-    auto split_last = [](const std::string& p) -> std::pair<std::string, std::string> {
+    auto split_last = [](std::string p) -> std::pair<std::string, std::string> {
+        while (p.size() > 1u && p.back() == '/') {
+            p.pop_back();
+        }
         const size_t slash = p.rfind('/');
         if (slash == std::string::npos) return {"", p};
         if (slash == 0) return {"/", p.substr(1)};
-        return {p.substr(0, slash), p.substr(slash + 1)};
+        std::string parent = p.substr(0, slash);
+        while (parent.size() > 1u && parent.back() == '/') {
+            parent.pop_back();
+        }
+        return {parent, p.substr(slash + 1)};
     };
     const auto [parent1, gen_name] = split_last(cur);
     if (!is_gen_16hex_dir(gen_name) || parent1.empty()) {
@@ -680,7 +703,7 @@ inline bool resolve_app_cache_root_and_gen_from_cache_dir(
         return false;
     }
     const auto [app_cache_dir, accel_name] = split_last(parent2);
-    if (accel_name != "accel" || app_cache_dir.empty()) {
+    if (accel_name != "accel" || !detail::is_safe_nofollow_dir_path(app_cache_dir)) {
         return false;
     }
     *out_app_cache_dir = app_cache_dir;
@@ -690,18 +713,21 @@ inline bool resolve_app_cache_root_and_gen_from_cache_dir(
 
 inline std::string resolve_litert_compile_cache_dir(
     const std::string& cache_dir,
-    const std::string& litert_version_tag
+    const std::string& litert_version_tag,
+    const std::string& subgraph_id
 ) {
     const std::string ver_tag = sanitize_version_tag(litert_version_tag);
     std::string app_cache_dir;
     std::string gen_name;
-    if (ver_tag.empty() ||
+    if (ver_tag.empty() || !is_safe_subgraph_id(subgraph_id) ||
         !resolve_app_cache_root_and_gen_from_cache_dir(cache_dir, &app_cache_dir, &gen_name)) {
         return std::string();
     }
     return voice_qnn::join_path_simple(
-        voice_qnn::join_path_simple(app_cache_dir, "litert_compile_cache"),
-        ver_tag + "_" + gen_name);
+        voice_qnn::join_path_simple(
+            voice_qnn::join_path_simple(app_cache_dir, "litert_compile_cache"),
+            ver_tag + "_" + gen_name),
+        subgraph_id);
 }
 
 inline std::string sha256_bytes_hex(const uint8_t* data, size_t len);
@@ -926,6 +952,17 @@ struct ScopedFd {
     }
     ScopedFd(const ScopedFd&) = delete;
     ScopedFd& operator=(const ScopedFd&) = delete;
+    ScopedFd(ScopedFd&& other) noexcept : fd(other.fd) {
+        other.fd = -1;
+    }
+    ScopedFd& operator=(ScopedFd&& other) noexcept {
+        if (this != &other) {
+            if (fd >= 0) ::close(fd);
+            fd = other.fd;
+            other.fd = -1;
+        }
+        return *this;
+    }
 };
 
 struct ScopedFlock {
@@ -1685,6 +1722,462 @@ inline bool verify_litert_bundle_manifest(
         *out_primary_map = std::move(mapped_primary);
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// POSIX compile-cache directory snapshot helpers (zero LiteRT link deps)
+// ---------------------------------------------------------------------------
+
+struct CompileCacheEntry {
+    std::string rel_path;
+    uint64_t    dev = 0u;
+    uint64_t    ino = 0u;
+    uint64_t    size = 0u;
+    int64_t     mtime_sec = 0;
+    int64_t     mtime_nsec = 0;
+    int64_t     ctime_sec = 0;
+    int64_t     ctime_nsec = 0;
+};
+
+using CompileCacheSnapshot = std::vector<CompileCacheEntry>;
+
+struct DirIdentity {
+    uint64_t dev = 0u;
+    uint64_t ino = 0u;
+    bool operator==(const DirIdentity& other) const noexcept {
+        return dev == other.dev && ino == other.ino;
+    }
+};
+
+namespace detail {
+
+inline int open_retry_eintr(const char* path, int flags) noexcept {
+    int fd = -1;
+    do {
+        fd = ::open(path, flags);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+inline int openat_retry_eintr(int dir_fd, const char* name, int flags) noexcept {
+    int fd = -1;
+    do {
+        fd = ::openat(dir_fd, name, flags);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+inline int fstatat_retry_eintr(
+    int dir_fd, const char* name, struct stat* st, int flags
+) noexcept {
+    int rc = -1;
+    do {
+        rc = ::fstatat(dir_fd, name, st, flags);
+    } while (rc != 0 && errno == EINTR);
+    return rc;
+}
+
+inline int mkdirat_retry_eintr(int parent_fd, const char* name, mode_t mode) noexcept {
+    int rc = -1;
+    do {
+        rc = ::mkdirat(parent_fd, name, mode);
+    } while (rc != 0 && errno == EINTR);
+    return rc;
+}
+
+inline int faccessat_retry_eintr(int dir_fd, const char* name, int mode, int flags) noexcept {
+    int rc = -1;
+    do {
+        rc = ::faccessat(dir_fd, name, mode, flags);
+    } while (rc != 0 && errno == EINTR);
+    return rc;
+}
+
+inline ScopedFd open_or_create_subdir_nofollow(int parent_fd, const char* name) noexcept {
+    if (mkdirat_retry_eintr(parent_fd, name, 0700) != 0 && errno != EEXIST) {
+        return ScopedFd(-1);
+    }
+    constexpr int kSubDirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    return ScopedFd(openat_retry_eintr(parent_fd, name, kSubDirFlags));
+}
+
+inline bool snapshot_compile_cache_dir_walk(
+    ScopedFd              owned_fd,
+    const std::string&    prefix,
+    int                   depth,
+    int                   max_depth,
+    CompileCacheSnapshot* out
+) {
+    DIR* raw_dir = ::fdopendir(owned_fd.fd);
+    if (raw_dir == nullptr) {
+        return false;
+    }
+    owned_fd.fd = -1;  // ownership transferred to ScopedDir
+    ScopedDir dir(raw_dir);
+    const int dfd = ::dirfd(dir.dir);
+    if (dfd < 0) {
+        return false;
+    }
+    while (true) {
+        const struct dirent* entry = nullptr;
+        do {
+            errno = 0;
+            entry = ::readdir(dir.dir);
+        } while (entry == nullptr && errno == EINTR);
+        if (entry == nullptr) {
+            if (errno != 0) {
+                return false;
+            }
+            break;
+        }
+        const char* dname = entry->d_name;
+        if (std::strcmp(dname, ".") == 0 || std::strcmp(dname, "..") == 0) {
+            continue;
+        }
+        struct stat st {};
+        if (fstatat_retry_eintr(dfd, dname, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT) {
+                continue;
+            }
+            return false;
+        }
+        if (S_ISREG(st.st_mode)) {
+            if (st.st_size <= 0) {
+                continue;
+            }
+            CompileCacheEntry rec;
+            rec.rel_path = prefix.empty() ? std::string(dname) : (prefix + "/" + dname);
+            rec.dev = static_cast<uint64_t>(st.st_dev);
+            rec.ino = static_cast<uint64_t>(st.st_ino);
+            rec.size = static_cast<uint64_t>(st.st_size);
+#if defined(__APPLE__)
+            rec.mtime_sec = static_cast<int64_t>(st.st_mtimespec.tv_sec);
+            rec.mtime_nsec = static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+            rec.ctime_sec = static_cast<int64_t>(st.st_ctimespec.tv_sec);
+            rec.ctime_nsec = static_cast<int64_t>(st.st_ctimespec.tv_nsec);
+#else
+            rec.mtime_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
+            rec.mtime_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+            rec.ctime_sec = static_cast<int64_t>(st.st_ctim.tv_sec);
+            rec.ctime_nsec = static_cast<int64_t>(st.st_ctim.tv_nsec);
+#endif
+            out->push_back(std::move(rec));
+        } else if (S_ISDIR(st.st_mode) && depth < max_depth) {
+            constexpr int kSubDirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+            const std::string sub_prefix =
+                prefix.empty() ? std::string(dname) : (prefix + "/" + dname);
+            ScopedFd sub_fd(openat_retry_eintr(dfd, dname, kSubDirFlags));
+            if (sub_fd.fd < 0) {
+                if (errno == ENOENT) {
+                    continue;
+                }
+                return false;
+            }
+            if (!snapshot_compile_cache_dir_walk(
+                    std::move(sub_fd), sub_prefix, depth + 1, max_depth, out)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+inline bool walk_compile_cache_dir_chain(
+    const std::string&          cache_dir,
+    const std::string&          litert_version_tag,
+    const std::string&          subgraph_id,
+    bool                        create_missing,
+    ScopedFd*                   out_leaf_fd,
+    std::array<DirIdentity, 4>* out_chain
+) {
+    if (out_leaf_fd == nullptr || out_chain == nullptr) {
+        return false;
+    }
+    *out_leaf_fd = ScopedFd(-1);
+    *out_chain = std::array<DirIdentity, 4>{};
+
+    const std::string ver_tag = sanitize_version_tag(litert_version_tag);
+    std::string app_cache_dir;
+    std::string gen_name;
+    if (ver_tag.empty() || !is_safe_subgraph_id(subgraph_id) ||
+        !resolve_app_cache_root_and_gen_from_cache_dir(cache_dir, &app_cache_dir, &gen_name) ||
+        !is_safe_nofollow_dir_path(app_cache_dir)) {
+        return false;
+    }
+
+    constexpr int kDirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    auto record_dir_id = [](int fd, DirIdentity* dst) noexcept -> bool {
+        struct stat st {};
+        if (::fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            return false;
+        }
+        dst->dev = static_cast<uint64_t>(st.st_dev);
+        dst->ino = static_cast<uint64_t>(st.st_ino);
+        return true;
+    };
+
+    std::array<DirIdentity, 4> chain{};
+    ScopedFd app_cache_fd(open_retry_eintr(app_cache_dir.c_str(), kDirFlags));
+    if (app_cache_fd.fd < 0 || !record_dir_id(app_cache_fd.fd, &chain[0])) {
+        return false;
+    }
+
+    const std::string gen_leaf = ver_tag + "_" + gen_name;
+    const std::array<const char*, 3> hops = {
+        "litert_compile_cache",
+        gen_leaf.c_str(),
+        subgraph_id.c_str(),
+    };
+    ScopedFd parent_fd(-1);
+    ScopedFd cur_fd(std::move(app_cache_fd));
+    for (size_t i = 0u; i < hops.size(); ++i) {
+        ScopedFd next_fd = create_missing
+            ? open_or_create_subdir_nofollow(cur_fd.fd, hops[i])
+            : ScopedFd(openat_retry_eintr(cur_fd.fd, hops[i], kDirFlags));
+        if (next_fd.fd < 0 || !record_dir_id(next_fd.fd, &chain[i + 1u])) {
+            return false;
+        }
+        parent_fd = std::move(cur_fd);
+        cur_fd = std::move(next_fd);
+    }
+
+    if (create_missing) {
+        struct stat entry_st {};
+        if (fstatat_retry_eintr(
+                parent_fd.fd, subgraph_id.c_str(), &entry_st, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISDIR(entry_st.st_mode) ||
+            static_cast<uint64_t>(entry_st.st_dev) != chain[3].dev ||
+            static_cast<uint64_t>(entry_st.st_ino) != chain[3].ino) {
+            return false;
+        }
+        // Check write/search permission on the pinned `leaf_fd` inode directly (no path
+        // re-lookup, no `AT_SYMLINK_NOFOLLOW` EINVAL portability hazard).
+        if (faccessat_retry_eintr(cur_fd.fd, ".", W_OK | X_OK, 0) != 0) {
+            return false;
+        }
+    }
+
+    *out_leaf_fd = std::move(cur_fd);
+    *out_chain = chain;
+    return true;
+}
+
+}  // namespace detail
+
+struct VerifiedCompileCacheDir {
+    ScopedFd                   leaf_fd{-1};
+    std::string                path;
+    std::array<DirIdentity, 4> chain{};  // [app_cache_dir, litert_compile_cache, <ver>_<gen>, <subgraph_id>]
+};
+
+inline bool snapshot_compile_cache_dir_fd(
+    int                   leaf_dir_fd,
+    CompileCacheSnapshot* out
+) {
+    if (out == nullptr) {
+        return false;
+    }
+    out->clear();
+    if (leaf_dir_fd < 0) {
+        return false;
+    }
+    constexpr int kRootDirFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+    constexpr int kMaxCacheDepth = 3;
+    ScopedFd root_fd(detail::openat_retry_eintr(leaf_dir_fd, ".", kRootDirFlags));
+    if (root_fd.fd < 0) {
+        return false;
+    }
+    if (!detail::snapshot_compile_cache_dir_walk(
+            std::move(root_fd), std::string(), 0, kMaxCacheDepth, out)) {
+        out->clear();
+        return false;
+    }
+    std::sort(
+        out->begin(), out->end(),
+        [](const CompileCacheEntry& a, const CompileCacheEntry& b) {
+            return a.rel_path < b.rel_path;
+        });
+    return true;
+}
+
+// Precondition: `before` and `after` are sorted by `rel_path` ascending
+// (guaranteed by `snapshot_compile_cache_dir_fd`).
+// A rare concurrent write by another process into a shared cache dir at worst
+// triggers one idempotent, fail-closed cache reload.
+inline bool compile_cache_snapshot_mutated(
+    const CompileCacheSnapshot& before,
+    const CompileCacheSnapshot& after
+) noexcept {
+    size_t bi = 0u;
+    for (const auto& entry : after) {
+        if (entry.size == 0u) {
+            continue;
+        }
+        while (bi < before.size() && before[bi].rel_path < entry.rel_path) {
+            ++bi;
+        }
+        if (bi == before.size() || before[bi].rel_path != entry.rel_path) {
+            return true;
+        }
+        const auto& prev = before[bi];
+        if (prev.dev != entry.dev ||
+            prev.ino != entry.ino ||
+            prev.size != entry.size ||
+            prev.mtime_sec != entry.mtime_sec ||
+            prev.mtime_nsec != entry.mtime_nsec ||
+            prev.ctime_sec != entry.ctime_sec ||
+            prev.ctime_nsec != entry.ctime_nsec) {
+            return true;
+        }
+        ++bi;
+    }
+    return false;
+}
+
+// Create and verify `<app_cache_dir>/litert_compile_cache/<ver_tag>_<gen_name>/<subgraph_id>`
+// strictly via dirfd-chained `mkdirat`/`openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
+// Keeps `leaf_fd` open and pins the full 4-level `(dev, ino)` directory chain in `*out` so
+// callers can snapshot via `leaf_fd` and re-verify full path identity without TOCTOU re-lookup.
+inline bool ensure_litert_compile_cache_dir(
+    const std::string&       cache_dir,
+    const std::string&       litert_version_tag,
+    const std::string&       subgraph_id,
+    VerifiedCompileCacheDir* out
+) {
+    if (out == nullptr) {
+        return false;
+    }
+    *out = VerifiedCompileCacheDir{};
+    ScopedFd leaf_fd(-1);
+    std::array<DirIdentity, 4> chain{};
+    if (!detail::walk_compile_cache_dir_chain(
+            cache_dir, litert_version_tag, subgraph_id, /*create_missing=*/true,
+            &leaf_fd, &chain)) {
+        return false;
+    }
+    const std::string resolved = resolve_litert_compile_cache_dir(
+        cache_dir, litert_version_tag, subgraph_id);
+    if (resolved.empty()) {
+        return false;
+    }
+    out->leaf_fd = std::move(leaf_fd);
+    out->path = resolved;
+    out->chain = chain;
+    return true;
+}
+
+// Re-verify (read-only, no `mkdirat`) that all 4 hops of the `O_NOFOLLOW` dirfd chain still
+// resolve to the exact `(dev, ino)` identities pinned in `expected`.
+inline bool verify_litert_compile_cache_dir_identity(
+    const std::string&             cache_dir,
+    const std::string&             litert_version_tag,
+    const std::string&             subgraph_id,
+    const VerifiedCompileCacheDir& expected
+) {
+    if (expected.leaf_fd.fd < 0) {
+        return false;
+    }
+    ScopedFd leaf_fd(-1);
+    std::array<DirIdentity, 4> chain{};
+    if (!detail::walk_compile_cache_dir_chain(
+            cache_dir, litert_version_tag, subgraph_id, /*create_missing=*/false,
+            &leaf_fd, &chain)) {
+        return false;
+    }
+    return chain == expected.chain;
+}
+
+// Shared pre-env gate used by both pass 1 and pass 2 (reload).
+// Returns `true` with `*out_use_cache = false` when no verified cache directory was pinned
+// (`leaf_fd < 0`). When a verified cache directory is pinned, fails closed (returns `false`)
+// if any hop in the 4-level directory chain no longer matches.
+inline bool prepare_verified_compile_cache_use(
+    const std::string&             cache_dir,
+    const std::string&             litert_version_tag,
+    const std::string&             subgraph_id,
+    const VerifiedCompileCacheDir& verified_cache,
+    bool*                          out_use_cache
+) {
+    if (out_use_cache == nullptr) {
+        return false;
+    }
+    *out_use_cache = false;
+    if (verified_cache.leaf_fd.fd < 0) {
+        return true;
+    }
+    if (!verify_litert_compile_cache_dir_identity(
+            cache_dir, litert_version_tag, subgraph_id, verified_cache)) {
+        return false;
+    }
+    *out_use_cache = true;
+    return true;
+}
+
+// Shared guard run while holding the compile mutex. Re-verifies compile-cache
+// directory identity both before compile and unconditionally after compile
+// (including reload passes and when pre-compile snapshotting fails).
+template <
+    typename VerifyIdentityFn,
+    typename SnapshotFn,
+    typename CompileAndGateFn,
+    typename OnIdentityMismatchFn>
+inline int32_t run_locked_compile_with_cache_guard(
+    bool                   use_cache,
+    bool                   track_mutation,
+    VerifyIdentityFn&&     verify_identity,
+    SnapshotFn&&           take_snapshot,
+    CompileAndGateFn&&     compile_and_gate,
+    OnIdentityMismatchFn&& on_identity_mismatch,
+    bool*                  out_cache_mutated
+) {
+    if (out_cache_mutated != nullptr) {
+        *out_cache_mutated = false;
+    }
+    if (use_cache && !verify_identity()) {
+        return on_identity_mismatch();
+    }
+
+    CompileCacheSnapshot before_cache;
+    const bool has_before_cache =
+        use_cache && track_mutation && out_cache_mutated != nullptr &&
+        take_snapshot(&before_cache);
+
+    const int32_t rc = compile_and_gate();
+    if (rc != 0) {
+        return rc;
+    }
+
+    if (use_cache) {
+        if (!verify_identity()) {
+            return on_identity_mismatch();
+        }
+        if (has_before_cache) {
+            CompileCacheSnapshot after_cache;
+            if (take_snapshot(&after_cache)) {
+                *out_cache_mutated =
+                    compile_cache_snapshot_mutated(before_cache, after_cache);
+            }
+        }
+    }
+    return VOICE_ACCEL_OK;
+}
+
+// Shared orchestrator enforcing at most one cold-cache teardown + reload pass.
+template <typename CompileFn, typename CacheMutatedFn, typename ReclaimFn>
+inline int32_t run_compile_with_single_cold_cache_reload(
+    CompileFn&&      compile_fn,
+    CacheMutatedFn&& cache_mutated_fn,
+    ReclaimFn&&      reclaim_fn
+) {
+    const int32_t rc = compile_fn(/*is_reload=*/false);
+    if (rc != VOICE_ACCEL_OK) {
+        return rc;
+    }
+    if (!cache_mutated_fn()) {
+        return VOICE_ACCEL_OK;
+    }
+    reclaim_fn();
+    return compile_fn(/*is_reload=*/true);
 }
 
 // ---------------------------------------------------------------------------
