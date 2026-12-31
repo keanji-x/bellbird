@@ -1,6 +1,6 @@
 # Bellbird diagnostics v2
 
-Open **Settings → Diagnostics**, reproduce once, then run **Run 5s Self-Check** when playback is idle. Review before copying. The [example](../app/android/app/src/test/resources/diagnostics-v2.md) is a synthetic renderer fixture, not a measured device baseline. For ACE Music models, the benchmark screen triggers `PublicSelfCheck.runMusic(context)` to measure Music RTF, TTFA (`firstPcmMs`), elapsed time, and audio duration on a fixed 10 s stereo benchmark separately from the TTS 5s self-check (`PublicSelfCheck.run`), while `DiagnosticsChannelHandler` queries `isHtpActive` separately after completion.
+Open **Settings → Diagnostics**, reproduce once, then run **Run 5s Self-Check** when playback is idle. Review before copying. The [example](../app/android/app/src/test/resources/diagnostics-v2.md) is a synthetic renderer fixture, not a measured device baseline. For ACE Music models, the benchmark screen triggers `PublicSelfCheck.runMusic(context)` under **Protocol 2** (no observation array) to measure Music RTF, TTFA (`firstPcmMs`), elapsed time, and audio duration on a fixed 10 s stereo benchmark separately from the TTS 5s self-check (`PublicSelfCheck.run`, Protocol 1), while `DiagnosticsChannelHandler` queries `isHtpActive` separately after completion.
 
 ## What the sample controls
 
@@ -65,6 +65,8 @@ Apply the first matching row. The rules are triage hints. HEALTHY only covers th
 | Evidence | Verdict |
 | --- | --- |
 | No observation, initialization unavailable | ENGINE_NOT_READY |
+| No observation, `DONE`, `ModelFamily.MING` | INCOMPLETE |
+| No observation, `DONE`, `ModelFamily.MUSIC` (Protocol 2 benchmark, no observation array) | Missing PCM → `INCOMPLETE`; `peak_abs == 0` or `hard_jump_count > 0` → `PCM_ANOMALY`; `elapsed_ms != null && audio_ms > 0 && elapsed_ms > audio_ms` → `SLOW_OR_FALLBACK`; otherwise `HEALTHY` |
 | No observation after rejection or other failure | SYNTHESIS_FAILED |
 | Operator failure, nonfinite operator output or invalid latent state | SUBGRAPH_ANOMALY |
 | Reference generation or encoding failed | ANCHOR_FAILED |
@@ -73,13 +75,13 @@ Apply the first matching row. The rules are triage hints. HEALTHY only covers th
 | Failed anchor waveform gate (finite, RMS ≥0.025, clip ratio ≤0.001, high-jump ratio ≤0.015) | ANCHOR_CONTAMINATED |
 | At least one output seam jump | STREAM_BOUNDARY_ARTIFACT |
 | An intra-block hard jump, silence, a rail sample, or any quarter above −65 dBFS with HF ≥0.65 | PCM_ANOMALY |
-| Length limit, missing EOS, no patches, missing total, or (VoxCPM2/UNKNOWN) missing anchor audit or required graph fingerprint / (Ming) missing per-stream LM backend or fallback flag | INCOMPLETE |
-| (VoxCPM2/UNKNOWN) Non-HTP required graph, (Ming) non-accelerated LM backend or triggered fault fallback, RTF >1 or first PCM >2000 ms | SLOW_OR_FALLBACK |
+| Length limit, missing EOS, no patches, missing total, or (VoxCPM2/UNKNOWN) missing anchor audit or required graph fingerprint 1..5 / (Ming) missing `first_pcm_ms`, non-finite or non-positive `audio_ms`, missing per-stream LM backend (`UNKNOWN` or legacy header `<= 34`), or missing fallback flag (legacy header `<= 35`) | INCOMPLETE |
+| (VoxCPM2/UNKNOWN) Non-HTP required graph 1..5, (Ming) non-accelerated LM backend or triggered fault fallback, `total_ms > audio_ms`, or `first_pcm_ms > 2000 ms` (VoxCPM2/UNKNOWN treats missing `first_pcm_ms` as `0`; Ming fails closed to `INCOMPLETE` in the prior row) | SLOW_OR_FALLBACK |
 | Otherwise | HEALTHY |
 
 ## Add an operator or implementation
 
 1. Register a fresh stable ID and bind it via caller-supplied `op_bindings` (model-agnostic since PR #163; see [observation/mod.rs](../crates/voice-runtime/src/observation/mod.rs)). Do not reuse IDs. For a new backend, keep the logical ID, append a backend code on both sides and set it where the runtime commits the implementation. Keep input-dependent labels out of the registry.
 2. At the execution boundary start a `Probe`, record failure with `inspect_err` and finish on the actual output before reuse. Reuse its finiteness result when there is an existing guard. The owning stream attaches its observation on the worker. Pass the same observation explicitly to any additional worker. Reserve separate scopes for nested synthesis.
-3. The private v2 array starts with version, header length, row stride and row count, followed by stream scalars and rows of ID, backend, SDK major/minor, calls, peak, RMS, nonfinite count, mean ms and open-failed flag. Header slots `[34]` (`StreamLmBackend`: `0=UNKNOWN`, `1=ACCEL`, `2=CPU`, platform-agnostic across QNN HTP, LiteRT NPU, and CoreML ANE) and `[35]` (`stream_fallback_triggered`: `0/1`) are appended at the end of the header (`header=36`). Append new columns only. [Kotlin](../app/android/app/src/main/kotlin/io/bellbird/tts/diagnostics/Observation.kt) checks bounds, duplicate IDs and numeric domains. New IDs render as `op_N` until given a static label. No FFI, JNI, Flutter or AIDL edits are needed for additional rows within the 1024-double capacity. Change protocol when the baseline inputs or required operators change.
+3. The private v2 array starts with version, header length, row stride and row count, followed by stream scalars and rows of ID, backend, SDK major/minor, calls, peak, RMS, nonfinite count, mean ms and open-failed flag. Header slots `[34]` (`StreamLmBackend`: `0=UNKNOWN`, `1=ACCEL`, `2=CPU`, platform-agnostic across QNN HTP, LiteRT NPU, and CoreML ANE) and `[35]` (`stream_fallback_triggered`: `0/1`) are appended at the end of the header (`header=36`, total length `36 + rows * width` for `width >= 10`). For legacy headers, `header <= 34` decodes `stream_lm_backend` to `UNKNOWN` and `header <= 35` decodes `stream_fallback_triggered` to `null` (causing `ModelFamily.MING` to fail closed to `INCOMPLETE`, while `VOXCPM2`/`UNKNOWN` ignore these slots); values outside `0/1` in slot `[35]` fail decoding (`null`). Append new columns only. [Kotlin](../app/android/app/src/main/kotlin/io/bellbird/tts/diagnostics/Observation.kt) checks bounds, duplicate IDs and numeric domains. New IDs render as `op_N` until given a static label. No FFI, JNI, Flutter or AIDL edits are needed for additional rows within the 1024-double capacity. Change protocol when the baseline inputs or required operators change.
 4. Test both successful and rejected calls, an unknown extension, stale data, and snapshot privacy. Run `cargo test --release -p voice-runtime operator_cost -- --ignored --nocapture` for comparative probe cost. Measure full utterances on target hardware separately.

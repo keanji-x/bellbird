@@ -1928,6 +1928,44 @@ fn ming_stream_observation_records_accel_or_cpu_fallback_accurately() {
     assert_eq!(out[34], observation::StreamLmBackend::Cpu as u8 as f64);
     assert_eq!(out[35], 0.0);
 
+    // Pure-CPU run without force_cpu_lm or fault fallback -> (Cpu, false).
+    let pure_cpu = PieceStats::default();
+    let obs_pure_cpu = observation::Observation::default();
+    let (used_accel, fallback) = obs_pure_cpu
+        .update(|s| finalize_stream_lm_observation(s, &pure_cpu, false, false));
+    assert!(!used_accel);
+    assert!(!fallback);
+    assert_eq!(obs_pure_cpu.encode(&mut out), 36 + observation::Op::ALL.len() * 10);
+    assert_eq!(out[34], observation::StreamLmBackend::Cpu as u8 as f64);
+    assert_eq!(out[35], 0.0);
+
+    // Error-path merge preserves fallback state and pure-CPU defaults before finalize.
+    let mut err_total_fb = PieceStats::default();
+    err_total_fb.merge(&PieceStats {
+        used_npu_lm: true,
+        fallback_triggered: true,
+        ..Default::default()
+    });
+    let obs_err_fb = observation::Observation::default();
+    let (used_accel, fallback) = obs_err_fb
+        .update(|s| finalize_stream_lm_observation(s, &err_total_fb, false, false));
+    assert!(!used_accel);
+    assert!(fallback);
+    assert_eq!(obs_err_fb.encode(&mut out), 36 + observation::Op::ALL.len() * 10);
+    assert_eq!(out[34], observation::StreamLmBackend::Cpu as u8 as f64);
+    assert_eq!(out[35], 1.0);
+
+    let mut err_total_cpu = PieceStats::default();
+    err_total_cpu.merge(&PieceStats::default());
+    let obs_err_cpu = observation::Observation::default();
+    let (used_accel, fallback) = obs_err_cpu
+        .update(|s| finalize_stream_lm_observation(s, &err_total_cpu, false, false));
+    assert!(!used_accel);
+    assert!(!fallback);
+    assert_eq!(obs_err_cpu.encode(&mut out), 36 + observation::Op::ALL.len() * 10);
+    assert_eq!(out[34], observation::StreamLmBackend::Cpu as u8 as f64);
+    assert_eq!(out[35], 0.0);
+
     // LM fault fallback (both mid-stream fallback_triggered and poisoned health) -> (Cpu, true).
     for (stats, poisoned) in [
         (

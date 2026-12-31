@@ -991,7 +991,7 @@ class DiagnosticsTest {
         assertEquals(Verdict.SLOW_OR_FALLBACK, slowSnap.verdict)
         assertTrue(slowSnap.report.contains("outcome=DONE verdict=SLOW_OR_FALLBACK"))
 
-        // Missing backend/fallback evidence (including legacy 34-field wire) fails closed as INCOMPLETE.
+        // Missing backend/fallback evidence (including legacy 34-field and partial 35-field wires) fails closed as INCOMPLETE.
         assertEquals(
             Verdict.INCOMPLETE,
             verdict(mingCheck.copy(observation = mingObs.copy(streamLmBackend = StreamLmBackend.UNKNOWN)), ModelFamily.MING),
@@ -1009,6 +1009,25 @@ class DiagnosticsTest {
             totalMs = 3100.0,
         )
         assertEquals(Verdict.INCOMPLETE, verdict(mingCheck.copy(observation = legacyWireObs), ModelFamily.MING))
+        val partial35Obs = decodeObservation(wireWithHeader(35, streamLmBackend = 1.0))!!.copy(
+            ops = mingOps,
+            anchorHealthy = null,
+            eos = true,
+            limit = false,
+            patches = 54L,
+            totalMs = 3100.0,
+        )
+        assertEquals(Verdict.INCOMPLETE, verdict(mingCheck.copy(observation = partial35Obs), ModelFamily.MING))
+
+        // Missing firstPcmMs or non-positive/non-finite audioMs fails closed to INCOMPLETE (never coerced to 0).
+        assertEquals(Verdict.INCOMPLETE, verdict(mingCheck.copy(firstPcmMs = null), ModelFamily.MING))
+        for (badAudioMs in listOf(0.0, -1.0, Double.NaN, Double.POSITIVE_INFINITY)) {
+            assertEquals(
+                "audioMs=$badAudioMs",
+                Verdict.INCOMPLETE,
+                verdict(mingCheck.copy(audioMs = badAudioMs), ModelFamily.MING),
+            )
+        }
 
         // Full fail-closed Ming anomaly & incomplete matrix.
         assertEquals(Verdict.INCOMPLETE, verdict(mingCheck.copy(observation = null), ModelFamily.MING))

@@ -139,10 +139,11 @@ internal fun verdict(s: StreamFacts, modelFamily: ModelFamily = ModelFamily.UNKN
     // acceleration and zero fault fallback instead.
     if (modelFamily == ModelFamily.MING) {
         if (o.limit || !o.eos || o.patches == 0L || o.totalMs == null ||
+            s.firstPcmMs == null || !s.audioMs.isFinite() || s.audioMs <= 0.0 ||
             o.streamLmBackend == StreamLmBackend.UNKNOWN || o.streamFallbackTriggered == null)
             return Verdict.INCOMPLETE
         if (o.streamLmBackend != StreamLmBackend.ACCEL || o.streamFallbackTriggered ||
-            o.totalMs > s.audioMs || (s.firstPcmMs ?: 0) > 2000)
+            o.totalMs > s.audioMs || s.firstPcmMs > 2000)
             return Verdict.SLOW_OR_FALLBACK
         return Verdict.HEALTHY
     }
