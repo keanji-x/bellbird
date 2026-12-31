@@ -536,6 +536,11 @@ def execute_jobs(
             if len(unique_opt_modes) == 1
             else str(opt_mode)
         )
+        opt_mode_overrides = {
+            job.subgraph: mode
+            for job, mode in zip(jobs, job_opt_modes, strict=True)
+            if mode != bundle_opt_mode
+        }
         bundle = build_accel_bundle_manifest(
             out_dir=out_dir,
             target=target,
@@ -544,6 +549,7 @@ def execute_jobs(
             opt_mode=bundle_opt_mode,
             max_ir_version=ir_version,
             qnn_sdk_version=expected_qnn_sdk_version,
+            opt_mode_overrides=opt_mode_overrides or None,
             _verified=verified,
         )
         bundle_path = out_dir / "accel_bundle_manifest.json"

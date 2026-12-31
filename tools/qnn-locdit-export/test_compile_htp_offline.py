@@ -1897,6 +1897,69 @@ def test_execute_jobs_applies_effective_opt_mode(
     assert seen_opts[0]["htp_graph_finalization_optimization_mode"] == expected_opt_mode
     bundle = json.loads((out_dir / "accel_bundle_manifest.json").read_text(encoding="utf-8"))
     assert bundle["compile_options"]["opt_mode"] == expected_opt_mode
+    assert "opt_mode_overrides" not in bundle["compile_options"]
+
+
+def test_execute_jobs_mixed_batch_records_opt_mode_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    for sg in ("dspark_draft", "lyrics0"):
+        (in_dir / f"{sg}.onnx").write_bytes(b"src")
+    target = cho.HEXAGON_TARGETS["v85"]
+    jobs = cho.plan_compile_jobs(in_dir, out_dir, target, ["dspark_draft", "lyrics0"])
+    seen_opts: list[tuple[str, str]] = []
+    fp = "0123456789abcdef0123456789abcdef"
+
+    class Options(dict):
+        add_session_config_entry = dict.__setitem__
+
+        def add_provider_for_devices(self, devices, opts):
+            self["_provider_opts"] = dict(opts)
+
+    def session(path, sess_options):
+        ctx_path = Path(sess_options["ep.context_file_path"])
+        sg_name = ctx_path.name.removesuffix(".ctx.onnx")
+        seen_opts.append(
+            (sg_name, sess_options["_provider_opts"]["htp_graph_finalization_optimization_mode"])
+        )
+        bin_name = f"{sg_name}.ctx_qnn.bin"
+        (ctx_path.parent / bin_name).write_bytes(b"BIN")
+        ctx_path.write_bytes(
+            _make_epctx_onnx(0, bin_name, ir_version=10, ep_sdk_version="v2.53.0.260801")
+        )
+
+    ort = SimpleNamespace(
+        __version__="test",
+        SessionOptions=Options,
+        InferenceSession=session,
+        register_execution_provider_library=lambda *_: None,
+        get_ep_devices=lambda: [SimpleNamespace(ep_name="QNNExecutionProvider")],
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", ort)
+    monkeypatch.setitem(sys.modules, "onnxruntime_qnn", SimpleNamespace(__file__=__file__))
+    monkeypatch.setattr(cho, "_detect_qnn_versions", lambda: ("2.9.0", "2.53.0"))
+    monkeypatch.setattr(cho, "cap_ir_version", lambda *_: False)
+    monkeypatch.setattr(cho, "stamp_onnx_metadata", lambda *_: None)
+
+    cho.execute_jobs(
+        jobs,
+        target,
+        in_dir,
+        out_dir,
+        opt_mode="3",
+        intra_threads=1,
+        ir_version=10,
+        model_fp=fp,
+    )
+    assert seen_opts == [("dspark_draft", "2"), ("lyrics0", "3")]
+    bundle = json.loads((out_dir / "accel_bundle_manifest.json").read_text(encoding="utf-8"))
+    assert bundle["compile_options"]["opt_mode"] == "3"
+    assert bundle["compile_options"]["opt_mode_overrides"] == {"dspark_draft": "2"}
 
 
 def test_ace_compile_htp_records_effective_opt_mode(
