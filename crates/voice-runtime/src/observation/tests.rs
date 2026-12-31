@@ -46,14 +46,16 @@ fn records_are_scoped_versioned_and_bounded() {
     ]));
     let mut out = [0.; 128];
     assert_eq!(a.encode(&mut out[..5]), 0);
-    assert_eq!(a.encode(&mut out), 34 + Op::ALL.len() * 10);
+    assert_eq!(a.encode(&mut out), 36 + Op::ALL.len() * 10);
     let h = out[1] as usize;
-    assert_eq!(h, 34);
+    assert_eq!(h, 36);
     assert_eq!(&out[h + 4..h + 6], &[1., 4.]);
     assert_eq!(out[h + 7], 3.);
     assert_eq!(out[h + 4 * 10 + 1], 0.);
     assert_eq!(out[30], FaultKind::NonFinite as u8 as f64);
     assert_eq!(out[31], Op::P0.id() as f64);
+    assert_eq!(out[34], StreamLmBackend::Unknown as u8 as f64);
+    assert_eq!(out[35], 0.);
     b.encode(&mut out);
     assert_eq!(out[h + 4 * 10 + 1], 3.);
     assert_eq!(out[h + 4], 0.);
@@ -83,7 +85,7 @@ fn fault_classification_extracts_ssr_codes_without_leaking_text() {
         .failed_with_error("BaseLM plugin `qnn-htp-v73` disabled after prior backend failure");
     let mut out = [0.0; 128];
     let n = obs.encode(&mut out);
-    assert_eq!(n, 34 + Op::ALL.len() * 10);
+    assert_eq!(n, 36 + Op::ALL.len() * 10);
     assert_eq!(&out[30..34], &[8.0, 1.0, 4.0, 1007.0]);
 
     // Hostile oversized numbers are rejected safely (bounded to 0).
@@ -212,6 +214,34 @@ fn splits_are_not_seams() {
     assert_eq!(f.boundary, 0);
     f.pcm(&[0, 0], true);
     assert_eq!(f.boundary, 1);
+}
+
+#[test]
+fn stream_lm_backend_and_fallback_encode_at_slots_34_and_35() {
+    let mut out = [0.0; 128];
+    let default_obs = Observation::default();
+    assert_eq!(default_obs.encode(&mut out), 36 + Op::ALL.len() * 10);
+    assert_eq!(out[1], 36.0);
+    assert_eq!(out[34], StreamLmBackend::Unknown as u8 as f64);
+    assert_eq!(out[35], 0.0);
+
+    let accel_obs = Observation::default();
+    accel_obs.update(|s| {
+        s.stream_lm_backend = StreamLmBackend::Accel;
+        s.stream_fallback_triggered = false;
+    });
+    assert_eq!(accel_obs.encode(&mut out), 36 + Op::ALL.len() * 10);
+    assert_eq!(out[34], 1.0);
+    assert_eq!(out[35], 0.0);
+
+    let cpu_fallback_obs = Observation::default();
+    cpu_fallback_obs.update(|s| {
+        s.stream_lm_backend = StreamLmBackend::Cpu;
+        s.stream_fallback_triggered = true;
+    });
+    assert_eq!(cpu_fallback_obs.encode(&mut out), 36 + Op::ALL.len() * 10);
+    assert_eq!(out[34], 2.0);
+    assert_eq!(out[35], 1.0);
 }
 
 mod benchmark {

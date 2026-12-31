@@ -36,6 +36,7 @@ import io.bellbird.tts.diagnostics.RecentStreams
 import io.bellbird.tts.diagnostics.Route
 import io.bellbird.tts.diagnostics.Stage
 import io.bellbird.tts.diagnostics.StreamFacts
+import io.bellbird.tts.diagnostics.StreamLmBackend
 import io.bellbird.tts.diagnostics.Target
 import io.bellbird.tts.diagnostics.Verdict
 import io.bellbird.tts.diagnostics.appendObservation
@@ -890,17 +891,59 @@ class DiagnosticsTest {
         }
     }
 
-    @Test fun mingVerdictSkipsVoxOperatorsAndAnchorWhileStayingFailClosed() {
+    private fun wireWithHeader(headerLen: Int, streamLmBackend: Double = 0.0, fallback: Double = 0.0): DoubleArray {
+        val rows = 5
+        val width = 10
+        val base = wire()
+        val a = DoubleArray(headerLen + rows * width)
+        base.copyInto(a, destinationOffset = 0, startIndex = 0, endIndex = 26)
+        a[1] = headerLen.toDouble()
+        for (i in 26 until headerLen) a[i] = 0.0
+        if (headerLen > 34) a[34] = streamLmBackend
+        if (headerLen > 35) a[35] = fallback
+        base.copyInto(a, destinationOffset = headerLen, startIndex = 26, endIndex = 26 + rows * width)
+        return a
+    }
+
+    @Test fun wireDecodesStreamLmBackendAndFallbackSlotsAndHandlesLegacyHeaders() {
+        val legacy34 = decodeObservation(wireWithHeader(34))!!
+        assertEquals(StreamLmBackend.UNKNOWN, legacy34.streamLmBackend)
+        assertNull(legacy34.streamFallbackTriggered)
+
+        val partial35 = decodeObservation(wireWithHeader(35, streamLmBackend = 1.0))!!
+        assertEquals(StreamLmBackend.ACCEL, partial35.streamLmBackend)
+        assertNull(partial35.streamFallbackTriggered)
+
+        val accel = decodeObservation(wireWithHeader(36, streamLmBackend = 1.0, fallback = 0.0))!!
+        assertEquals(StreamLmBackend.ACCEL, accel.streamLmBackend)
+        assertEquals(false, accel.streamFallbackTriggered)
+
+        val cpuFallback = decodeObservation(wireWithHeader(36, streamLmBackend = 2.0, fallback = 1.0))!!
+        assertEquals(StreamLmBackend.CPU, cpuFallback.streamLmBackend)
+        assertEquals(true, cpuFallback.streamFallbackTriggered)
+
+        val unknownBackend = decodeObservation(wireWithHeader(36, streamLmBackend = 99.0, fallback = 0.0))!!
+        assertEquals(StreamLmBackend.UNKNOWN, unknownBackend.streamLmBackend)
+        assertEquals(false, unknownBackend.streamFallbackTriggered)
+
+        // Invalid flag domain for slot [35] must fail decoding closed.
+        assertNull(decodeObservation(wireWithHeader(36, streamLmBackend = 1.0, fallback = 2.0)))
+    }
+
+    @Test fun mingVerdictRequiresAccelLmWithoutFallbackWhileStayingFailClosed() {
         val vox = standardStream()
         val voxObs = vox.observation!!
         val mingOps = (1..5).map { id -> Operator(id, Backend.MISSING, 0, 0, 0L, null, null, 0L, null, false) }
         val mingObs = voxObs.copy(
             ops = mingOps,
             anchorHealthy = null,
+            anchorFailed = false,
             eos = true,
             limit = false,
             patches = 54L,
             totalMs = 3100.0,
+            streamLmBackend = StreamLmBackend.ACCEL,
+            streamFallbackTriggered = false,
         )
         val mingCheck = vox.copy(
             observation = mingObs,
@@ -919,6 +962,27 @@ class DiagnosticsTest {
         assertEquals(Verdict.HEALTHY, healthySnap.verdict)
         assertTrue(healthySnap.report.contains("outcome=DONE verdict=HEALTHY"))
 
+        // Fast CPU / fault-fallback Ming MUST report SLOW_OR_FALLBACK even when RTF <= 1.0 and TTFA <= 2000.
+        for ((backend, fallback) in listOf(
+            StreamLmBackend.CPU to true,
+            StreamLmBackend.ACCEL to true,
+            StreamLmBackend.CPU to false,
+        )) {
+            assertEquals(
+                "backend=$backend fallback=$fallback",
+                Verdict.SLOW_OR_FALLBACK,
+                verdict(
+                    mingCheck.copy(
+                        observation = mingObs.copy(
+                            streamLmBackend = backend,
+                            streamFallbackTriggered = fallback,
+                        ),
+                    ),
+                    ModelFamily.MING,
+                ),
+            )
+        }
+
         // Slow Ming self-check reports SLOW_OR_FALLBACK, not INCOMPLETE.
         val slowCheck = mingCheck.copy(observation = mingObs.copy(totalMs = 4754.66))
         assertEquals(Verdict.SLOW_OR_FALLBACK, verdict(slowCheck, ModelFamily.MING))
@@ -927,17 +991,47 @@ class DiagnosticsTest {
         assertEquals(Verdict.SLOW_OR_FALLBACK, slowSnap.verdict)
         assertTrue(slowSnap.report.contains("outcome=DONE verdict=SLOW_OR_FALLBACK"))
 
-        // Fail-closed Ming cases.
+        // Missing backend/fallback evidence (including legacy 34-field wire) fails closed as INCOMPLETE.
+        assertEquals(
+            Verdict.INCOMPLETE,
+            verdict(mingCheck.copy(observation = mingObs.copy(streamLmBackend = StreamLmBackend.UNKNOWN)), ModelFamily.MING),
+        )
+        assertEquals(
+            Verdict.INCOMPLETE,
+            verdict(mingCheck.copy(observation = mingObs.copy(streamFallbackTriggered = null)), ModelFamily.MING),
+        )
+        val legacyWireObs = decodeObservation(wireWithHeader(34))!!.copy(
+            ops = mingOps,
+            anchorHealthy = null,
+            eos = true,
+            limit = false,
+            patches = 54L,
+            totalMs = 3100.0,
+        )
+        assertEquals(Verdict.INCOMPLETE, verdict(mingCheck.copy(observation = legacyWireObs), ModelFamily.MING))
+
+        // Full fail-closed Ming anomaly & incomplete matrix.
         assertEquals(Verdict.INCOMPLETE, verdict(mingCheck.copy(observation = null), ModelFamily.MING))
         assertEquals(Verdict.INCOMPLETE, verdict(mingCheck.copy(observation = mingObs.copy(eos = false)), ModelFamily.MING))
         assertEquals(Verdict.INCOMPLETE, verdict(mingCheck.copy(observation = mingObs.copy(limit = true)), ModelFamily.MING))
         assertEquals(Verdict.INCOMPLETE, verdict(mingCheck.copy(observation = mingObs.copy(patches = 0L)), ModelFamily.MING))
         assertEquals(Verdict.INCOMPLETE, verdict(mingCheck.copy(observation = mingObs.copy(totalMs = null)), ModelFamily.MING))
         assertEquals(Verdict.SUBGRAPH_ANOMALY, verdict(mingCheck.copy(observation = mingObs.copy(latentBad = 1L)), ModelFamily.MING))
+        assertEquals(Verdict.ANCHOR_FAILED, verdict(mingCheck.copy(observation = mingObs.copy(anchorFailed = true)), ModelFamily.MING))
+        assertEquals(Verdict.SYNTHESIS_FAILED, verdict(mingCheck.copy(outcome = Outcome.READ_FAILED), ModelFamily.MING))
+        assertEquals(Verdict.ANCHOR_CONTAMINATED, verdict(mingCheck.copy(observation = mingObs.copy(anchorHealthy = false)), ModelFamily.MING))
         assertEquals(Verdict.STREAM_BOUNDARY_ARTIFACT, verdict(mingCheck.copy(observation = mingObs.copy(boundary = 1L)), ModelFamily.MING))
         assertEquals(
             Verdict.PCM_ANOMALY,
             verdict(mingCheck.copy(health = mingCheck.health!!.copy(hardJumpCount = 1L)), ModelFamily.MING),
+        )
+        assertEquals(
+            Verdict.PCM_ANOMALY,
+            verdict(mingCheck.copy(health = mingCheck.health!!.copy(peakAbs = 0)), ModelFamily.MING),
+        )
+        assertEquals(
+            Verdict.PCM_ANOMALY,
+            verdict(mingCheck.copy(health = mingCheck.health!!.copy(clipCount = 1L)), ModelFamily.MING),
         )
 
         // VOXCPM2 and UNKNOWN keep strict anchorHealthy and operator 1..5 requirements.
@@ -945,6 +1039,13 @@ class DiagnosticsTest {
             assertEquals(Verdict.INCOMPLETE, verdict(mingCheck.copy(modelFamily = family), family))
             assertEquals(Verdict.INCOMPLETE, verdict(vox.copy(observation = voxObs.copy(anchorHealthy = null)), family))
             assertEquals(Verdict.INCOMPLETE, verdict(vox.copy(observation = voxObs.copy(ops = voxObs.ops.drop(1))), family))
+            assertEquals(
+                Verdict.SLOW_OR_FALLBACK,
+                verdict(
+                    vox.copy(observation = voxObs.copy(ops = listOf(voxObs.ops.first().copy(backend = Backend.CPU)) + voxObs.ops.drop(1))),
+                    family,
+                ),
+            )
         }
     }
 }
