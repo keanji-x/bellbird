@@ -926,6 +926,17 @@ struct ScopedFd {
     }
     ScopedFd(const ScopedFd&) = delete;
     ScopedFd& operator=(const ScopedFd&) = delete;
+    ScopedFd(ScopedFd&& other) noexcept : fd(other.fd) {
+        other.fd = -1;
+    }
+    ScopedFd& operator=(ScopedFd&& other) noexcept {
+        if (this != &other) {
+            if (fd >= 0) ::close(fd);
+            fd = other.fd;
+            other.fd = -1;
+        }
+        return *this;
+    }
 };
 
 struct ScopedFlock {
@@ -1702,14 +1713,39 @@ using CompileCacheSnapshot = std::vector<CompileCacheEntry>;
 
 namespace detail {
 
+inline int open_retry_eintr(const char* path, int flags) noexcept {
+    int fd = -1;
+    do {
+        fd = ::open(path, flags);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+inline int openat_retry_eintr(int dir_fd, const char* name, int flags) noexcept {
+    int fd = -1;
+    do {
+        fd = ::openat(dir_fd, name, flags);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+inline int fstatat_retry_eintr(
+    int dir_fd, const char* name, struct stat* st, int flags
+) noexcept {
+    int rc = -1;
+    do {
+        rc = ::fstatat(dir_fd, name, st, flags);
+    } while (rc != 0 && errno == EINTR);
+    return rc;
+}
+
 inline bool snapshot_compile_cache_dir_walk(
-    int                   raw_dir_fd,
+    ScopedFd              owned_fd,
     const std::string&    prefix,
     int                   depth,
     int                   max_depth,
     CompileCacheSnapshot* out
 ) {
-    ScopedFd owned_fd(raw_dir_fd);
     DIR* raw_dir = ::fdopendir(owned_fd.fd);
     if (raw_dir == nullptr) {
         return false;
@@ -1734,8 +1770,11 @@ inline bool snapshot_compile_cache_dir_walk(
             continue;
         }
         struct stat st {};
-        if (::fstatat(dfd, dname, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-            continue;
+        if (fstatat_retry_eintr(dfd, dname, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT) {
+                continue;
+            }
+            return false;
         }
         if (S_ISREG(st.st_mode)) {
             if (st.st_size <= 0) {
@@ -1754,13 +1793,17 @@ inline bool snapshot_compile_cache_dir_walk(
             out->push_back(std::move(rec));
         } else if (S_ISDIR(st.st_mode) && depth < max_depth) {
             constexpr int kSubDirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
-            const int sub_fd = ::openat(dfd, dname, kSubDirFlags);
-            if (sub_fd < 0) {
-                continue;
-            }
             const std::string sub_prefix =
                 prefix.empty() ? std::string(dname) : (prefix + "/" + dname);
-            if (!snapshot_compile_cache_dir_walk(sub_fd, sub_prefix, depth + 1, max_depth, out)) {
+            ScopedFd sub_fd(openat_retry_eintr(dfd, dname, kSubDirFlags));
+            if (sub_fd.fd < 0) {
+                if (errno == ENOENT || errno == ELOOP || errno == ENOTDIR) {
+                    continue;
+                }
+                return false;
+            }
+            if (!snapshot_compile_cache_dir_walk(
+                    std::move(sub_fd), sub_prefix, depth + 1, max_depth, out)) {
                 return false;
             }
         }
@@ -1783,11 +1826,12 @@ inline bool snapshot_compile_cache_dir(
     }
     constexpr int kRootDirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
     constexpr int kMaxCacheDepth = 3;
-    const int root_fd = ::open(cache_dir.c_str(), kRootDirFlags);
-    if (root_fd < 0) {
+    ScopedFd root_fd(detail::open_retry_eintr(cache_dir.c_str(), kRootDirFlags));
+    if (root_fd.fd < 0) {
         return false;
     }
-    if (!detail::snapshot_compile_cache_dir_walk(root_fd, std::string(), 0, kMaxCacheDepth, out)) {
+    if (!detail::snapshot_compile_cache_dir_walk(
+            std::move(root_fd), std::string(), 0, kMaxCacheDepth, out)) {
         out->clear();
         return false;
     }
@@ -1799,6 +1843,8 @@ inline bool snapshot_compile_cache_dir(
     return true;
 }
 
+// A rare concurrent write by another process into the shared cache dir at worst
+// triggers one idempotent, fail-closed cache reload.
 inline bool compile_cache_snapshot_mutated(
     const CompileCacheSnapshot& before,
     const CompileCacheSnapshot& after

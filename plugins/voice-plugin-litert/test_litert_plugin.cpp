@@ -1184,6 +1184,29 @@ int main() {
         synthetic_after.push_back({"placeholder.bin", 0u, 999, 999});
         assert(!voice_litert::compile_cache_snapshot_mutated(before, synthetic_after));
 
+        // Direct check: file deletion (present in `before`, absent in `after`) returns false
+        voice_litert::CompileCacheSnapshot deleted_before = {
+            {"a.bin", 12u, 100, 1},
+            {"b.bin", 24u, 200, 2},
+        };
+        voice_litert::CompileCacheSnapshot deleted_after = {
+            {"a.bin", 12u, 100, 1},
+        };
+        assert(!voice_litert::compile_cache_snapshot_mutated(deleted_before, deleted_after));
+
+        // Unreadable nested subdirectory fails closed (false + cleared snapshot)
+        if (::geteuid() != 0) {
+            const std::string unreadable_dir = voice_qnn::join_path_simple(cache_dir, "no_access");
+            assert(::mkdir(unreadable_dir.c_str(), 0700) == 0);
+            assert(::chmod(unreadable_dir.c_str(), 0000) == 0);
+            snap.push_back({"stale", 1u, 1, 1});
+            const bool snap_ok = voice_litert::snapshot_compile_cache_dir(cache_dir, &snap);
+            assert(::chmod(unreadable_dir.c_str(), 0700) == 0);
+            assert(!snap_ok);
+            assert(snap.empty());
+            assert(::rmdir(unreadable_dir.c_str()) == 0);
+        }
+
         std::filesystem::remove_all(cache_root);
     }
 

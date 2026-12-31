@@ -308,13 +308,7 @@ struct LiteRtHandle {
     // writing to any caller-provided output buffer (sized once in open_v3).
     std::vector<std::vector<float>> out_staging;
 
-    ~LiteRtHandle() {
-        for (auto b : in_buffers) {
-            if (b != nullptr) LiteRtDestroyTensorBuffer(b);
-        }
-        for (auto b : out_buffers) {
-            if (b != nullptr) LiteRtDestroyTensorBuffer(b);
-        }
+    void destroy_compile_state() noexcept {
         if (compiled != nullptr) {
             LiteRtDestroyCompiledModel(compiled);
             compiled = nullptr;
@@ -327,6 +321,16 @@ struct LiteRtHandle {
             LiteRtDestroyEnvironment(env);
             env = nullptr;
         }
+    }
+
+    ~LiteRtHandle() {
+        for (auto b : in_buffers) {
+            if (b != nullptr) LiteRtDestroyTensorBuffer(b);
+        }
+        for (auto b : out_buffers) {
+            if (b != nullptr) LiteRtDestroyTensorBuffer(b);
+        }
+        destroy_compile_state();
     }
 
     int32_t fail(int32_t code, const std::string& msg) {
@@ -457,21 +461,6 @@ struct SignatureReflection {
     std::vector<LiteRtRankedTensorType> in_rtypes;
     std::vector<LiteRtRankedTensorType> out_rtypes;
 };
-
-void destroy_compile_state(LiteRtHandle* h) noexcept {
-    if (h->compiled != nullptr) {
-        LiteRtDestroyCompiledModel(h->compiled);
-        h->compiled = nullptr;
-    }
-    if (h->model != nullptr) {
-        LiteRtDestroyModel(h->model);
-        h->model = nullptr;
-    }
-    if (h->env != nullptr) {
-        LiteRtDestroyEnvironment(h->env);
-        h->env = nullptr;
-    }
-}
 
 void reclaim_allocator_pages() noexcept {
 #if defined(__ANDROID__)
@@ -934,7 +923,7 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         // Cold JIT compile persisted new/updated cache artifact(s): tear down compile-time
         // arena state, release allocator pages, and reload ONCE against the warm disk cache.
         if (cache_mutated) {
-            destroy_compile_state(h.get());
+            h->destroy_compile_state();
             h->model_map.advise_dontneed();
             reclaim_allocator_pages();
             rc = create_env_model_and_compile(h.get(), compile_ctx, nullptr, nullptr);
