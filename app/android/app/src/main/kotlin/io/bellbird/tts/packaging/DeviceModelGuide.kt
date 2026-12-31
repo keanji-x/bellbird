@@ -46,6 +46,7 @@ data class DeviceModelGuideInfo(
     val engineReady: Boolean = false,
     val appVersionCode: Long = 0L,
     val litertPluginBundled: Boolean = false,
+    val canonicalSocCode: String = "",
 ) {
     fun toMap(): Map<String, Any> = mapOf(
         "socModel" to socModel,
@@ -626,6 +627,7 @@ internal fun resolveDeviceModelGuideInfo(
                 installedPackCount = installedPackCount,
                 engineReady = engineReady,
                 litertPluginBundled = litertPluginBundled,
+                canonicalSocCode = sysSpec.canonicalCode,
             )
         }
         return DeviceModelGuideInfo(
@@ -681,6 +683,7 @@ internal fun resolveDeviceModelGuideInfo(
             installedPackCount = installedPackCount,
             engineReady = engineReady,
             litertPluginBundled = litertPluginBundled,
+            canonicalSocCode = spec.canonicalCode,
         )
     }
 

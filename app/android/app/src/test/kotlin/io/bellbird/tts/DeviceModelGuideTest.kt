@@ -1047,4 +1047,51 @@ class DeviceModelGuideTest {
         assertEquals("self_probe", gs401WithGoogle.supportTier)
         assertEquals(CHIP_SUPPORT_SUPPORTED, gs401WithGoogle.chipSupportState)
     }
+
+    @Test
+    fun canonicalSocCodeTracksRegisteredResolutionAndFailsClosed() {
+        val mt8799 = resolveDeviceModelGuideInfo(
+            socModel = "MT8799",
+            hardware = "mt8799",
+            board = "mt6991",
+            litertPluginBundled = true,
+        )
+        assertEquals("MT8799", mt8799.displaySocCode)
+        assertEquals("MT6991", mt8799.canonicalSocCode)
+        assertFalse(mt8799.toMap().containsKey("canonicalSocCode"))
+
+        val sm8750 = resolveDeviceModelGuideInfo(
+            socModel = "SM8750-AB",
+            hardware = "qcom",
+            board = "sun",
+        )
+        assertEquals("SM8750", sm8750.canonicalSocCode)
+
+        val sysfsDowngrade = resolveDeviceModelGuideInfo(
+            socModel = "SM8750",
+            hardware = "qcom",
+            board = "",
+            sysfsSocId = 636, // SM7635 (detect_only, v69 -> unsupported)
+        )
+        assertEquals("SM7635", sysfsDowngrade.displaySocCode)
+        assertEquals("SM7635", sysfsDowngrade.canonicalSocCode)
+
+        val conflict = resolveDeviceModelGuideInfo(
+            socModel = "MT8799",
+            hardware = "ums512",
+            board = "mt6991",
+            litertPluginBundled = true,
+        )
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, conflict.chipSupportState)
+        assertEquals("", conflict.canonicalSocCode)
+
+        val unregisteredMtk = resolveDeviceModelGuideInfo(
+            socModel = "MT6897",
+            hardware = "mt6897",
+            board = "mt6897",
+            litertPluginBundled = true,
+        )
+        assertEquals("mediatek", unregisteredMtk.vendor)
+        assertEquals("", unregisteredMtk.canonicalSocCode)
+    }
 }

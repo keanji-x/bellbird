@@ -34,6 +34,8 @@ import io.bellbird.tts.diagnostics.Phase
 import io.bellbird.tts.diagnostics.Quarter
 import io.bellbird.tts.diagnostics.RecentStreams
 import io.bellbird.tts.diagnostics.Route
+import io.bellbird.tts.diagnostics.SocMatch
+import io.bellbird.tts.diagnostics.SocVendor
 import io.bellbird.tts.diagnostics.Stage
 import io.bellbird.tts.diagnostics.StreamFacts
 import io.bellbird.tts.diagnostics.StreamLmBackend
@@ -50,10 +52,12 @@ import io.bellbird.tts.diagnostics.classifyExitHint
 import io.bellbird.tts.diagnostics.decodeObservation
 import io.bellbird.tts.diagnostics.diagnosticSnapshot
 import io.bellbird.tts.diagnostics.previousBreadcrumb
+import io.bellbird.tts.diagnostics.resolveDiagnosticSocIndex
 import io.bellbird.tts.diagnostics.verdict
 import java.io.File
 import java.io.IOException
 import io.bellbird.tts.engine.ModelSourceTier
+import io.bellbird.tts.packaging.SOC_REGISTRY_SEEDS
 import io.bellbird.tts.packaging.resolveDeviceModelGuideInfo
 import io.bellbird.tts.speech.SafeCancelToken
 import io.bellbird.tts.speech.useStream
@@ -1066,5 +1070,52 @@ class DiagnosticsTest {
                 ),
             )
         }
+    }
+
+    @Test fun resolveDiagnosticSocIndexUsesCanonicalCodeAndFailsClosed() {
+        assertEquals(-1, resolveDiagnosticSocIndex(null))
+
+        val mt8799 = resolveDeviceModelGuideInfo(
+            socModel = "MT8799",
+            hardware = "mt8799",
+            board = "mt6991",
+            litertPluginBundled = true,
+        )
+        val mtIdx = resolveDiagnosticSocIndex(mt8799)
+        assertTrue(mtIdx >= 0)
+        assertEquals("MT6991", SOC_REGISTRY_SEEDS[mtIdx].canonicalCode)
+        val mtSnap = diagnosticSnapshot(
+            env.copy(socIndex = mtIdx, socVendor = SocVendor.MEDIATEK, socMatch = SocMatch.EXACT),
+            EngineFacts(),
+            emptyList(),
+        )
+        assertTrue(mtSnap.report.contains("soc=MT6991 soc_vendor=MEDIATEK soc_match=EXACT"))
+
+        val sm8750ab = resolveDeviceModelGuideInfo(
+            socModel = "SM8750-AB",
+            hardware = "qcom",
+            board = "sun",
+        )
+        val smIdx = resolveDiagnosticSocIndex(sm8750ab)
+        assertTrue(smIdx >= 0)
+        assertEquals("SM8750", SOC_REGISTRY_SEEDS[smIdx].canonicalCode)
+
+        val conflict = mt8799.copy(canonicalSocCode = "", displaySocCode = "MT8799")
+        assertEquals(-1, resolveDiagnosticSocIndex(conflict))
+        val conflictSnap = diagnosticSnapshot(
+            env.copy(socIndex = resolveDiagnosticSocIndex(conflict), socVendor = SocVendor.UNKNOWN, socMatch = SocMatch.NONE),
+            EngineFacts(),
+            emptyList(),
+        )
+        assertTrue(conflictSnap.report.contains("soc=UNKNOWN soc_vendor=UNKNOWN soc_match=NONE"))
+
+        val unregisteredMtk = mt8799.copy(canonicalSocCode = "", displaySocCode = "MT6897", vendor = "mediatek")
+        assertEquals(-1, resolveDiagnosticSocIndex(unregisteredMtk))
+        val unregisteredSnap = diagnosticSnapshot(
+            env.copy(socIndex = resolveDiagnosticSocIndex(unregisteredMtk), socVendor = SocVendor.MEDIATEK, socMatch = SocMatch.VENDOR_ONLY),
+            EngineFacts(),
+            emptyList(),
+        )
+        assertTrue(unregisteredSnap.report.contains("soc=UNKNOWN soc_vendor=MEDIATEK soc_match=VENDOR_ONLY"))
     }
 }
