@@ -1521,6 +1521,336 @@ int main() {
         std::filesystem::remove_all(ec_root);
     }
 
+    // 12. `run_locked_compile_with_cache_guard` (standalone and composed with
+    //     `run_compile_with_single_cold_cache_reload`) on real temp directories
+    {
+        const std::string guard_root_raw = voice_qnn::join_path_simple(tmp, "cache_guard_test");
+        std::filesystem::remove_all(guard_root_raw);
+        assert(::mkdir(guard_root_raw.c_str(), 0700) == 0);
+        const std::string guard_root = std::filesystem::canonical(guard_root_raw).string();
+        const std::string app_cache = voice_qnn::join_path_simple(guard_root, "app_cache");
+        assert(::mkdir(app_cache.c_str(), 0700) == 0);
+        const std::string gen_cache = app_cache + "/accel/litert/gen_0123456789abcdef";
+        const std::string ver_tag = "2.5.0_abcdef012345";
+        const std::string sg_id = "ming.dit";
+        const std::string sg_backup = voice_qnn::join_path_simple(guard_root, "sg_backup");
+
+        auto swap_leaf_dir = [&](const std::string& leaf_path) {
+            std::filesystem::remove_all(sg_backup);
+            assert(::rename(leaf_path.c_str(), sg_backup.c_str()) == 0);
+            assert(::mkdir(leaf_path.c_str(), 0700) == 0);
+        };
+        auto reset_case = [&](const std::string& case_name,
+                              voice_litert::VerifiedCompileCacheDir* out_verified) {
+            std::filesystem::remove_all(sg_backup);
+            std::filesystem::remove_all(voice_qnn::join_path_simple(app_cache, "litert_compile_cache"));
+            const std::string sg_case = sg_id + "." + case_name;
+            assert(voice_litert::ensure_litert_compile_cache_dir(
+                gen_cache, ver_tag, sg_case, out_verified));
+            return sg_case;
+        };
+
+        // (a) Pass 1 pre-compile swap (under lock) -> fails closed with VOICE_ACCEL_ERR_IO,
+        //     compile not called, reload not triggered.
+        {
+            voice_litert::VerifiedCompileCacheDir v;
+            const std::string sg_case = reset_case("pre_swap", &v);
+            swap_leaf_dir(v.path);
+            bool mutated = true;
+            int verify_calls = 0;
+            int snapshot_calls = 0;
+            int compile_calls = 0;
+            int mismatch_calls = 0;
+            const int32_t rc = voice_litert::run_locked_compile_with_cache_guard(
+                /*use_cache=*/true,
+                /*track_mutation=*/true,
+                [&]() {
+                    ++verify_calls;
+                    return voice_litert::verify_litert_compile_cache_dir_identity(
+                        gen_cache, ver_tag, sg_case, v);
+                },
+                [&](voice_litert::CompileCacheSnapshot* out) {
+                    ++snapshot_calls;
+                    return voice_litert::snapshot_compile_cache_dir_fd(v.leaf_fd.fd, out);
+                },
+                [&]() -> int32_t {
+                    ++compile_calls;
+                    return VOICE_ACCEL_OK;
+                },
+                [&]() -> int32_t {
+                    ++mismatch_calls;
+                    return VOICE_ACCEL_ERR_IO;
+                },
+                &mutated);
+            assert(rc == VOICE_ACCEL_ERR_IO);
+            assert(!mutated);
+            assert(verify_calls == 1);
+            assert(snapshot_calls == 0);
+            assert(compile_calls == 0);
+            assert(mismatch_calls == 1);
+
+            // Composed with reload orchestrator: reload must not trigger.
+            std::vector<bool> passes;
+            int reclaims = 0;
+            int orch_compile_calls = 0;
+            bool orch_mutated = true;
+            const int32_t orch_rc = voice_litert::run_compile_with_single_cold_cache_reload(
+                [&](bool is_reload) {
+                    passes.push_back(is_reload);
+                    return voice_litert::run_locked_compile_with_cache_guard(
+                        /*use_cache=*/true,
+                        /*track_mutation=*/true,
+                        [&]() {
+                            return voice_litert::verify_litert_compile_cache_dir_identity(
+                                gen_cache, ver_tag, sg_case, v);
+                        },
+                        [&](voice_litert::CompileCacheSnapshot* out) {
+                            return voice_litert::snapshot_compile_cache_dir_fd(v.leaf_fd.fd, out);
+                        },
+                        [&]() -> int32_t {
+                            ++orch_compile_calls;
+                            return VOICE_ACCEL_OK;
+                        },
+                        [&]() -> int32_t { return VOICE_ACCEL_ERR_IO; },
+                        is_reload ? nullptr : &orch_mutated);
+                },
+                [&]() { return orch_mutated; },
+                [&]() { ++reclaims; });
+            assert(orch_rc == VOICE_ACCEL_ERR_IO);
+            assert(!orch_mutated);
+            assert(passes.size() == 1u && !passes[0]);
+            assert(orch_compile_calls == 0);
+            assert(reclaims == 0);
+        }
+
+        // (b) Pass 1 during-compile swap even when take_snapshot fails (has_before_cache == false)
+        //     -> post-check STILL runs and fails closed with VOICE_ACCEL_ERR_IO, reload not triggered.
+        {
+            voice_litert::VerifiedCompileCacheDir v;
+            const std::string sg_case = reset_case("snap_fail_swap", &v);
+            bool mutated = true;
+            int verify_calls = 0;
+            int snapshot_calls = 0;
+            int compile_calls = 0;
+            int mismatch_calls = 0;
+            const int32_t rc = voice_litert::run_locked_compile_with_cache_guard(
+                /*use_cache=*/true,
+                /*track_mutation=*/true,
+                [&]() {
+                    ++verify_calls;
+                    return voice_litert::verify_litert_compile_cache_dir_identity(
+                        gen_cache, ver_tag, sg_case, v);
+                },
+                [&](voice_litert::CompileCacheSnapshot*) {
+                    ++snapshot_calls;
+                    return false;
+                },
+                [&]() -> int32_t {
+                    ++compile_calls;
+                    swap_leaf_dir(v.path);
+                    return VOICE_ACCEL_OK;
+                },
+                [&]() -> int32_t {
+                    ++mismatch_calls;
+                    return VOICE_ACCEL_ERR_IO;
+                },
+                &mutated);
+            assert(rc == VOICE_ACCEL_ERR_IO);
+            assert(!mutated);
+            assert(verify_calls == 2);
+            assert(snapshot_calls == 1);
+            assert(compile_calls == 1);
+            assert(mismatch_calls == 1);
+
+            // Composed with reload orchestrator: reload must not trigger.
+            const std::string sg_case2 = reset_case("snap_fail_swap_orch", &v);
+            std::vector<bool> passes;
+            int reclaims = 0;
+            int orch_verify = 0;
+            bool orch_mutated = true;
+            const int32_t orch_rc = voice_litert::run_compile_with_single_cold_cache_reload(
+                [&](bool is_reload) {
+                    passes.push_back(is_reload);
+                    return voice_litert::run_locked_compile_with_cache_guard(
+                        /*use_cache=*/true,
+                        /*track_mutation=*/true,
+                        [&]() {
+                            ++orch_verify;
+                            return voice_litert::verify_litert_compile_cache_dir_identity(
+                                gen_cache, ver_tag, sg_case2, v);
+                        },
+                        [&](voice_litert::CompileCacheSnapshot*) { return false; },
+                        [&]() -> int32_t {
+                            swap_leaf_dir(v.path);
+                            return VOICE_ACCEL_OK;
+                        },
+                        [&]() -> int32_t { return VOICE_ACCEL_ERR_IO; },
+                        is_reload ? nullptr : &orch_mutated);
+                },
+                [&]() { return orch_mutated; },
+                [&]() { ++reclaims; });
+            assert(orch_rc == VOICE_ACCEL_ERR_IO);
+            assert(!orch_mutated);
+            assert(orch_verify == 2);
+            assert(passes.size() == 1u && !passes[0]);
+            assert(reclaims == 0);
+        }
+
+        // (c) Pass 2 (reload, out_cache_mutated == nullptr) during-compile swap
+        //     -> post-check STILL runs and fails closed with VOICE_ACCEL_ERR_IO.
+        {
+            voice_litert::VerifiedCompileCacheDir v;
+            const std::string sg_case = reset_case("reload_swap_standalone", &v);
+            int verify_calls = 0;
+            int snapshot_calls = 0;
+            int compile_calls = 0;
+            int mismatch_calls = 0;
+            const int32_t rc = voice_litert::run_locked_compile_with_cache_guard(
+                /*use_cache=*/true,
+                /*track_mutation=*/true,
+                [&]() {
+                    ++verify_calls;
+                    return voice_litert::verify_litert_compile_cache_dir_identity(
+                        gen_cache, ver_tag, sg_case, v);
+                },
+                [&](voice_litert::CompileCacheSnapshot* out) {
+                    ++snapshot_calls;
+                    return voice_litert::snapshot_compile_cache_dir_fd(v.leaf_fd.fd, out);
+                },
+                [&]() -> int32_t {
+                    ++compile_calls;
+                    swap_leaf_dir(v.path);
+                    return VOICE_ACCEL_OK;
+                },
+                [&]() -> int32_t {
+                    ++mismatch_calls;
+                    return VOICE_ACCEL_ERR_IO;
+                },
+                /*out_cache_mutated=*/nullptr);
+            assert(rc == VOICE_ACCEL_ERR_IO);
+            assert(verify_calls == 2);
+            assert(snapshot_calls == 0);
+            assert(compile_calls == 1);
+            assert(mismatch_calls == 1);
+
+            // Composed with reload orchestrator: pass 1 writes cold cache, pass 2 swaps dir.
+            const std::string sg_case2 = reset_case("reload_swap_orch", &v);
+            std::vector<bool> passes;
+            int verify_pass1 = 0;
+            int verify_pass2 = 0;
+            int snapshot_pass2 = 0;
+            int reclaims = 0;
+            int mismatches = 0;
+            bool orch_mutated = false;
+            const int32_t orch_rc = voice_litert::run_compile_with_single_cold_cache_reload(
+                [&](bool is_reload) {
+                    passes.push_back(is_reload);
+                    return voice_litert::run_locked_compile_with_cache_guard(
+                        /*use_cache=*/true,
+                        /*track_mutation=*/true,
+                        [&]() {
+                            if (is_reload) {
+                                ++verify_pass2;
+                            } else {
+                                ++verify_pass1;
+                            }
+                            return voice_litert::verify_litert_compile_cache_dir_identity(
+                                gen_cache, ver_tag, sg_case2, v);
+                        },
+                        [&](voice_litert::CompileCacheSnapshot* out) {
+                            if (is_reload) ++snapshot_pass2;
+                            return voice_litert::snapshot_compile_cache_dir_fd(v.leaf_fd.fd, out);
+                        },
+                        [&]() -> int32_t {
+                            if (!is_reload) {
+                                write_file(voice_qnn::join_path_simple(v.path, "cold.bin"), "cache");
+                            } else {
+                                swap_leaf_dir(v.path);
+                            }
+                            return VOICE_ACCEL_OK;
+                        },
+                        [&]() -> int32_t {
+                            ++mismatches;
+                            return VOICE_ACCEL_ERR_IO;
+                        },
+                        is_reload ? nullptr : &orch_mutated);
+                },
+                [&]() { return orch_mutated; },
+                [&]() { ++reclaims; });
+            assert(orch_rc == VOICE_ACCEL_ERR_IO);
+            assert(passes.size() == 2u && !passes[0] && passes[1]);
+            assert(orch_mutated);
+            assert(reclaims == 1);
+            assert(verify_pass1 == 2);
+            assert(verify_pass2 == 2);
+            assert(snapshot_pass2 == 0);
+            assert(mismatches == 1);
+        }
+
+        // (d) Pass 1 normal cold write + Pass 2 clean reload -> succeeds (0),
+        //     reload runs once, post-check runs on both passes.
+        {
+            voice_litert::VerifiedCompileCacheDir v;
+            const std::string sg_case = reset_case("normal_cold_reload", &v);
+            std::vector<bool> passes;
+            int verify_pass1 = 0;
+            int verify_pass2 = 0;
+            int snapshot_pass1 = 0;
+            int snapshot_pass2 = 0;
+            int reclaims = 0;
+            int mismatches = 0;
+            bool orch_mutated = false;
+            const int32_t orch_rc = voice_litert::run_compile_with_single_cold_cache_reload(
+                [&](bool is_reload) {
+                    passes.push_back(is_reload);
+                    return voice_litert::run_locked_compile_with_cache_guard(
+                        /*use_cache=*/true,
+                        /*track_mutation=*/true,
+                        [&]() {
+                            if (is_reload) {
+                                ++verify_pass2;
+                            } else {
+                                ++verify_pass1;
+                            }
+                            return voice_litert::verify_litert_compile_cache_dir_identity(
+                                gen_cache, ver_tag, sg_case, v);
+                        },
+                        [&](voice_litert::CompileCacheSnapshot* out) {
+                            if (is_reload) {
+                                ++snapshot_pass2;
+                            } else {
+                                ++snapshot_pass1;
+                            }
+                            return voice_litert::snapshot_compile_cache_dir_fd(v.leaf_fd.fd, out);
+                        },
+                        [&]() -> int32_t {
+                            if (!is_reload) {
+                                write_file(voice_qnn::join_path_simple(v.path, "cold.bin"), "cache");
+                            }
+                            return VOICE_ACCEL_OK;
+                        },
+                        [&]() -> int32_t {
+                            ++mismatches;
+                            return VOICE_ACCEL_ERR_IO;
+                        },
+                        is_reload ? nullptr : &orch_mutated);
+                },
+                [&]() { return orch_mutated; },
+                [&]() { ++reclaims; });
+            assert(orch_rc == VOICE_ACCEL_OK);
+            assert(passes.size() == 2u && !passes[0] && passes[1]);
+            assert(orch_mutated);
+            assert(reclaims == 1);
+            assert(verify_pass1 == 2);
+            assert(verify_pass2 == 2);
+            assert(snapshot_pass1 == 2);
+            assert(snapshot_pass2 == 0);
+            assert(mismatches == 0);
+        }
+
+        std::filesystem::remove_all(guard_root);
+    }
+
     ::unlink(ext_file.c_str());
     std::filesystem::remove_all(tmp);
 

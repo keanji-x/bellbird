@@ -458,9 +458,17 @@ int32_t create_env_model_and_compile(
     env_opts.push_back(make_int_option(
         kLiteRtEnvOptionTagAutoRegisterAccelerators,
         static_cast<int64_t>(auto_reg_mask)));
+    const bool is_reload = (out_cache_mutated == nullptr);
+    const bool has_verified_cache = (ctx.verified_cache.leaf_fd.fd >= 0);
     const bool cache_identity_ok =
+        has_verified_cache &&
         voice_litert::verify_litert_compile_cache_dir_identity(
             ctx.cache_dir, ctx.cache_key_tag, ctx.subgraph_id, ctx.verified_cache);
+    if (is_reload && has_verified_cache && !cache_identity_ok) {
+        return h->fail(
+            VOICE_ACCEL_ERR_IO,
+            "open_v3: compile cache directory replaced before reload");
+    }
     if (cache_identity_ok) {
         env_opts.push_back(make_str_option(
             kLiteRtEnvOptionTagCompilerCacheDir, ctx.verified_cache.path.c_str()));
@@ -583,60 +591,60 @@ int32_t create_env_model_and_compile(
         }
     }
 
-    const bool track_cache =
-        out_cache_mutated != nullptr &&
-        cache_identity_ok &&
-        (ctx.kind == voice_litert::TargetKind::Npu ||
-         ctx.kind == voice_litert::TargetKind::Gpu);
+    int32_t rc = VOICE_ACCEL_OK;
     {
         std::lock_guard<std::mutex> compile_lock(g_compile_mutex);
-        voice_litert::CompileCacheSnapshot before_cache;
-        const bool has_before_cache =
-            track_cache &&
-            voice_litert::snapshot_compile_cache_dir_fd(
-                ctx.verified_cache.leaf_fd.fd, &before_cache);
-
-        st = LiteRtCreateCompiledModel(h->env, h->model, opts.get(), &h->compiled);
-        if (st != kLiteRtStatusOk || h->compiled == nullptr) {
-            return h->fail(
-                VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtCreateCompiledModel", st));
-        }
-
-        // Strict anti-silent-CPU-fallback gate for NPU and GPU targets.
-        if (ctx.kind == voice_litert::TargetKind::Npu ||
-            ctx.kind == voice_litert::TargetKind::Gpu) {
-            bool non_cpu_full = false;
-            st = LiteRtCompiledModelIsNonCpuFullyAccelerated(h->compiled, &non_cpu_full);
-            const std::string metrics_str = collect_delegation_metrics(h->compiled);
-            if (st != kLiteRtStatusOk) {
-                return h->fail(
-                    VOICE_ACCEL_ERR_RUNTIME,
-                    litert_err("LiteRtCompiledModelIsNonCpuFullyAccelerated", st) +
-                        " (" + metrics_str + ")");
-            }
-            if (!non_cpu_full) {
-                return h->fail(
-                    VOICE_ACCEL_ERR_UNSUP,
-                    "open_v3: refusing silent CPU fallback for target '" + h->target_tag +
-                        "' (" + metrics_str + ")");
-            }
-        }
-
-        if (has_before_cache) {
-            voice_litert::CompileCacheSnapshot after_cache;
-            if (voice_litert::verify_litert_compile_cache_dir_identity(
+        rc = voice_litert::run_locked_compile_with_cache_guard(
+            cache_identity_ok,
+            ctx.kind == voice_litert::TargetKind::Npu ||
+                ctx.kind == voice_litert::TargetKind::Gpu,
+            [&]() {
+                return voice_litert::verify_litert_compile_cache_dir_identity(
                     ctx.cache_dir,
                     ctx.cache_key_tag,
                     ctx.subgraph_id,
-                    ctx.verified_cache) &&
-                voice_litert::snapshot_compile_cache_dir_fd(
-                    ctx.verified_cache.leaf_fd.fd, &after_cache)) {
-                *out_cache_mutated =
-                    voice_litert::compile_cache_snapshot_mutated(before_cache, after_cache);
-            }
-        }
+                    ctx.verified_cache);
+            },
+            [&](voice_litert::CompileCacheSnapshot* out) {
+                return voice_litert::snapshot_compile_cache_dir_fd(
+                    ctx.verified_cache.leaf_fd.fd, out);
+            },
+            [&]() -> int32_t {
+                st = LiteRtCreateCompiledModel(h->env, h->model, opts.get(), &h->compiled);
+                if (st != kLiteRtStatusOk || h->compiled == nullptr) {
+                    return h->fail(
+                        VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtCreateCompiledModel", st));
+                }
+
+                // Strict anti-silent-CPU-fallback gate for NPU and GPU targets.
+                if (ctx.kind == voice_litert::TargetKind::Npu ||
+                    ctx.kind == voice_litert::TargetKind::Gpu) {
+                    bool non_cpu_full = false;
+                    st = LiteRtCompiledModelIsNonCpuFullyAccelerated(h->compiled, &non_cpu_full);
+                    const std::string metrics_str = collect_delegation_metrics(h->compiled);
+                    if (st != kLiteRtStatusOk) {
+                        return h->fail(
+                            VOICE_ACCEL_ERR_RUNTIME,
+                            litert_err("LiteRtCompiledModelIsNonCpuFullyAccelerated", st) +
+                                " (" + metrics_str + ")");
+                    }
+                    if (!non_cpu_full) {
+                        return h->fail(
+                            VOICE_ACCEL_ERR_UNSUP,
+                            "open_v3: refusing silent CPU fallback for target '" + h->target_tag +
+                                "' (" + metrics_str + ")");
+                    }
+                }
+                return VOICE_ACCEL_OK;
+            },
+            [&]() -> int32_t {
+                return h->fail(
+                    VOICE_ACCEL_ERR_IO,
+                    "open_v3: compile cache directory replaced during compilation");
+            },
+            out_cache_mutated);
     }
-    return VOICE_ACCEL_OK;
+    return rc;
 }
 
 }  // namespace

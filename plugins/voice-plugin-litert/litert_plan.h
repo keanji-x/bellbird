@@ -2046,6 +2046,55 @@ inline bool verify_litert_compile_cache_dir_identity(
            static_cast<uint64_t>(st.st_ino) == expected.ino;
 }
 
+// Shared guard run while holding the compile mutex. Re-verifies compile-cache
+// directory identity both before compile and unconditionally after compile
+// (including reload passes and when pre-compile snapshotting fails).
+template <
+    typename VerifyIdentityFn,
+    typename SnapshotFn,
+    typename CompileAndGateFn,
+    typename OnIdentityMismatchFn>
+inline int32_t run_locked_compile_with_cache_guard(
+    bool                   use_cache,
+    bool                   track_mutation,
+    VerifyIdentityFn&&     verify_identity,
+    SnapshotFn&&           take_snapshot,
+    CompileAndGateFn&&     compile_and_gate,
+    OnIdentityMismatchFn&& on_identity_mismatch,
+    bool*                  out_cache_mutated
+) {
+    if (out_cache_mutated != nullptr) {
+        *out_cache_mutated = false;
+    }
+    if (use_cache && !verify_identity()) {
+        return on_identity_mismatch();
+    }
+
+    CompileCacheSnapshot before_cache;
+    const bool has_before_cache =
+        use_cache && track_mutation && out_cache_mutated != nullptr &&
+        take_snapshot(&before_cache);
+
+    const int32_t rc = compile_and_gate();
+    if (rc != 0) {
+        return rc;
+    }
+
+    if (use_cache) {
+        if (!verify_identity()) {
+            return on_identity_mismatch();
+        }
+        if (has_before_cache) {
+            CompileCacheSnapshot after_cache;
+            if (take_snapshot(&after_cache)) {
+                *out_cache_mutated =
+                    compile_cache_snapshot_mutated(before_cache, after_cache);
+            }
+        }
+    }
+    return VOICE_ACCEL_OK;
+}
+
 // Shared orchestrator enforcing at most one cold-cache teardown + reload pass.
 template <typename CompileFn, typename CacheMutatedFn, typename ReclaimFn>
 inline int32_t run_compile_with_single_cold_cache_reload(
