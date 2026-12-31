@@ -25,6 +25,9 @@
 #include "litert/c/litert_tensor_buffer_requirements.h"
 
 #include <dlfcn.h>
+#if defined(__ANDROID__)
+#include <malloc.h>
+#endif
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -312,9 +315,18 @@ struct LiteRtHandle {
         for (auto b : out_buffers) {
             if (b != nullptr) LiteRtDestroyTensorBuffer(b);
         }
-        if (compiled != nullptr) LiteRtDestroyCompiledModel(compiled);
-        if (model != nullptr) LiteRtDestroyModel(model);
-        if (env != nullptr) LiteRtDestroyEnvironment(env);
+        if (compiled != nullptr) {
+            LiteRtDestroyCompiledModel(compiled);
+            compiled = nullptr;
+        }
+        if (model != nullptr) {
+            LiteRtDestroyModel(model);
+            model = nullptr;
+        }
+        if (env != nullptr) {
+            LiteRtDestroyEnvironment(env);
+            env = nullptr;
+        }
     }
 
     int32_t fail(int32_t code, const std::string& msg) {
@@ -430,6 +442,244 @@ LiteRtEnvOption make_int_option(LiteRtEnvOptionTag tag, int64_t value) {
     opt.value.type = kLiteRtAnyTypeInt;
     opt.value.int_value = value;
     return opt;
+}
+
+struct CompileContext {
+    std::string dispatch_dir;
+    std::string compiler_dir;
+    std::string runtime_dir;
+    std::string compiler_cache_dir;
+    voice_litert::TargetKind kind = voice_litert::TargetKind::Unsupported;
+    voice_litert::NpuVendor active_vendor = voice_litert::NpuVendor::None;
+};
+
+struct SignatureReflection {
+    std::vector<LiteRtRankedTensorType> in_rtypes;
+    std::vector<LiteRtRankedTensorType> out_rtypes;
+};
+
+void destroy_compile_state(LiteRtHandle* h) noexcept {
+    if (h->compiled != nullptr) {
+        LiteRtDestroyCompiledModel(h->compiled);
+        h->compiled = nullptr;
+    }
+    if (h->model != nullptr) {
+        LiteRtDestroyModel(h->model);
+        h->model = nullptr;
+    }
+    if (h->env != nullptr) {
+        LiteRtDestroyEnvironment(h->env);
+        h->env = nullptr;
+    }
+}
+
+void reclaim_allocator_pages() noexcept {
+#if defined(__ANDROID__)
+#if defined(M_PURGE_ALL)
+    if (::mallopt(M_PURGE_ALL, 0) != 0) {
+        return;
+    }
+#endif
+#if defined(M_PURGE)
+    (void)::mallopt(M_PURGE, 0);
+#endif
+#endif
+}
+
+int32_t create_env_model_and_compile(
+    LiteRtHandle*         h,
+    const CompileContext& ctx,
+    SignatureReflection*  out_sig,
+    bool*                 out_cache_mutated
+) {
+    if (out_cache_mutated != nullptr) {
+        *out_cache_mutated = false;
+    }
+
+    std::vector<LiteRtEnvOption> env_opts;
+    env_opts.push_back(
+        make_str_option(kLiteRtEnvOptionTagDispatchLibraryDir, ctx.dispatch_dir.c_str()));
+    env_opts.push_back(
+        make_str_option(kLiteRtEnvOptionTagCompilerPluginLibraryDir, ctx.compiler_dir.c_str()));
+    env_opts.push_back(
+        make_str_option(kLiteRtEnvOptionTagRuntimeLibraryDir, ctx.runtime_dir.c_str()));
+    const uint32_t auto_reg_mask = voice_litert::auto_register_accelerators_mask(
+        ctx.kind,
+        static_cast<uint32_t>(kLiteRtHwAcceleratorNpu),
+        static_cast<uint32_t>(kLiteRtHwAcceleratorGpu),
+        static_cast<uint32_t>(kLiteRtHwAcceleratorCpu));
+    env_opts.push_back(make_int_option(
+        kLiteRtEnvOptionTagAutoRegisterAccelerators,
+        static_cast<int64_t>(auto_reg_mask)));
+    if (!ctx.compiler_cache_dir.empty()) {
+        env_opts.push_back(make_str_option(
+            kLiteRtEnvOptionTagCompilerCacheDir, ctx.compiler_cache_dir.c_str()));
+    }
+
+    LiteRtStatus st = LiteRtCreateEnvironment(
+        static_cast<int>(env_opts.size()), env_opts.data(), &h->env);
+    if (st != kLiteRtStatusOk || h->env == nullptr) {
+        return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtCreateEnvironment", st));
+    }
+
+    // Load `.tflite` model directly from the verified read-only file mapping (zero TOCTOU).
+    st = LiteRtCreateModelFromBuffer(
+        h->env, h->model_map.data(), h->model_map.size(), &h->model);
+    if (st != kLiteRtStatusOk || h->model == nullptr) {
+        return h->fail(VOICE_ACCEL_ERR_IO, litert_err("LiteRtCreateModelFromBuffer", st));
+    }
+
+    // Reflect signature 0 inputs & outputs into pure value copies prior to compilation.
+    if (out_sig != nullptr) {
+        LiteRtParamIndex num_sigs = 0;
+        st = LiteRtGetNumModelSignatures(h->model, &num_sigs);
+        if (st != kLiteRtStatusOk || num_sigs == 0) {
+            return h->fail(VOICE_ACCEL_ERR_UNSUP, "open_v3: model has zero signatures");
+        }
+        LiteRtSignature sig = nullptr;
+        st = LiteRtGetModelSignature(h->model, 0, &sig);
+        if (st != kLiteRtStatusOk || sig == nullptr) {
+            return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtGetModelSignature", st));
+        }
+
+        LiteRtParamIndex n_in = 0, n_out = 0;
+        if (LiteRtGetNumSignatureInputs(sig, &n_in) != kLiteRtStatusOk ||
+            LiteRtGetNumSignatureOutputs(sig, &n_out) != kLiteRtStatusOk) {
+            return h->fail(
+                VOICE_ACCEL_ERR_RUNTIME, "open_v3: failed to query signature I/O counts");
+        }
+
+        out_sig->in_rtypes.assign(n_in, LiteRtRankedTensorType{});
+        out_sig->out_rtypes.assign(n_out, LiteRtRankedTensorType{});
+        std::vector<voice_litert::TensorDesc> in_descs(n_in);
+        std::vector<voice_litert::TensorDesc> out_descs(n_out);
+        std::string err;
+
+        for (LiteRtParamIndex i = 0; i < n_in; ++i) {
+            const char* name = nullptr;
+            LiteRtTensor tensor = nullptr;
+            if (LiteRtGetSignatureInputName(sig, i, &name) != kLiteRtStatusOk ||
+                LiteRtGetSignatureInputTensorByIndex(sig, i, &tensor) != kLiteRtStatusOk ||
+                !reflect_tensor_desc(name, tensor, &in_descs[i], &out_sig->in_rtypes[i], &err)) {
+                return h->fail(
+                    VOICE_ACCEL_ERR_UNSUP,
+                    err.empty() ? "open_v3: failed to reflect input tensor" : err);
+            }
+        }
+        for (LiteRtParamIndex i = 0; i < n_out; ++i) {
+            const char* name = nullptr;
+            LiteRtTensor tensor = nullptr;
+            if (LiteRtGetSignatureOutputName(sig, i, &name) != kLiteRtStatusOk ||
+                LiteRtGetSignatureOutputTensorByIndex(sig, i, &tensor) != kLiteRtStatusOk ||
+                !reflect_tensor_desc(name, tensor, &out_descs[i], &out_sig->out_rtypes[i], &err)) {
+                return h->fail(
+                    VOICE_ACCEL_ERR_UNSUP,
+                    err.empty() ? "open_v3: failed to reflect output tensor" : err);
+            }
+        }
+
+        if (!voice_litert::build_stateless_plan(
+                in_descs, out_descs, voice_litert::kMaxBatch, &h->plan, &err)) {
+            return h->fail(VOICE_ACCEL_ERR_UNSUP, "open_v3: " + err);
+        }
+    }
+
+    // Compile model with explicit hardware accelerator (no silent multi-target downgrade),
+    // serialized process-wide per LiteRT 2.5.0 thread-safety contract.
+    LiteRtOptions raw_opts = nullptr;
+    st = LiteRtCreateOptions(&raw_opts);
+    if (st != kLiteRtStatusOk || raw_opts == nullptr) {
+        return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtCreateOptions", st));
+    }
+    UniqueLiteRtOptions opts(raw_opts);
+
+    LiteRtHwAcceleratorSet accel_set = kLiteRtHwAcceleratorCpu;
+    if (ctx.kind == voice_litert::TargetKind::Npu) {
+        accel_set = kLiteRtHwAcceleratorNpu;
+    } else if (ctx.kind == voice_litert::TargetKind::Gpu) {
+        accel_set = kLiteRtHwAcceleratorGpu;
+    }
+    st = LiteRtSetOptionsHardwareAccelerators(opts.get(), accel_set);
+    if (st != kLiteRtStatusOk) {
+        return h->fail(
+            VOICE_ACCEL_ERR_RUNTIME,
+            litert_err("LiteRtSetOptionsHardwareAccelerators", st));
+    }
+
+    const char* mtk_toml = voice_litert::mediatek_compile_options_toml(
+        ctx.kind, ctx.active_vendor == voice_litert::NpuVendor::MediaTek);
+    if (mtk_toml != nullptr) {
+        const size_t len = std::strlen(mtk_toml) + 1u;
+        void* payload = std::malloc(len);
+        if (payload == nullptr) {
+            return h->fail(
+                VOICE_ACCEL_ERR_RUNTIME,
+                "open_v3: failed to allocate MediaTek opaque options payload");
+        }
+        std::memcpy(payload, mtk_toml, len);
+        LiteRtOpaqueOptions opaque = nullptr;
+        st = LiteRtCreateOpaqueOptions(
+            voice_litert::kMediatekOpaqueOptionsId, payload, &free_opaque_payload, &opaque);
+        if (st != kLiteRtStatusOk || opaque == nullptr) {
+            std::free(payload);
+            return h->fail(
+                VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtCreateOpaqueOptions", st));
+        }
+        st = LiteRtAddOpaqueOptions(opts.get(), opaque);
+        if (st != kLiteRtStatusOk) {
+            LiteRtDestroyOpaqueOptions(opaque);
+            return h->fail(
+                VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtAddOpaqueOptions", st));
+        }
+    }
+
+    const bool track_cache =
+        out_cache_mutated != nullptr &&
+        !ctx.compiler_cache_dir.empty() &&
+        (ctx.kind == voice_litert::TargetKind::Npu ||
+         ctx.kind == voice_litert::TargetKind::Gpu);
+    {
+        std::lock_guard<std::mutex> compile_lock(g_compile_mutex);
+        voice_litert::CompileCacheSnapshot before_cache;
+        const bool has_before_cache =
+            track_cache &&
+            voice_litert::snapshot_compile_cache_dir(ctx.compiler_cache_dir, &before_cache);
+
+        st = LiteRtCreateCompiledModel(h->env, h->model, opts.get(), &h->compiled);
+        if (st != kLiteRtStatusOk || h->compiled == nullptr) {
+            return h->fail(
+                VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtCreateCompiledModel", st));
+        }
+
+        // Strict anti-silent-CPU-fallback gate for NPU and GPU targets.
+        if (ctx.kind == voice_litert::TargetKind::Npu ||
+            ctx.kind == voice_litert::TargetKind::Gpu) {
+            bool non_cpu_full = false;
+            st = LiteRtCompiledModelIsNonCpuFullyAccelerated(h->compiled, &non_cpu_full);
+            const std::string metrics_str = collect_delegation_metrics(h->compiled);
+            if (st != kLiteRtStatusOk) {
+                return h->fail(
+                    VOICE_ACCEL_ERR_RUNTIME,
+                    litert_err("LiteRtCompiledModelIsNonCpuFullyAccelerated", st) +
+                        " (" + metrics_str + ")");
+            }
+            if (!non_cpu_full) {
+                return h->fail(
+                    VOICE_ACCEL_ERR_UNSUP,
+                    "open_v3: refusing silent CPU fallback for target '" + h->target_tag +
+                        "' (" + metrics_str + ")");
+            }
+        }
+
+        if (has_before_cache) {
+            voice_litert::CompileCacheSnapshot after_cache;
+            if (voice_litert::snapshot_compile_cache_dir(ctx.compiler_cache_dir, &after_cache)) {
+                *out_cache_mutated =
+                    voice_litert::compile_cache_snapshot_mutated(before_cache, after_cache);
+            }
+        }
+    }
+    return VOICE_ACCEL_OK;
 }
 
 }  // namespace
@@ -663,180 +913,60 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
             }
         }
 
-        std::string compiler_cache_dir;
-        std::vector<LiteRtEnvOption> env_opts;
-        env_opts.push_back(make_str_option(kLiteRtEnvOptionTagDispatchLibraryDir, dispatch_dir.c_str()));
-        env_opts.push_back(make_str_option(kLiteRtEnvOptionTagCompilerPluginLibraryDir, compiler_dir.c_str()));
-        env_opts.push_back(make_str_option(kLiteRtEnvOptionTagRuntimeLibraryDir, rdir.c_str()));
-        const uint32_t auto_reg_mask = voice_litert::auto_register_accelerators_mask(
-            kind,
-            static_cast<uint32_t>(kLiteRtHwAcceleratorNpu),
-            static_cast<uint32_t>(kLiteRtHwAcceleratorGpu),
-            static_cast<uint32_t>(kLiteRtHwAcceleratorCpu));
-        env_opts.push_back(make_int_option(
-            kLiteRtEnvOptionTagAutoRegisterAccelerators,
-            static_cast<int64_t>(auto_reg_mask)));
-        if (ensure_writable_compile_cache_dir(cdir, cache_key_tag, &compiler_cache_dir)) {
-            env_opts.push_back(make_str_option(kLiteRtEnvOptionTagCompilerCacheDir,
-                                               compiler_cache_dir.c_str()));
-        }
-        LiteRtStatus st = LiteRtCreateEnvironment(
-            static_cast<int>(env_opts.size()), env_opts.data(), &h->env);
-        if (st != kLiteRtStatusOk || h->env == nullptr) {
-            return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtCreateEnvironment", st));
+        CompileContext compile_ctx;
+        compile_ctx.dispatch_dir = std::move(dispatch_dir);
+        compile_ctx.compiler_dir = std::move(compiler_dir);
+        compile_ctx.runtime_dir = rdir;
+        compile_ctx.kind = kind;
+        compile_ctx.active_vendor = active_vendor;
+        ensure_writable_compile_cache_dir(cdir, cache_key_tag, &compile_ctx.compiler_cache_dir);
+
+        // 3-6. Create environment & model, reflect signature 0 into pure value copies, compile
+        //      under `g_compile_mutex`, and enforce non-CPU full acceleration.
+        SignatureReflection sig_refl;
+        bool cache_mutated = false;
+        int32_t rc = create_env_model_and_compile(
+            h.get(), compile_ctx, &sig_refl, &cache_mutated);
+        if (rc != VOICE_ACCEL_OK) {
+            return rc;
         }
 
-        // 3. Load `.tflite` model directly from the verified read-only file mapping (zero TOCTOU).
-        st = LiteRtCreateModelFromBuffer(
-            h->env, h->model_map.data(), h->model_map.size(), &h->model);
-        if (st != kLiteRtStatusOk || h->model == nullptr) {
-            return h->fail(VOICE_ACCEL_ERR_IO, litert_err("LiteRtCreateModelFromBuffer", st));
-        }
-
-        // 4. Reflect signature 0 inputs & outputs and build stateless float32 plan.
-        LiteRtParamIndex num_sigs = 0;
-        st = LiteRtGetNumModelSignatures(h->model, &num_sigs);
-        if (st != kLiteRtStatusOk || num_sigs == 0) {
-            return h->fail(VOICE_ACCEL_ERR_UNSUP, "open_v3: model has zero signatures");
-        }
-        LiteRtSignature sig = nullptr;
-        st = LiteRtGetModelSignature(h->model, 0, &sig);
-        if (st != kLiteRtStatusOk || sig == nullptr) {
-            return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtGetModelSignature", st));
-        }
-
-        LiteRtParamIndex n_in = 0, n_out = 0;
-        if (LiteRtGetNumSignatureInputs(sig, &n_in) != kLiteRtStatusOk ||
-            LiteRtGetNumSignatureOutputs(sig, &n_out) != kLiteRtStatusOk) {
-            return h->fail(VOICE_ACCEL_ERR_RUNTIME, "open_v3: failed to query signature I/O counts");
-        }
-
-        std::vector<LiteRtRankedTensorType> in_rtypes(n_in);
-        std::vector<LiteRtRankedTensorType> out_rtypes(n_out);
-        std::vector<voice_litert::TensorDesc> in_descs(n_in);
-        std::vector<voice_litert::TensorDesc> out_descs(n_out);
-
-        for (LiteRtParamIndex i = 0; i < n_in; ++i) {
-            const char* name = nullptr;
-            LiteRtTensor tensor = nullptr;
-            if (LiteRtGetSignatureInputName(sig, i, &name) != kLiteRtStatusOk ||
-                LiteRtGetSignatureInputTensorByIndex(sig, i, &tensor) != kLiteRtStatusOk ||
-                !reflect_tensor_desc(name, tensor, &in_descs[i], &in_rtypes[i], &err)) {
-                return h->fail(VOICE_ACCEL_ERR_UNSUP,
-                               err.empty() ? "open_v3: failed to reflect input tensor" : err);
+        // Cold JIT compile persisted new/updated cache artifact(s): tear down compile-time
+        // arena state, release allocator pages, and reload ONCE against the warm disk cache.
+        if (cache_mutated) {
+            destroy_compile_state(h.get());
+            h->model_map.advise_dontneed();
+            reclaim_allocator_pages();
+            rc = create_env_model_and_compile(h.get(), compile_ctx, nullptr, nullptr);
+            if (rc != VOICE_ACCEL_OK) {
+                return rc;
             }
         }
-        for (LiteRtParamIndex i = 0; i < n_out; ++i) {
-            const char* name = nullptr;
-            LiteRtTensor tensor = nullptr;
-            if (LiteRtGetSignatureOutputName(sig, i, &name) != kLiteRtStatusOk ||
-                LiteRtGetSignatureOutputTensorByIndex(sig, i, &tensor) != kLiteRtStatusOk ||
-                !reflect_tensor_desc(name, tensor, &out_descs[i], &out_rtypes[i], &err)) {
-                return h->fail(VOICE_ACCEL_ERR_UNSUP,
-                               err.empty() ? "open_v3: failed to reflect output tensor" : err);
-            }
-        }
-
-        if (!voice_litert::build_stateless_plan(
-                in_descs, out_descs, voice_litert::kMaxBatch, &h->plan, &err)) {
-            return h->fail(VOICE_ACCEL_ERR_UNSUP, "open_v3: " + err);
-        }
-
-        // 5. Compile model with explicit hardware accelerator (no silent multi-target downgrade),
-        //    serialized process-wide per LiteRT 2.5.0 thread-safety contract.
-        LiteRtOptions raw_opts = nullptr;
-        st = LiteRtCreateOptions(&raw_opts);
-        if (st != kLiteRtStatusOk || raw_opts == nullptr) {
-            return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtCreateOptions", st));
-        }
-        UniqueLiteRtOptions opts(raw_opts);
-
-        LiteRtHwAcceleratorSet accel_set = kLiteRtHwAcceleratorCpu;
-        if (kind == voice_litert::TargetKind::Npu) {
-            accel_set = kLiteRtHwAcceleratorNpu;
-        } else if (kind == voice_litert::TargetKind::Gpu) {
-            accel_set = kLiteRtHwAcceleratorGpu;
-        }
-        st = LiteRtSetOptionsHardwareAccelerators(opts.get(), accel_set);
-        if (st != kLiteRtStatusOk) {
-            return h->fail(VOICE_ACCEL_ERR_RUNTIME,
-                           litert_err("LiteRtSetOptionsHardwareAccelerators", st));
-        }
-
-        const char* mtk_toml = voice_litert::mediatek_compile_options_toml(
-            kind, active_vendor == voice_litert::NpuVendor::MediaTek);
-        if (mtk_toml != nullptr) {
-            const size_t len = std::strlen(mtk_toml) + 1u;
-            void* payload = std::malloc(len);
-            if (payload == nullptr) {
-                return h->fail(VOICE_ACCEL_ERR_RUNTIME,
-                               "open_v3: failed to allocate MediaTek opaque options payload");
-            }
-            std::memcpy(payload, mtk_toml, len);
-            LiteRtOpaqueOptions opaque = nullptr;
-            st = LiteRtCreateOpaqueOptions(
-                voice_litert::kMediatekOpaqueOptionsId, payload, &free_opaque_payload, &opaque);
-            if (st != kLiteRtStatusOk || opaque == nullptr) {
-                std::free(payload);
-                return h->fail(VOICE_ACCEL_ERR_RUNTIME,
-                               litert_err("LiteRtCreateOpaqueOptions", st));
-            }
-            st = LiteRtAddOpaqueOptions(opts.get(), opaque);
-            if (st != kLiteRtStatusOk) {
-                LiteRtDestroyOpaqueOptions(opaque);
-                return h->fail(VOICE_ACCEL_ERR_RUNTIME,
-                               litert_err("LiteRtAddOpaqueOptions", st));
-            }
-        }
-
-        {
-            std::lock_guard<std::mutex> compile_lock(g_compile_mutex);
-            st = LiteRtCreateCompiledModel(h->env, h->model, opts.get(), &h->compiled);
-            if (st != kLiteRtStatusOk || h->compiled == nullptr) {
-                return h->fail(VOICE_ACCEL_ERR_RUNTIME,
-                               litert_err("LiteRtCreateCompiledModel", st));
-            }
-
-            // 6. Strict anti-silent-CPU-fallback gate for NPU and GPU targets.
-            if (kind == voice_litert::TargetKind::Npu || kind == voice_litert::TargetKind::Gpu) {
-                bool non_cpu_full = false;
-                st = LiteRtCompiledModelIsNonCpuFullyAccelerated(h->compiled, &non_cpu_full);
-                const std::string metrics_str = collect_delegation_metrics(h->compiled);
-                if (st != kLiteRtStatusOk) {
-                    return h->fail(
-                        VOICE_ACCEL_ERR_RUNTIME,
-                        litert_err("LiteRtCompiledModelIsNonCpuFullyAccelerated", st) +
-                            " (" + metrics_str + ")");
-                }
-                if (!non_cpu_full) {
-                    return h->fail(
-                        VOICE_ACCEL_ERR_UNSUP,
-                        "open_v3: refusing silent CPU fallback for target '" + h->target_tag +
-                            "' (" + metrics_str + ")");
-                }
-            }
-        }
-        opts.reset();
 
         // 7. Allocate managed I/O tensor buffers matching compiled model requirements using the
         //    value-copied ranked tensor types captured prior to compilation.
+        const size_t n_in = sig_refl.in_rtypes.size();
+        const size_t n_out = sig_refl.out_rtypes.size();
+        LiteRtStatus st = kLiteRtStatusOk;
         h->in_buffers.resize(n_in, nullptr);
-        for (LiteRtParamIndex i = 0; i < n_in; ++i) {
+        for (size_t i = 0; i < n_in; ++i) {
             LiteRtTensorBufferRequirements reqs = nullptr;
-            st = LiteRtGetCompiledModelInputBufferRequirements(h->compiled, 0, i, &reqs);
+            st = LiteRtGetCompiledModelInputBufferRequirements(
+                h->compiled, 0, static_cast<LiteRtParamIndex>(i), &reqs);
             if (st != kLiteRtStatusOk || reqs == nullptr ||
-                !create_io_buffer(h->env, in_rtypes[i], reqs, &h->in_buffers[i], &err)) {
+                !create_io_buffer(h->env, sig_refl.in_rtypes[i], reqs, &h->in_buffers[i], &err)) {
                 return h->fail(
                     VOICE_ACCEL_ERR_RUNTIME,
                     err.empty() ? litert_err("LiteRtGetCompiledModelInputBufferRequirements", st) : err);
             }
         }
         h->out_buffers.resize(n_out, nullptr);
-        for (LiteRtParamIndex i = 0; i < n_out; ++i) {
+        for (size_t i = 0; i < n_out; ++i) {
             LiteRtTensorBufferRequirements reqs = nullptr;
-            st = LiteRtGetCompiledModelOutputBufferRequirements(h->compiled, 0, i, &reqs);
+            st = LiteRtGetCompiledModelOutputBufferRequirements(
+                h->compiled, 0, static_cast<LiteRtParamIndex>(i), &reqs);
             if (st != kLiteRtStatusOk || reqs == nullptr ||
-                !create_io_buffer(h->env, out_rtypes[i], reqs, &h->out_buffers[i], &err)) {
+                !create_io_buffer(h->env, sig_refl.out_rtypes[i], reqs, &h->out_buffers[i], &err)) {
                 return h->fail(
                     VOICE_ACCEL_ERR_RUNTIME,
                     err.empty() ? litert_err("LiteRtGetCompiledModelOutputBufferRequirements", st) : err);

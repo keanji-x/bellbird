@@ -1688,6 +1688,142 @@ inline bool verify_litert_bundle_manifest(
 }
 
 // ---------------------------------------------------------------------------
+// POSIX compile-cache directory snapshot helpers (zero LiteRT link deps)
+// ---------------------------------------------------------------------------
+
+struct CompileCacheEntry {
+    std::string rel_path;
+    uint64_t    size = 0u;
+    int64_t     mtime_sec = 0;
+    int64_t     mtime_nsec = 0;
+};
+
+using CompileCacheSnapshot = std::vector<CompileCacheEntry>;
+
+namespace detail {
+
+inline bool snapshot_compile_cache_dir_walk(
+    int                   raw_dir_fd,
+    const std::string&    prefix,
+    int                   depth,
+    int                   max_depth,
+    CompileCacheSnapshot* out
+) {
+    ScopedFd owned_fd(raw_dir_fd);
+    DIR* raw_dir = ::fdopendir(owned_fd.fd);
+    if (raw_dir == nullptr) {
+        return false;
+    }
+    owned_fd.fd = -1;  // ownership transferred to ScopedDir
+    ScopedDir dir(raw_dir);
+    const int dfd = ::dirfd(dir.dir);
+    if (dfd < 0) {
+        return false;
+    }
+    while (true) {
+        errno = 0;
+        const struct dirent* entry = ::readdir(dir.dir);
+        if (entry == nullptr) {
+            if (errno != 0) {
+                return false;
+            }
+            break;
+        }
+        const char* dname = entry->d_name;
+        if (std::strcmp(dname, ".") == 0 || std::strcmp(dname, "..") == 0) {
+            continue;
+        }
+        struct stat st {};
+        if (::fstatat(dfd, dname, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            continue;
+        }
+        if (S_ISREG(st.st_mode)) {
+            if (st.st_size <= 0) {
+                continue;
+            }
+            CompileCacheEntry rec;
+            rec.rel_path = prefix.empty() ? std::string(dname) : (prefix + "/" + dname);
+            rec.size = static_cast<uint64_t>(st.st_size);
+#if defined(__APPLE__)
+            rec.mtime_sec = static_cast<int64_t>(st.st_mtimespec.tv_sec);
+            rec.mtime_nsec = static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+#else
+            rec.mtime_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
+            rec.mtime_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+#endif
+            out->push_back(std::move(rec));
+        } else if (S_ISDIR(st.st_mode) && depth < max_depth) {
+            constexpr int kSubDirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+            const int sub_fd = ::openat(dfd, dname, kSubDirFlags);
+            if (sub_fd < 0) {
+                continue;
+            }
+            const std::string sub_prefix =
+                prefix.empty() ? std::string(dname) : (prefix + "/" + dname);
+            if (!snapshot_compile_cache_dir_walk(sub_fd, sub_prefix, depth + 1, max_depth, out)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+}  // namespace detail
+
+inline bool snapshot_compile_cache_dir(
+    const std::string&    cache_dir,
+    CompileCacheSnapshot* out
+) {
+    if (out == nullptr) {
+        return false;
+    }
+    out->clear();
+    if (cache_dir.empty()) {
+        return false;
+    }
+    constexpr int kRootDirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    constexpr int kMaxCacheDepth = 3;
+    const int root_fd = ::open(cache_dir.c_str(), kRootDirFlags);
+    if (root_fd < 0) {
+        return false;
+    }
+    if (!detail::snapshot_compile_cache_dir_walk(root_fd, std::string(), 0, kMaxCacheDepth, out)) {
+        out->clear();
+        return false;
+    }
+    std::sort(
+        out->begin(), out->end(),
+        [](const CompileCacheEntry& a, const CompileCacheEntry& b) {
+            return a.rel_path < b.rel_path;
+        });
+    return true;
+}
+
+inline bool compile_cache_snapshot_mutated(
+    const CompileCacheSnapshot& before,
+    const CompileCacheSnapshot& after
+) noexcept {
+    for (const auto& entry : after) {
+        if (entry.size == 0u) {
+            continue;
+        }
+        bool unchanged = false;
+        for (const auto& prev : before) {
+            if (prev.rel_path == entry.rel_path) {
+                unchanged = (prev.size == entry.size &&
+                             prev.mtime_sec == entry.mtime_sec &&
+                             prev.mtime_nsec == entry.mtime_nsec);
+                break;
+            }
+        }
+        if (!unchanged) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
 // BellbirdPerf v2 per-handle delta counter & closed-set formatter
 // ---------------------------------------------------------------------------
 

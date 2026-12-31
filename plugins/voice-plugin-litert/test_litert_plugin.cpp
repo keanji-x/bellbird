@@ -1027,6 +1027,166 @@ int main() {
         std::filesystem::remove_all(iso_root);
     }
 
+    // 9. Compile-cache directory snapshot & mutation detection helpers
+    {
+        const std::string cache_root_raw = voice_qnn::join_path_simple(tmp, "compile_cache_test");
+        std::filesystem::remove_all(cache_root_raw);
+        assert(::mkdir(cache_root_raw.c_str(), 0700) == 0);
+        const std::string cache_root = std::filesystem::canonical(cache_root_raw).string();
+        const std::string cache_dir = voice_qnn::join_path_simple(cache_root, "cache");
+        assert(::mkdir(cache_dir.c_str(), 0700) == 0);
+
+        auto set_file_mtime = [](const std::string& path, time_t sec, long nsec) {
+            struct timespec ts[2];
+            ts[0].tv_sec = sec;
+            ts[0].tv_nsec = nsec;
+            ts[1].tv_sec = sec;
+            ts[1].tv_nsec = nsec;
+            assert(::utimensat(AT_FDCWD, path.c_str(), ts, AT_SYMLINK_NOFOLLOW) == 0);
+        };
+
+        // Invalid / missing / non-dir / symlink root directory fail closed
+        voice_litert::CompileCacheSnapshot snap;
+        assert(!voice_litert::snapshot_compile_cache_dir(cache_dir, nullptr));
+        assert(!voice_litert::snapshot_compile_cache_dir("", &snap));
+        snap.push_back({"stale", 1u, 1, 1});
+        assert(!voice_litert::snapshot_compile_cache_dir(
+            voice_qnn::join_path_simple(cache_root, "does_not_exist"), &snap));
+        assert(snap.empty());
+
+        const std::string regular_root = voice_qnn::join_path_simple(cache_root, "not_a_dir");
+        write_file(regular_root, "bytes");
+        snap.push_back({"stale", 1u, 1, 1});
+        assert(!voice_litert::snapshot_compile_cache_dir(regular_root, &snap));
+        assert(snap.empty());
+
+        const std::string sym_root = voice_qnn::join_path_simple(cache_root, "sym_cache_root");
+        assert(::symlink(cache_dir.c_str(), sym_root.c_str()) == 0);
+        snap.push_back({"stale", 1u, 1, 1});
+        assert(!voice_litert::snapshot_compile_cache_dir(sym_root, &snap));
+        assert(snap.empty());
+
+        // Empty cache dir -> unchanged (false), then top-level new non-empty file -> true
+        voice_litert::CompileCacheSnapshot before;
+        voice_litert::CompileCacheSnapshot after;
+        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &before));
+        assert(before.empty());
+        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(!voice_litert::compile_cache_snapshot_mutated(before, after));
+
+        // 0-byte placeholder file added -> ignored (false)
+        const std::string zero_placeholder = voice_qnn::join_path_simple(cache_dir, "lock.tmp");
+        write_file(zero_placeholder, "");
+        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(after.empty());
+        assert(!voice_litert::compile_cache_snapshot_mutated(before, after));
+
+        // Symlink file & symlink directory inside cache dir -> ignored safely (false)
+        const std::string ext_payload = voice_qnn::join_path_simple(cache_root, "ext.bin");
+        write_file(ext_payload, "external-payload");
+        const std::string ext_subdir = voice_qnn::join_path_simple(cache_root, "ext_sub");
+        assert(::mkdir(ext_subdir.c_str(), 0700) == 0);
+        write_file(voice_qnn::join_path_simple(ext_subdir, "nested.bin"), "nested-external");
+        assert(::symlink(ext_payload.c_str(),
+                         voice_qnn::join_path_simple(cache_dir, "link.bin").c_str()) == 0);
+        assert(::symlink(ext_subdir.c_str(),
+                         voice_qnn::join_path_simple(cache_dir, "link_dir").c_str()) == 0);
+        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(after.empty());
+        assert(!voice_litert::compile_cache_snapshot_mutated(before, after));
+
+        // Top-level new non-empty regular file -> mutated (true)
+        const std::string top_bin = voice_qnn::join_path_simple(cache_dir, "z_top.bin");
+        write_file(top_bin, "abcd");
+        set_file_mtime(top_bin, 1700000100, 123456789L);
+        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(after.size() == 1u && after[0].rel_path == "z_top.bin" && after[0].size == 4u);
+        assert(voice_litert::compile_cache_snapshot_mutated(before, after));
+
+        // Warm hit (identical snapshot) -> false
+        before = after;
+        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(!voice_litert::compile_cache_snapshot_mutated(before, after));
+
+        // Nested subdirectory (depth 1 and depth 2) new non-empty files -> true & sorted
+        const std::string d1 = voice_qnn::join_path_simple(cache_dir, "a_sub");
+        assert(::mkdir(d1.c_str(), 0700) == 0);
+        const std::string f1 = voice_qnn::join_path_simple(d1, "model.bin");
+        write_file(f1, "123456");
+        set_file_mtime(f1, 1700000200, 111L);
+        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(after.size() == 2u);
+        assert(after[0].rel_path == "a_sub/model.bin");
+        assert(after[1].rel_path == "z_top.bin");
+        assert(voice_litert::compile_cache_snapshot_mutated(before, after));
+
+        before = after;
+        const std::string d2 = voice_qnn::join_path_simple(d1, "d2");
+        assert(::mkdir(d2.c_str(), 0700) == 0);
+        const std::string f2 = voice_qnn::join_path_simple(d2, "blob.bin");
+        write_file(f2, "xyz");
+        set_file_mtime(f2, 1700000300, 222L);
+        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(after.size() == 3u && after[0].rel_path == "a_sub/d2/blob.bin");
+        assert(voice_litert::compile_cache_snapshot_mutated(before, after));
+
+        // Modified existing file: size change -> true
+        before = after;
+        write_file(top_bin, "abcdef");
+        set_file_mtime(top_bin, 1700000100, 123456789L);
+        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(voice_litert::compile_cache_snapshot_mutated(before, after));
+
+        // Modified existing file: mtime_sec change (same size) -> true
+        before = after;
+        set_file_mtime(top_bin, 1700000101, 123456789L);
+        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(voice_litert::compile_cache_snapshot_mutated(before, after));
+
+        // Modified existing file: mtime_nsec change (same size & mtime_sec) -> true
+        before = after;
+        set_file_mtime(top_bin, 1700000101, 987654321L);
+        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(voice_litert::compile_cache_snapshot_mutated(before, after));
+
+        // Removed entry only -> false
+        before = after;
+        assert(::unlink(f2.c_str()) == 0);
+        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(!voice_litert::compile_cache_snapshot_mutated(before, after));
+
+        // Depth > max_depth (3) is safely bounded: depth 3 recorded, depth 4+ ignored
+        before = after;
+        const std::string d3 = voice_qnn::join_path_simple(d2, "d3");
+        const std::string d4 = voice_qnn::join_path_simple(d3, "d4");
+        const std::string d5 = voice_qnn::join_path_simple(d4, "d5");
+        assert(::mkdir(d3.c_str(), 0700) == 0);
+        assert(::mkdir(d4.c_str(), 0700) == 0);
+        assert(::mkdir(d5.c_str(), 0700) == 0);
+        const std::string f3 = voice_qnn::join_path_simple(d3, "at_max.bin");
+        write_file(f3, "d3");
+        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(voice_litert::compile_cache_snapshot_mutated(before, after));
+        bool saw_d3 = false;
+        for (const auto& e : after) {
+            if (e.rel_path == "a_sub/d2/d3/at_max.bin") saw_d3 = true;
+        }
+        assert(saw_d3);
+
+        before = after;
+        write_file(voice_qnn::join_path_simple(d4, "too_deep4.bin"), "d4");
+        write_file(voice_qnn::join_path_simple(d5, "too_deep5.bin"), "d5");
+        assert(voice_litert::snapshot_compile_cache_dir(cache_dir, &after));
+        assert(!voice_litert::compile_cache_snapshot_mutated(before, after));
+
+        // Direct check: 0-byte entry passed in `after` does not trigger mutation
+        voice_litert::CompileCacheSnapshot synthetic_after = before;
+        synthetic_after.push_back({"placeholder.bin", 0u, 999, 999});
+        assert(!voice_litert::compile_cache_snapshot_mutated(before, synthetic_after));
+
+        std::filesystem::remove_all(cache_root);
+    }
+
     ::unlink(ext_file.c_str());
     std::filesystem::remove_all(tmp);
 
