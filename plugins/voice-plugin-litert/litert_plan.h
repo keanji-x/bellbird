@@ -651,6 +651,21 @@ inline std::string sanitize_version_tag(const std::string& raw) {
     return out;
 }
 
+namespace detail {
+
+// POSIX `open(..., O_NOFOLLOW)` follows symlinks when the path ends with `/` or `/.`
+// (or traverses `..`). Reject any non-normalized trailing slash (except `"/"`) or dot leaf.
+inline bool is_safe_nofollow_dir_path(const std::string& p) noexcept {
+    if (p.empty()) return false;
+    if (p.size() > 1u && p.back() == '/') return false;
+    if (p == "." || p == "..") return false;
+    if (p.size() >= 2u && p.compare(p.size() - 2u, 2u, "/.") == 0) return false;
+    if (p.size() >= 3u && p.compare(p.size() - 3u, 3u, "/..") == 0) return false;
+    return true;
+}
+
+}  // namespace detail
+
 inline bool resolve_app_cache_root_and_gen_from_cache_dir(
     const std::string& cache_dir,
     std::string*       out_app_cache_dir,
@@ -666,11 +681,18 @@ inline bool resolve_app_cache_root_and_gen_from_cache_dir(
     while (cur.size() > 1u && cur.back() == '/') {
         cur.pop_back();
     }
-    auto split_last = [](const std::string& p) -> std::pair<std::string, std::string> {
+    auto split_last = [](std::string p) -> std::pair<std::string, std::string> {
+        while (p.size() > 1u && p.back() == '/') {
+            p.pop_back();
+        }
         const size_t slash = p.rfind('/');
         if (slash == std::string::npos) return {"", p};
         if (slash == 0) return {"/", p.substr(1)};
-        return {p.substr(0, slash), p.substr(slash + 1)};
+        std::string parent = p.substr(0, slash);
+        while (parent.size() > 1u && parent.back() == '/') {
+            parent.pop_back();
+        }
+        return {parent, p.substr(slash + 1)};
     };
     const auto [parent1, gen_name] = split_last(cur);
     if (!is_gen_16hex_dir(gen_name) || parent1.empty()) {
@@ -681,7 +703,7 @@ inline bool resolve_app_cache_root_and_gen_from_cache_dir(
         return false;
     }
     const auto [app_cache_dir, accel_name] = split_last(parent2);
-    if (accel_name != "accel" || app_cache_dir.empty()) {
+    if (accel_name != "accel" || !detail::is_safe_nofollow_dir_path(app_cache_dir)) {
         return false;
     }
     *out_app_cache_dir = app_cache_dir;
@@ -1878,7 +1900,8 @@ inline bool walk_compile_cache_dir_chain(
     std::string app_cache_dir;
     std::string gen_name;
     if (ver_tag.empty() || !is_safe_subgraph_id(subgraph_id) ||
-        !resolve_app_cache_root_and_gen_from_cache_dir(cache_dir, &app_cache_dir, &gen_name)) {
+        !resolve_app_cache_root_and_gen_from_cache_dir(cache_dir, &app_cache_dir, &gen_name) ||
+        !is_safe_nofollow_dir_path(app_cache_dir)) {
         return false;
     }
 

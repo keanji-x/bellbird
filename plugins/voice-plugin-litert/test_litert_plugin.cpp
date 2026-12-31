@@ -1586,6 +1586,26 @@ int main() {
         assert_verified_empty(verified);
         assert(is_dir_empty(sym_target));
 
+        // Rejects `app_cache_dir` symlink even when `cache_dir` uses duplicate slashes (`//`)
+        // or dot segments (`/.`, `/..`) that would otherwise bypass POSIX `O_NOFOLLOW`
+        const std::string app_cache_sym = voice_qnn::join_path_simple(ec_root, "app_cache_sym");
+        assert(::symlink(sym_target.c_str(), app_cache_sym.c_str()) == 0);
+        const std::string bad_cache_dirs[] = {
+            app_cache_sym + "/accel/litert/gen_0123456789abcdef",
+            app_cache_sym + "//accel/litert/gen_0123456789abcdef",
+            app_cache_sym + "/./accel/litert/gen_0123456789abcdef",
+            app_cache_sym + "/../accel/litert/gen_0123456789abcdef",
+            "./accel/litert/gen_0123456789abcdef",
+            "../accel/litert/gen_0123456789abcdef",
+        };
+        for (const std::string& bad_cdir : bad_cache_dirs) {
+            verified.path = "stale";
+            assert(!voice_litert::ensure_litert_compile_cache_dir(
+                bad_cdir, ver_tag, sg_id, &verified));
+            assert_verified_empty(verified);
+        }
+        assert(is_dir_empty(sym_target));
+
         std::filesystem::remove_all(ec_root);
     }
 
