@@ -218,7 +218,7 @@ internal val SOC_REGISTRY_SEEDS: List<SocRegistrySeed> = listOf(
     SocRegistrySeed(
         canonicalCode = "MT6991",
         vendor = "mediatek",
-        modelPrefixes = listOf("MT6991"),
+        modelPrefixes = listOf("MT6991", "MT8799"),
         socIds = emptyList(),
         marketingName = "Dimensity 9400+",
         targetTag = "litert:npu",

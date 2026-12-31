@@ -130,7 +130,8 @@ const RELEASES = {
       "name": "Dimensity 9400+",
       "nameZh": "天玑 9400+",
       "models": [
-        "MT6991"
+        "MT6991",
+        "MT8799"
       ],
       "core": null,
       "supported": false,
