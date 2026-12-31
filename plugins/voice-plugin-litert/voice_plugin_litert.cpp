@@ -191,21 +191,6 @@ std::string litert_err(const char* step, LiteRtStatus st) {
            " (code=" + std::to_string(static_cast<int>(st)) + ")";
 }
 
-bool ensure_single_non_symlink_dir(const std::string& path) {
-    if (path.empty()) return false;
-    struct stat st {};
-    if (::lstat(path.c_str(), &st) == 0) {
-        return S_ISDIR(st.st_mode);
-    }
-    if (errno != ENOENT) {
-        return false;
-    }
-    if (::mkdir(path.c_str(), 0700) != 0 && errno != EEXIST) {
-        return false;
-    }
-    return ::lstat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
-}
-
 #ifdef VOICE_LITERT_SDK_VERSION
 constexpr const char* kCompiledLiteRtSdkVersion = VOICE_LITERT_SDK_VERSION;
 #else
@@ -248,43 +233,6 @@ std::string compute_litert_cache_key_tag(const std::string& lib_litert_path, con
     if (fp16.empty()) return {};
     const std::string ver_tag = runtime_ver.empty() ? std::string() : voice_litert::sanitize_version_tag(runtime_ver);
     return ver_tag.empty() ? ("lib_" + fp16) : (ver_tag + "_" + fp16.substr(0, 12u));
-}
-
-bool ensure_writable_compile_cache_dir(
-    const std::string& cache_dir,
-    const std::string& cache_key_tag,
-    const std::string& subgraph_id,
-    std::string*       out_dir
-) {
-    if (out_dir == nullptr) return false;
-    out_dir->clear();
-    const std::string resolved = voice_litert::resolve_litert_compile_cache_dir(
-        cache_dir, cache_key_tag, subgraph_id);
-    if (resolved.empty()) {
-        return false;
-    }
-    // Create `<app_cache_dir>/litert_compile_cache`, `<ver_tag>_<gen_name>`, and
-    // per-subgraph leaf `<subgraph_id>` sequentially without following symlinks.
-    const size_t slash_sg = resolved.rfind('/');
-    if (slash_sg == std::string::npos || slash_sg == 0) {
-        return false;
-    }
-    const std::string gen_dir = resolved.substr(0, slash_sg);
-    const size_t slash_gen = gen_dir.rfind('/');
-    if (slash_gen == std::string::npos || slash_gen == 0) {
-        return false;
-    }
-    const std::string cache_root = gen_dir.substr(0, slash_gen);
-    if (!ensure_single_non_symlink_dir(cache_root) ||
-        !ensure_single_non_symlink_dir(gen_dir) ||
-        !ensure_single_non_symlink_dir(resolved)) {
-        return false;
-    }
-    if (::access(resolved.c_str(), W_OK | X_OK) != 0) {
-        return false;
-    }
-    *out_dir = resolved;
-    return true;
 }
 
 struct LiteRtHandle {
@@ -915,7 +863,7 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         compile_ctx.runtime_dir = rdir;
         compile_ctx.kind = kind;
         compile_ctx.active_vendor = active_vendor;
-        ensure_writable_compile_cache_dir(
+        voice_litert::ensure_litert_compile_cache_dir(
             cdir, cache_key_tag, sg, &compile_ctx.compiler_cache_dir);
 
         // 3-6. Create environment & model, reflect signature 0 into pure value copies, compile

@@ -1354,6 +1354,96 @@ int main() {
         }
     }
 
+    // 11. TOCTOU-free dirfd-chained `ensure_litert_compile_cache_dir`
+    {
+        const std::string ec_root_raw = voice_qnn::join_path_simple(tmp, "ensure_cache_test");
+        std::filesystem::remove_all(ec_root_raw);
+        assert(::mkdir(ec_root_raw.c_str(), 0700) == 0);
+        const std::string ec_root = std::filesystem::canonical(ec_root_raw).string();
+        const std::string app_cache = voice_qnn::join_path_simple(ec_root, "app_cache");
+        assert(::mkdir(app_cache.c_str(), 0700) == 0);
+        const std::string gen_cache = app_cache + "/accel/litert/gen_0123456789abcdef";
+        const std::string ver_tag = "2.5.0_abcdef012345";
+        const std::string sg_id = "ming.dit";
+        const std::string compile_root =
+            voice_qnn::join_path_simple(app_cache, "litert_compile_cache");
+        const std::string gen_dir =
+            voice_qnn::join_path_simple(compile_root, ver_tag + "_gen_0123456789abcdef");
+        const std::string sg_dir = voice_qnn::join_path_simple(gen_dir, sg_id);
+        const std::string sym_target = voice_qnn::join_path_simple(ec_root, "sym_target");
+        assert(::mkdir(sym_target.c_str(), 0700) == 0);
+
+        auto is_dir_empty = [](const std::string& path) {
+            return std::filesystem::directory_iterator(path) ==
+                   std::filesystem::directory_iterator();
+        };
+
+        // Invalid arguments rejected before touching disk
+        std::string out_dir;
+        assert(!voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, nullptr));
+        assert(!voice_litert::ensure_litert_compile_cache_dir(gen_cache, "", sg_id, &out_dir));
+        assert(!voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, "../bad", &out_dir));
+        assert(!voice_litert::ensure_litert_compile_cache_dir("/non/accel/dir", ver_tag, sg_id, &out_dir));
+
+        // Clean creation of all 3 levels
+        assert(voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, &out_dir));
+        assert(out_dir == sg_dir);
+        struct stat st {};
+        assert(::lstat(compile_root.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+        assert(::lstat(gen_dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+        assert(::lstat(sg_dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+
+        // Idempotent re-call succeeds
+        assert(voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, &out_dir));
+        assert(out_dir == sg_dir);
+
+        // Rejects read-only leaf directory (`chmod 0500`, non-root host)
+        assert(::geteuid() != 0);
+        assert(::chmod(sg_dir.c_str(), 0500) == 0);
+        out_dir = "stale";
+        const bool ro_ok =
+            voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, &out_dir);
+        assert(::chmod(sg_dir.c_str(), 0700) == 0);
+        assert(!ro_ok);
+        assert(out_dir.empty());
+
+        // Rejects when `<subgraph_id>` leaf is a symlink
+        std::filesystem::remove_all(sg_dir);
+        assert(::symlink(sym_target.c_str(), sg_dir.c_str()) == 0);
+        out_dir = "stale";
+        assert(!voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, &out_dir));
+        assert(out_dir.empty());
+        assert(::lstat(sg_dir.c_str(), &st) == 0 && S_ISLNK(st.st_mode));
+        assert(::unlink(sg_dir.c_str()) == 0);
+
+        // Rejects when `<subgraph_id>` leaf is a regular file
+        write_file(sg_dir, "not-a-dir");
+        out_dir = "stale";
+        assert(!voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, &out_dir));
+        assert(out_dir.empty());
+        assert(::lstat(sg_dir.c_str(), &st) == 0 && S_ISREG(st.st_mode));
+        assert(::unlink(sg_dir.c_str()) == 0);
+
+        // Rejects when `<ver>_<gen>` parent dir is a symlink (nothing created at symlink target)
+        std::filesystem::remove_all(gen_dir);
+        assert(::symlink(sym_target.c_str(), gen_dir.c_str()) == 0);
+        out_dir = "stale";
+        assert(!voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, &out_dir));
+        assert(out_dir.empty());
+        assert(is_dir_empty(sym_target));
+        assert(::unlink(gen_dir.c_str()) == 0);
+
+        // Rejects when `litert_compile_cache` is a symlink (nothing created at symlink target)
+        std::filesystem::remove_all(compile_root);
+        assert(::symlink(sym_target.c_str(), compile_root.c_str()) == 0);
+        out_dir = "stale";
+        assert(!voice_litert::ensure_litert_compile_cache_dir(gen_cache, ver_tag, sg_id, &out_dir));
+        assert(out_dir.empty());
+        assert(is_dir_empty(sym_target));
+
+        std::filesystem::remove_all(ec_root);
+    }
+
     ::unlink(ext_file.c_str());
     std::filesystem::remove_all(tmp);
 
