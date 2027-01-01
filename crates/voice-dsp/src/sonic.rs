@@ -1397,31 +1397,6 @@ pub(crate) fn soft_limit_sample(x: f32) -> f32 {
     }
 }
 
-/// Apply a bounded per-sentence gain (in dB, clamped to `[-6.0, +6.0]`) followed by a C1-smooth
-/// soft peak limiter (linear below `0.88`, `tanh` soft ceiling approaching `0.985`) before
-/// converting directly to 16-bit Signed Little-Endian PCM bytes.
-///
-/// When `gain_db.abs() < 1e-3`, delegates directly to [`f32_to_pcm16_le`] (bit-exact bypass).
-pub fn f32_to_pcm16_le_with_gain_limit(
-    samples: &[f32],
-    gain_db: f32,
-    out_bytes: &mut [u8],
-) -> usize {
-    if !gain_db.is_finite() || gain_db.abs() < 1e-3 {
-        return f32_to_pcm16_le(samples, out_bytes);
-    }
-    let linear_gain = 10.0f32.powf(gain_db.clamp(-6.0, 6.0) / 20.0);
-    let count = samples.len().min(out_bytes.len() / 2);
-    for i in 0..count {
-        let x = soft_limit_sample(samples[i] * linear_gain);
-        let q = (x.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
-        let le = q.to_le_bytes();
-        out_bytes[i * 2] = le[0];
-        out_bytes[i * 2 + 1] = le[1];
-    }
-    count * 2
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

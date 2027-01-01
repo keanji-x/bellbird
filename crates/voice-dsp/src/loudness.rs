@@ -119,6 +119,17 @@ impl LevelerCore {
         self.pending_tail.clear();
     }
 
+    fn flush_pending_tail_release(&mut self, out: &mut Vec<f32>) {
+        let release_db = self.speech_gain_db.min(0.0);
+        let release_gain = 10.0_f32.powf(release_db / 20.0);
+        if !self.pending_tail.is_empty() {
+            Self::apply_ramp(&self.pending_tail, self.prev_linear_gain, release_gain, out);
+            self.pending_tail.clear();
+        }
+        self.applied_gain_db = release_db;
+        self.prev_linear_gain = release_gain;
+    }
+
     /// Unified processor for both full 20 ms frames (`hold_tail = true`) and trailing `< 20 ms`
     /// flush slices (`hold_tail = false`).
     fn process_slice(&mut self, slice: &[f32], hold_tail: bool, out: &mut Vec<f32>) {
@@ -155,31 +166,33 @@ impl LevelerCore {
             let delta = (self.estimated_gain_db - self.speech_gain_db).clamp(-max_step, max_step);
             self.speech_gain_db = (self.speech_gain_db + delta)
                 .clamp(-AUDIOBOOK_MAX_GAIN_DB, AUDIOBOOK_MAX_GAIN_DB);
-            self.applied_gain_db = self.speech_gain_db;
 
             let start_gain = self.prev_linear_gain;
-            let end_gain = 10.0_f32.powf(self.applied_gain_db / 20.0);
+            let end_gain = 10.0_f32.powf(self.speech_gain_db / 20.0);
+            let body_len = slice.len().saturating_sub(self.gate_ramp_len);
             if hold_tail {
-                let body_len = slice.len().saturating_sub(self.gate_ramp_len);
                 Self::apply_ramp(&slice[..body_len], start_gain, end_gain, out);
                 self.pending_tail.extend_from_slice(&slice[body_len..]);
+                self.applied_gain_db = self.speech_gain_db;
+                self.prev_linear_gain = end_gain;
             } else {
-                Self::apply_ramp(slice, start_gain, end_gain, out);
+                // Chunk flush: smoothly ramp any positive boost down to <= 0 dB across the final
+                // <= 1 ms tail so inter-chunk silence or a below-gate next chunk never sees a
+                // step discontinuity, while preserving `speech_gain_db` / `estimated_gain_db`.
+                Self::apply_ramp(&slice[..body_len], start_gain, end_gain, out);
+                let tail_start = if body_len == 0 { start_gain } else { end_gain };
+                let release_db = self.speech_gain_db.min(0.0);
+                let release_gain = 10.0_f32.powf(release_db / 20.0);
+                Self::apply_ramp(&slice[body_len..], tail_start, release_gain, out);
+                self.applied_gain_db = release_db;
+                self.prev_linear_gain = release_gain;
             }
-            self.prev_linear_gain = end_gain;
         } else {
             // Next slice is below-gate silence/noise: release any positive gain smoothly across
             // the held tail of the preceding active frame so every single sample of this
             // below-gate slice strictly receives gain <= 1.0 (zero positive boost).
-            let target_db = self.speech_gain_db.min(0.0);
-            let target_gain = 10.0_f32.powf(target_db / 20.0);
-            if !self.pending_tail.is_empty() {
-                Self::apply_ramp(&self.pending_tail, self.prev_linear_gain, target_gain, out);
-                self.pending_tail.clear();
-            }
-            Self::apply_constant(slice, target_gain, out);
-            self.applied_gain_db = target_db;
-            self.prev_linear_gain = target_gain;
+            self.flush_pending_tail_release(out);
+            Self::apply_constant(slice, self.prev_linear_gain, out);
         }
     }
 }
@@ -219,6 +232,10 @@ impl BoundedLoudnessLeveler {
         let frame_len = self.core.frame_len;
         let total = self.remainder.len().saturating_add(samples.len());
         let complete_frames = total / frame_len;
+        if complete_frames == 0 {
+            self.remainder.extend_from_slice(samples);
+            return Vec::new();
+        }
         let mut out = Vec::with_capacity(
             complete_frames
                 .saturating_mul(frame_len)
@@ -228,10 +245,6 @@ impl BoundedLoudnessLeveler {
 
         if !self.remainder.is_empty() {
             let need = frame_len - self.remainder.len();
-            if samples.len() < need {
-                self.remainder.extend_from_slice(samples);
-                return out;
-            }
             self.remainder.extend_from_slice(&samples[..need]);
             self.core.process_slice(&self.remainder, true, &mut out);
             self.remainder.clear();
@@ -263,7 +276,7 @@ impl BoundedLoudnessLeveler {
             self.core.process_slice(&self.remainder, false, &mut out);
             self.remainder.clear();
         } else {
-            self.core.flush_pending_tail_constant(&mut out);
+            self.core.flush_pending_tail_release(&mut out);
         }
         out
     }
@@ -435,7 +448,65 @@ mod tests {
     }
 
     #[test]
-    fn internal_buffers_reuse_capacity_across_pushes_and_flushes() {
+    fn cross_flush_chunk_into_below_gate_frame_is_continuous_and_preserves_envelope() {
+        let sr = 24_000usize;
+        let frame_len = sr / 50; // 480 samples (20 ms)
+        let quiet_speech = sine(sr, 600, 220.0, -27.0);
+
+        // Next chunk begins with a below-gate frame whose sample 0 matches the previous chunk's
+        // final level (0.04) and remaining 479 samples are 0.0 (RMS = 0.04 / sqrt(480) < 0.01).
+        let mut below_gate_next = vec![0.0_f32; frame_len];
+        below_gate_next[0] = 0.04;
+
+        // Case 1: Chunk 1 ends on an exact 20 ms active boundary (remainder empty, pending_tail held).
+        // Case 2: Chunk 1 ends with a 10 ms active remainder (240 samples).
+        for trailing_active_samples in [frame_len, frame_len / 2] {
+            let mut lvl = BoundedLoudnessLeveler::new(sr);
+            let _ = lvl.push(&quiet_speech);
+            assert!(lvl.current_gain_db() > 5.5);
+
+            let active_end = vec![0.04_f32; trailing_active_samples];
+            let mut chunk1_tail = lvl.push(&active_end);
+            chunk1_tail.extend(lvl.flush_chunk());
+            assert_eq!(
+                lvl.current_gain_db(),
+                0.0,
+                "flush_chunk must release positive boost to 0 dB"
+            );
+            assert!(
+                lvl.estimated_gain_db() > 5.0,
+                "flush_chunk must preserve learned speech estimate"
+            );
+
+            let chunk2_out = lvl.push(&below_gate_next);
+            assert_eq!(chunk2_out, below_gate_next);
+
+            // Final sample emitted by flush_chunk meets sample 0 of the below-gate next chunk
+            // seamlessly at 0.04 (no ~0.0798 -> 0.04 step jump).
+            let last_chunk1 = *chunk1_tail.last().unwrap();
+            assert!(
+                (last_chunk1 - 0.04).abs() < 1e-5,
+                "expected seamless 0.04 end of flush_chunk, got {last_chunk1:.6}"
+            );
+            assert!(
+                (chunk2_out[0] - last_chunk1).abs() < 1e-5,
+                "cross-flush discontinuity: {last_chunk1:.6} -> {:.6}",
+                chunk2_out[0]
+            );
+            let ramp_start = chunk1_tail.len().saturating_sub(sr / 1000 + 1);
+            let max_ramp_step = chunk1_tail[ramp_start..]
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_ramp_step < 0.003,
+                "release ramp across flush tail was not smooth: max_step={max_ramp_step:.6}"
+            );
+        }
+    }
+
+    #[test]
+    fn internal_buffers_reuse_capacity_and_subframe_push_does_not_allocate() {
         let sr = 24_000usize;
         let mut lvl = BoundedLoudnessLeveler::new(sr);
         let rem_cap = lvl.remainder.capacity();
@@ -448,6 +519,15 @@ mod tests {
             let _ = lvl.push(&chunk);
             assert_eq!(lvl.remainder.capacity(), rem_cap);
             assert_eq!(lvl.core.pending_tail.capacity(), tail_cap);
+
+            // With non-empty pending_tail, a sub-frame push producing 0 complete frames must
+            // return a zero-capacity Vec (zero heap allocation).
+            let sub = lvl.push(&[0.05; 10]);
+            assert!(sub.is_empty());
+            assert_eq!(sub.capacity(), 0);
+            assert_eq!(lvl.remainder.capacity(), rem_cap);
+            assert_eq!(lvl.core.pending_tail.capacity(), tail_cap);
+
             let _ = lvl.flush_chunk();
             assert_eq!(lvl.remainder.capacity(), rem_cap);
             assert_eq!(lvl.core.pending_tail.capacity(), tail_cap);
@@ -482,21 +562,29 @@ mod tests {
         let quiet = sine(sr, 600, 220.0, -26.0);
         let mut lvl = BoundedLoudnessLeveler::new(sr);
         let _ = lvl.push(&quiet);
+        assert!(
+            lvl.current_gain_db() > 4.0,
+            "expected positive active gain before flush, got {}",
+            lvl.current_gain_db()
+        );
         let _ = lvl.flush_chunk();
-        let learned = lvl.current_gain_db();
-        assert!(learned > 4.0, "expected positive learned gain, got {learned}");
+        assert_eq!(
+            lvl.current_gain_db(),
+            0.0,
+            "flush_chunk releases applied gain to 0 dB at chunk boundary"
+        );
+        assert!(
+            lvl.estimated_gain_db() > 4.0,
+            "expected positive learned estimate after flush, got {}",
+            lvl.estimated_gain_db()
+        );
 
-        // Even after a silent tail releases applied gain to 0 dB, the next active speech chunk
-        // immediately inherits the learned speech gain instead of re-warming from scratch.
-        let tail_silence = sine(sr, 40, 180.0, -50.0);
-        let _ = lvl.push(&tail_silence);
-        let _ = lvl.flush_chunk();
-        assert_eq!(lvl.current_gain_db(), 0.0);
-
+        // Next active speech chunk immediately inherits the learned speech gain instead of
+        // re-warming from scratch.
         let mut next = lvl.push(&quiet[..1920]);
         next.extend(lvl.flush_chunk());
         assert!(
-            (rms_dbfs(&next[480..]) - AUDIOBOOK_TARGET_RMS_DBFS).abs() < 1.0,
+            (rms_dbfs(&next[480..1800]) - AUDIOBOOK_TARGET_RMS_DBFS).abs() < 1.0,
             "second chunk should inherit learned gain"
         );
 

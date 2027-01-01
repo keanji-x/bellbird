@@ -26,6 +26,6 @@ pub use music_dsp::{
 };
 pub use resample::StreamingResampler;
 pub use sonic::{
-    f32_to_pcm16_le, f32_to_pcm16_le_with_gain_limit, is_low_energy_silence, scale_pause_ms,
-    SonicStreamScaler, SonicTimeScaler, StreamingSilenceTrimmer,
+    f32_to_pcm16_le, is_low_energy_silence, scale_pause_ms, SonicStreamScaler, SonicTimeScaler,
+    StreamingSilenceTrimmer,
 };
