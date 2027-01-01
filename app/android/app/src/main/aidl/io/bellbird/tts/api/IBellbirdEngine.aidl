@@ -96,10 +96,11 @@ interface IBellbirdEngine {
      * - Per-item `style` overrides session `stylePresetId` / `controlPrompt` for that item (it may
      *   reference a known preset ID or supply a custom control prompt). Batch=4 waves only group
      *   consecutive items that share the same effective control prompt.
-     * - On native style-control models (e.g. VoxCPM2), `speechRate` is applied via 3-zone
-     *   adaptive TSM capped to `[0.5, 1.5]` (snapping values within `±0.03` of `1.0` to exact
-     *   `1.0f` zero-DSP passthrough) while keeping user/role control prompts untouched. On
-     *   non-style-control models, the clamped `[0.5, 2.0]` `speechRate` is applied directly.
+     * - Across all TTS models, `speechRate` values within `±0.03` of `1.0` snap to exact `1.0f`
+     *   for zero-DSP passthrough. On native style-control models (e.g. VoxCPM2), `speechRate` is
+     *   applied via 3-zone adaptive TSM capped to `[0.5, 1.5]` while keeping user/role control
+     *   prompts untouched; on non-style-control models, `speechRate` is clamped to `[0.5, 2.0]`
+     *   before applying the same `±0.03` unity deadband.
      *
      * Preemption & concurrency:
      * - Cross-UID calls while another UID owns an active session are rejected with `ERR_BUSY`.

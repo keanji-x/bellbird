@@ -44,10 +44,10 @@ internal object BatchStreamLimits {
  * Shared effective synthesis speech-rate policy for system TTS (`BellbirdTtsService`), in-app
  * preview (`PreviewPlayer`), and AIDL batch streaming (`BellbirdEngineService`):
  * - Non-finite inputs fall back safely to `1.0f`.
- * - When [supportsStyleControl] is `true` (VoxCPM2), clamps into `[0.5f, 1.5f]` and snaps values
- *   within `±0.03f` of `1.0f` to exact `1.0f` for bit-identical zero-DSP passthrough without ever
- *   mutating user/role control prompts.
- * - When [supportsStyleControl] is `false`, clamps into `[0.5f, fallbackMaxRate]`.
+ * - When [supportsStyleControl] is `true` (VoxCPM2), clamps into `[0.5f, 1.5f]`.
+ * - When [supportsStyleControl] is `false` (e.g. Ming 3.0), clamps into `[0.5f, fallbackMaxRate]`.
+ * - Snaps values within `±0.03f` of `1.0f` to exact `1.0f` across all models for bit-identical
+ *   zero-DSP passthrough when a reader is nominally at 1.0x.
  */
 internal fun resolveEffectiveSpeechRate(
     requestedRate: Float,
@@ -55,15 +55,13 @@ internal fun resolveEffectiveSpeechRate(
     fallbackMaxRate: Float = BatchStreamLimits.MAX_STANDARD_SPEECH_RATE,
 ): Float {
     val finiteRate = if (requestedRate.isFinite()) requestedRate else 1.0f
-    return if (supportsStyleControl) {
-        val clamped = finiteRate.coerceIn(
-            BatchStreamLimits.MIN_SPEECH_RATE,
-            BatchStreamLimits.MAX_STYLE_CONTROL_SPEECH_RATE,
-        )
-        if (abs(clamped - 1.0f) < BatchStreamLimits.UNITY_SPEECH_RATE_DEADBAND) 1.0f else clamped
+    val maxRate = if (supportsStyleControl) {
+        BatchStreamLimits.MAX_STYLE_CONTROL_SPEECH_RATE
     } else {
-        finiteRate.coerceIn(BatchStreamLimits.MIN_SPEECH_RATE, fallbackMaxRate)
+        fallbackMaxRate
     }
+    val clamped = finiteRate.coerceIn(BatchStreamLimits.MIN_SPEECH_RATE, maxRate)
+    return if (abs(clamped - 1.0f) < BatchStreamLimits.UNITY_SPEECH_RATE_DEADBAND) 1.0f else clamped
 }
 
 internal enum class BatchMode {
