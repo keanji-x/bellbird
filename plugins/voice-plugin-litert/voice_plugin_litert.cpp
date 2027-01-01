@@ -119,18 +119,30 @@ bool try_dlopen_symbol(const char* so_name) {
     return false;
 }
 
-bool check_mtk_npu_ready(const std::string& runtime_dir) {
+voice_litert::MtkNeuronCaps probe_mtk_npu_caps(
+    const std::string& runtime_dir,
+    bool               probe_l1_symbols
+) {
     const std::string dispatch_path =
         voice_qnn::join_path_simple(runtime_dir, voice_litert::kMtkDispatchLib);
     if (!voice_qnn::file_readable_regular(dispatch_path)) {
-        return false;
+        return voice_litert::MtkNeuronCaps{};
     }
-    for (const char* adapter : voice_litert::kMtkNeuronAdapterCandidates) {
-        if (try_dlopen_symbol(adapter)) {
-            return true;
-        }
-    }
-    return false;
+    int flags = RTLD_LAZY | RTLD_LOCAL;
+#ifdef RTLD_NODELETE
+    flags |= RTLD_NODELETE;
+#endif
+    return voice_litert::probe_mtk_neuron_adapter_caps(
+        probe_l1_symbols,
+        [flags](const char* adapter) noexcept -> void* {
+            return ::dlopen(adapter, flags);
+        },
+        [](void* h, const char* sym) noexcept -> void* {
+            return ::dlsym(h, sym);
+        },
+        [](void* h) noexcept {
+            (void)::dlclose(h);
+        });
 }
 
 bool check_google_tensor_npu_ready(const std::string& runtime_dir) {
@@ -147,8 +159,19 @@ bool check_google_tensor_npu_ready(const std::string& runtime_dir) {
     return false;
 }
 
-voice_litert::NpuVendor detect_active_npu_vendor(const std::string& runtime_dir) {
-    if (check_mtk_npu_ready(runtime_dir)) {
+voice_litert::NpuVendor detect_active_npu_vendor(
+    const std::string&          runtime_dir,
+    voice_litert::MtkNeuronCaps* out_mtk_caps = nullptr
+) {
+    if (out_mtk_caps != nullptr) {
+        *out_mtk_caps = voice_litert::MtkNeuronCaps{};
+    }
+    const voice_litert::MtkNeuronCaps mtk_caps =
+        probe_mtk_npu_caps(runtime_dir, out_mtk_caps != nullptr);
+    if (mtk_caps.ready) {
+        if (out_mtk_caps != nullptr) {
+            *out_mtk_caps = mtk_caps;
+        }
         return voice_litert::NpuVendor::MediaTek;
     }
     if (check_google_tensor_npu_ready(runtime_dir)) {
@@ -482,9 +505,9 @@ struct CompileContext {
     std::string cache_dir;
     std::string cache_key_tag;
     std::string subgraph_id;
+    const char* mediatek_compile_toml = nullptr;
     voice_litert::VerifiedCompileCacheDir verified_cache;
     voice_litert::TargetKind kind = voice_litert::TargetKind::Unsupported;
-    voice_litert::NpuVendor active_vendor = voice_litert::NpuVendor::None;
 };
 
 struct SignatureReflection {
@@ -636,17 +659,15 @@ int32_t create_env_model_and_compile(
             litert_err("LiteRtSetOptionsHardwareAccelerators", st));
     }
 
-    const char* mtk_toml = voice_litert::mediatek_compile_options_toml(
-        ctx.kind, ctx.active_vendor == voice_litert::NpuVendor::MediaTek);
-    if (mtk_toml != nullptr) {
-        const size_t len = std::strlen(mtk_toml) + 1u;
+    if (ctx.mediatek_compile_toml != nullptr) {
+        const size_t len = std::strlen(ctx.mediatek_compile_toml) + 1u;
         void* payload = std::malloc(len);
         if (payload == nullptr) {
             return h->fail(
                 VOICE_ACCEL_ERR_RUNTIME,
                 "open_v3: failed to allocate MediaTek opaque options payload");
         }
-        std::memcpy(payload, mtk_toml, len);
+        std::memcpy(payload, ctx.mediatek_compile_toml, len);
         LiteRtOpaqueOptions opaque = nullptr;
         st = LiteRtCreateOpaqueOptions(
             voice_litert::kMediatekOpaqueOptionsId, payload, &free_opaque_payload, &opaque);
@@ -907,10 +928,11 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         //    `<app_cache_dir>/litert_vendor_dispatch/<ver>_<vendor>_<rdir_hash16>` via exact
         //    symlinks so LiteRT 2.5.0 cannot lock onto the wrong vendor singleton.
         voice_litert::NpuVendor active_vendor = voice_litert::NpuVendor::None;
+        voice_litert::MtkNeuronCaps mtk_caps{};
         std::string dispatch_dir = rdir;
         std::string compiler_dir = rdir;
         if (kind == voice_litert::TargetKind::Npu) {
-            active_vendor = detect_active_npu_vendor(rdir);
+            active_vendor = detect_active_npu_vendor(rdir, &mtk_caps);
             if (active_vendor == voice_litert::NpuVendor::None) {
                 return h->fail(
                     VOICE_ACCEL_ERR_UNSUP,
@@ -950,15 +972,21 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
             }
         }
 
+        const char* mtk_compile_toml = voice_litert::mediatek_compile_options_toml(
+            kind,
+            active_vendor == voice_litert::NpuVendor::MediaTek,
+            mtk_caps.has_l1_cache_api);
+
         CompileContext compile_ctx;
         compile_ctx.dispatch_dir = std::move(dispatch_dir);
         compile_ctx.compiler_dir = std::move(compiler_dir);
         compile_ctx.runtime_dir = rdir;
         compile_ctx.cache_dir = cdir;
-        compile_ctx.cache_key_tag = cache_key_tag;
+        compile_ctx.cache_key_tag =
+            voice_litert::make_compile_cache_key_tag(cache_key_tag, mtk_compile_toml);
         compile_ctx.subgraph_id = sg;
+        compile_ctx.mediatek_compile_toml = mtk_compile_toml;
         compile_ctx.kind = kind;
-        compile_ctx.active_vendor = active_vendor;
         (void)voice_litert::ensure_litert_compile_cache_dir(
             compile_ctx.cache_dir,
             compile_ctx.cache_key_tag,

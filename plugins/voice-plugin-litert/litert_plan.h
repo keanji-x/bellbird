@@ -40,8 +40,26 @@ inline constexpr char kTargetNpu[] = "litert:npu";
 inline constexpr char kTargetGpu[] = "litert:gpu";
 inline constexpr char kTargetCpu[] = "litert:cpu";
 inline constexpr char kMediatekOpaqueOptionsId[] = "mediatek";
-inline constexpr char kMediatekDisableGetSupportedOpsToml[] =
-    "use_get_supported_operations = false\n";
+// MediaTek Neuron compilation options (TOML keys and integer enum values verified against
+// LiteRT 2.5.0 `litert_mediatek_options.h` and `LrtCreateMediatekOptionsFromToml`):
+//   - `use_get_supported_operations = false`: avoids NULL-deref SIGSEGV observed on
+//     Dimensity 9400 / Android 16 (LiteRT 2.5.0).
+//   - `performance_mode = 1`: `NeuronPreferFastSingleAnswer` (universal across Neuron
+//     versions; minimizes per-call APU latency for short sequential TTS subgraphs).
+//   - `optimization_hint = 3`: `LowLatency (1<<0) | DeepFusion (1<<1)` (multi-core APU
+//     parallelism + operator fusion to minimize DRAM traffic).
+//   - `l1_cache_optimizations = true`: emitted ONLY when the active Neuron adapter exports
+//     both `Neuron_getL1MemorySizeKb` and `NeuronCompilation_setL1MemorySizeKb` (LiteRT
+//     2.5.0 invokes them without a NULL check when enabled).
+inline constexpr char kMediatekCompileOptionsBaseToml[] =
+    "use_get_supported_operations = false\n"
+    "performance_mode = 1\n"
+    "optimization_hint = 3\n";
+inline constexpr char kMediatekCompileOptionsWithL1Toml[] =
+    "use_get_supported_operations = false\n"
+    "performance_mode = 1\n"
+    "optimization_hint = 3\n"
+    "l1_cache_optimizations = true\n";
 
 inline constexpr const char* kMtkNeuronAdapterCandidates[] = {
     "libneuronusdk_adapter.mtk.so",
@@ -52,6 +70,50 @@ inline constexpr const char* kMtkNeuronAdapterCandidates[] = {
     "libneuron_adapter.so",
     "libneuronusdk_adapter.so",
 };
+
+struct MtkNeuronCaps {
+    bool ready = false;
+    bool has_l1_cache_api = false;
+};
+
+// Probe MediaTek Neuron adapter candidates via injectable dlopen/dlsym/dlclose hooks.
+//   - When `probe_l1_symbols == false` (`probe_v3` fast path), stops at the first loadable
+//     adapter and leaves `has_l1_cache_api = false`.
+//   - When `probe_l1_symbols == true` (`open_v3` path), inspects EVERY loadable candidate
+//     and sets `has_l1_cache_api = true` ONLY when >= 1 adapter loaded AND EVERY loadable
+//     adapter exports BOTH `Neuron_getL1MemorySizeKb` and `NeuronCompilation_setL1MemorySizeKb`
+//     (guarding against NULL-deref in LiteRT 2.5.0's `libLiteRtCompilerPlugin_MediaTek.so`).
+template <typename OpenFn, typename SymFn, typename CloseFn>
+inline MtkNeuronCaps probe_mtk_neuron_adapter_caps(
+    bool      probe_l1_symbols,
+    OpenFn&&  open_fn,
+    SymFn&&   sym_fn,
+    CloseFn&& close_fn
+) noexcept {
+    MtkNeuronCaps caps{};
+    bool all_loaded_have_l1 = true;
+    for (const char* adapter : kMtkNeuronAdapterCandidates) {
+        void* h = open_fn(adapter);
+        if (h == nullptr) {
+            continue;
+        }
+        caps.ready = true;
+        if (probe_l1_symbols) {
+            const bool has_l1 =
+                (sym_fn(h, "Neuron_getL1MemorySizeKb") != nullptr) &&
+                (sym_fn(h, "NeuronCompilation_setL1MemorySizeKb") != nullptr);
+            if (!has_l1) {
+                all_loaded_have_l1 = false;
+            }
+        }
+        close_fn(h);
+        if (!probe_l1_symbols) {
+            return caps;
+        }
+    }
+    caps.has_l1_cache_api = probe_l1_symbols && caps.ready && all_loaded_have_l1;
+    return caps;
+}
 
 inline constexpr const char* kGoogleTensorLibCandidates[] = {
     "libedgetpu.so",
@@ -179,14 +241,17 @@ inline constexpr uint32_t auto_register_accelerators_mask(
     return 0u;
 }
 
-// Disable MediaTek `NeuronCompilation_getSupportedOperations` to avoid a
-// NULL-dereference SIGSEGV observed on Dimensity 9400 / Android 16 (LiteRT 2.5.0).
+// Select MediaTek Neuron compile-time TOML opaque options for `litert:npu`.
+// `mtk_l1_cache_supported` MUST only be true when the loaded Neuron adapter exports both
+// `Neuron_getL1MemorySizeKb` and `NeuronCompilation_setL1MemorySizeKb`.
 inline const char* mediatek_compile_options_toml(
     TargetKind kind,
-    bool       mtk_npu_ready
+    bool       mtk_npu_ready,
+    bool       mtk_l1_cache_supported
 ) noexcept {
     if (kind == TargetKind::Npu && mtk_npu_ready) {
-        return kMediatekDisableGetSupportedOpsToml;
+        return mtk_l1_cache_supported ? kMediatekCompileOptionsWithL1Toml
+                                      : kMediatekCompileOptionsBaseToml;
     }
     return nullptr;
 }
@@ -1081,8 +1146,8 @@ inline bool check_litert_version_compat(
     return true;
 }
 
-inline std::string sanitize_version_tag(const std::string& raw) {
-    if (raw.empty() || raw.size() > 48u || raw.find("..") != std::string::npos ||
+inline std::string sanitize_version_tag_bounded(const std::string& raw, size_t max_len) {
+    if (raw.empty() || raw.size() > max_len || raw.find("..") != std::string::npos ||
         raw.find('/') != std::string::npos || raw.find('\\') != std::string::npos) {
         return std::string();
     }
@@ -1095,6 +1160,10 @@ inline std::string sanitize_version_tag(const std::string& raw) {
     }
     if (out.empty() || out[0] == '.') return std::string();
     return out;
+}
+
+inline std::string sanitize_version_tag(const std::string& raw) {
+    return sanitize_version_tag_bounded(raw, 48u);
 }
 
 namespace detail {
@@ -1157,6 +1226,35 @@ inline bool resolve_app_cache_root_and_gen_from_cache_dir(
     return true;
 }
 
+inline std::string sha256_bytes_hex(const uint8_t* data, size_t len);
+
+// Fold an optional compile-options payload (e.g. MediaTek TOML) into the LiteRT compile
+// cache key tag so any change in compiler flags lands in a distinct cache directory
+// without ever reusing stale compiled artifacts. Preserves `sanitize_version_tag`'s
+// 48-char bound even for long prerelease `base_cache_key_tag` values (37..128 chars).
+inline std::string make_compile_cache_key_tag(
+    const std::string& base_cache_key_tag,
+    const char*        compile_options_toml
+) {
+    if (compile_options_toml == nullptr || compile_options_toml[0] == '\0') {
+        return sanitize_version_tag(base_cache_key_tag);
+    }
+    const std::string base = sanitize_version_tag_bounded(base_cache_key_tag, 128u);
+    if (base.empty()) {
+        return std::string();
+    }
+    const size_t toml_len = std::strlen(compile_options_toml);
+    const std::string opt_hash8 = sha256_bytes_hex(
+        reinterpret_cast<const uint8_t*>(compile_options_toml), toml_len).substr(0, 8u);
+    if (base.size() + 12u <= 48u) {
+        return base + "_opt" + opt_hash8;
+    }
+    const std::string combined = base + "\n" + std::string(compile_options_toml, toml_len);
+    const std::string combined_hash16 = sha256_bytes_hex(
+        reinterpret_cast<const uint8_t*>(combined.data()), combined.size()).substr(0, 16u);
+    return "k_" + combined_hash16 + "_opt" + opt_hash8;
+}
+
 inline std::string resolve_litert_compile_cache_dir(
     const std::string& cache_dir,
     const std::string& litert_version_tag,
@@ -1175,8 +1273,6 @@ inline std::string resolve_litert_compile_cache_dir(
             ver_tag + "_" + gen_name),
         subgraph_id);
 }
-
-inline std::string sha256_bytes_hex(const uint8_t* data, size_t len);
 
 // Resolve `<app_cache_dir>/litert_vendor_dispatch/<ver_tag>_<vendor_slug>_<rdir_hash16>`
 // (sibling to `litert_compile_cache`, never inside `accel/` or `litert_compile_cache/`) so
