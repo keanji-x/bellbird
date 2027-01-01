@@ -336,19 +336,98 @@ void test_io_neon_sparse_and_transactional_commit() {
         assert(locks == prev_locks + 1 && unlocks == locks && st.shadow.empty());
     }
 
-    // 10f. Optional paired TensorBuffer registration & UAF-safe teardown:
-    //      (1) missing optional symbol gracefully skips pre-registration;
-    //      (2) partial registration failure rolls back previously registered buffers;
-    //      (3) unregister failure defers buffer destruction strictly AFTER DestroyCompiledModel.
+    // 10f. Same-DSO optional paired TensorBuffer registration & full lifecycle teardown:
+    //      (1) missing Register only, missing Unregister only, DSO base mismatch, and happy
+    //          path for `resolve_paired_symbols_same_dso` (zero RTLD_DEFAULT fallback);
+    //      (2) partial registration failure with both inputs & outputs registered AND rollback
+    //          unregister failure -> destructor does NOT retry failed slots and strictly runs:
+    //          normal buf destroy -> destroy_compiled -> deferred buf destroy (once each) ->
+    //          destroy_model -> destroy_env;
+    //      (3) teardown unregister failure defers failed buffer strictly AFTER destroy_compiled
+    //          and BEFORE destroy_model / destroy_env.
     {
-        // (1) Missing either symbol -> graceful no-op skip, normal teardown order.
+        // (1) Same-DSO resolution boundary matrix.
         {
+            void* kDsoHandle = reinterpret_cast<void*>(0xAAAA);
+            const void* kBaseGood = reinterpret_cast<const void*>(0x100000);
+            const void* kBaseOther = reinterpret_cast<const void*>(0x200000);
+            void* kRegSym = reinterpret_cast<void*>(0x100010);
+            void* kUnregSym = reinterpret_cast<void*>(0x100020);
+            const char* kRegName = "LiteRtCompiledModelRegisterTensorBuffer";
+            const char* kUnregName = "LiteRtCompiledModelUnregisterTensorBuffer";
+
+            auto run_resolve = [&](const char* fname,
+                                   const void* fbase,
+                                   void* ret_dso,
+                                   void* ret_reg,
+                                   void* ret_unreg,
+                                   const void* reg_fbase,
+                                   const void* unreg_fbase,
+                                   int* out_opens,
+                                   int* out_closes) {
+                int opens = 0, closes = 0;
+                auto res = voice_litert::resolve_paired_symbols_same_dso(
+                    fname, fbase, kRegName, kUnregName,
+                    [&](const char*) -> void* { ++opens; return ret_dso; },
+                    [&](void* dso, const char* sym) -> void* {
+                        assert(dso == kDsoHandle);
+                        if (std::strcmp(sym, kRegName) == 0) return ret_reg;
+                        if (std::strcmp(sym, kUnregName) == 0) return ret_unreg;
+                        return nullptr;
+                    },
+                    [&](const void* sym) -> const void* {
+                        if (sym == kRegSym) return reg_fbase;
+                        if (sym == kUnregSym) return unreg_fbase;
+                        return nullptr;
+                    },
+                    [&](void* dso) { assert(dso == kDsoHandle); ++closes; });
+                if (out_opens) *out_opens = opens;
+                if (out_closes) *out_closes = closes;
+                return res;
+            };
+
+            int opens = 0, closes = 0;
+            // Happy path: both symbols from exact same DSO.
+            auto ok = run_resolve("/lib/libLiteRt.so", kBaseGood, kDsoHandle,
+                                  kRegSym, kUnregSym, kBaseGood, kBaseGood, &opens, &closes);
+            assert(ok.available() && ok.register_sym == kRegSym && ok.unregister_sym == kUnregSym);
+            assert(opens == 1 && closes == 1);
+
+            // Missing Register only -> fails closed, closes DSO, skips registration.
+            auto no_reg = run_resolve("/lib/libLiteRt.so", kBaseGood, kDsoHandle,
+                                      nullptr, kUnregSym, nullptr, kBaseGood, &opens, &closes);
+            assert(!no_reg.available() && opens == 1 && closes == 1);
+
+            // Missing Unregister only -> fails closed, closes DSO, skips registration.
+            auto no_unreg = run_resolve("/lib/libLiteRt.so", kBaseGood, kDsoHandle,
+                                        kRegSym, nullptr, kBaseGood, nullptr, &opens, &closes);
+            assert(!no_unreg.available() && opens == 1 && closes == 1);
+
+            // Register symbol DSO base mismatch -> fails closed.
+            auto bad_reg_base = run_resolve("/lib/libLiteRt.so", kBaseGood, kDsoHandle,
+                                            kRegSym, kUnregSym, kBaseOther, kBaseGood, &opens, &closes);
+            assert(!bad_reg_base.available() && opens == 1 && closes == 1);
+
+            // Unregister symbol DSO base mismatch -> fails closed.
+            auto bad_unreg_base = run_resolve("/lib/libLiteRt.so", kBaseGood, kDsoHandle,
+                                              kRegSym, kUnregSym, kBaseGood, kBaseOther, &opens, &closes);
+            assert(!bad_unreg_base.available() && opens == 1 && closes == 1);
+
+            // Missing anchor / failed dlopen -> fails closed without closing null handle.
+            auto bad_anchor = run_resolve(nullptr, kBaseGood, kDsoHandle,
+                                          kRegSym, kUnregSym, kBaseGood, kBaseGood, &opens, &closes);
+            assert(!bad_anchor.available() && opens == 0 && closes == 0);
+            auto failed_open = run_resolve("/lib/libLiteRt.so", kBaseGood, nullptr,
+                                           kRegSym, kUnregSym, kBaseGood, kBaseGood, &opens, &closes);
+            assert(!failed_open.available() && opens == 1 && closes == 0);
+
+            // Wire unavailable result into register_tensor_buffers_paired -> 0 register/unregister calls.
             std::vector<void*> in_bufs = {reinterpret_cast<void*>(0x1001), reinterpret_cast<void*>(0x1002)};
             std::vector<void*> out_bufs = {reinterpret_cast<void*>(0x2001)};
             std::vector<voice_litert::BufferRegState> in_st, out_st;
             int reg_calls = 0, unreg_calls = 0;
             assert(!voice_litert::register_tensor_buffers_paired(
-                /*has_paired_api=*/false, in_bufs, in_st, out_bufs, out_st,
+                no_unreg.available(), in_bufs, in_st, out_bufs, out_st,
                 [&](void*) { ++reg_calls; return true; },
                 [&](void*) { ++unreg_calls; return true; }));
             assert(reg_calls == 0 && unreg_calls == 0);
@@ -357,46 +436,97 @@ void test_io_neon_sparse_and_transactional_commit() {
 
             std::vector<std::string> events;
             voice_litert::teardown_compiled_and_tensor_buffers(
-                /*has_compiled=*/true, /*has_unregister_api=*/false,
+                /*has_compiled=*/true, /*has_unregister_api=*/no_unreg.available(),
                 in_bufs, in_st, out_bufs, out_st,
                 [&](void*) { events.push_back("unreg"); return true; },
                 [&](void* b) { events.push_back("destroy_buf:" + std::to_string(reinterpret_cast<uintptr_t>(b))); },
-                [&]() { events.push_back("destroy_compiled"); });
-            assert(events.size() == 4u);
-            assert(events[0] == "destroy_buf:4097");
-            assert(events[1] == "destroy_buf:4098");
-            assert(events[2] == "destroy_buf:8193");
-            assert(events[3] == "destroy_compiled");
+                [&]() { events.push_back("destroy_compiled"); },
+                [&]() { events.push_back("destroy_model"); },
+                [&]() { events.push_back("destroy_env"); });
+            const std::vector<std::string> expected_skip = {
+                "destroy_buf:4097",
+                "destroy_buf:4098",
+                "destroy_buf:8193",
+                "destroy_compiled",
+                "destroy_model",
+                "destroy_env",
+            };
+            assert(events == expected_skip);
         }
 
-        // (2) Partial registration failure rolls back already-registered buffers cleanly.
+        // (2) Partial registration failure AFTER both inputs & outputs registered, WITH rollback
+        //     unregister failures on one input (in1) and one output (out0):
+        //     - destructor MUST NOT retry unregister on already-failed rollback slots;
+        //     - full teardown order MUST be:
+        //       normal buffers -> destroy_compiled -> deferred buffers (each strictly once) ->
+        //       destroy_model -> destroy_env.
         {
-            void* b0 = reinterpret_cast<void*>(0x10);
-            void* b1 = reinterpret_cast<void*>(0x20);
-            void* b2 = reinterpret_cast<void*>(0x30);
-            std::vector<void*> in_bufs = {b0, b1};
-            std::vector<void*> out_bufs = {b2};
+            void* in0 = reinterpret_cast<void*>(0x10);
+            void* in1 = reinterpret_cast<void*>(0x20);
+            void* out0 = reinterpret_cast<void*>(0x30);
+            void* out1 = reinterpret_cast<void*>(0x40);
+            std::vector<void*> in_bufs = {in0, in1};
+            std::vector<void*> out_bufs = {out0, out1};
             std::vector<voice_litert::BufferRegState> in_st, out_st;
-            std::vector<void*> reg_log, unreg_log;
+            std::vector<void*> reg_log, rollback_unreg_log;
             assert(!voice_litert::register_tensor_buffers_paired(
                 /*has_paired_api=*/true, in_bufs, in_st, out_bufs, out_st,
                 [&](void* b) {
                     reg_log.push_back(b);
-                    return b != b2;  // fail on 3rd buffer (output 0)
+                    return b != out1;  // in0, in1, out0 succeed; out1 fails!
                 },
                 [&](void* b) {
-                    unreg_log.push_back(b);
-                    return true;
+                    rollback_unreg_log.push_back(b);
+                    // Simulate rollback unregister failure on both an input (in1) and an output (out0).
+                    return (b != in1) && (b != out0);
                 }));
-            assert((reg_log == std::vector<void*>{b0, b1, b2}));
-            assert((unreg_log == std::vector<void*>{b1, b0}));
+            assert((reg_log == std::vector<void*>{in0, in1, out0, out1}));
+            assert((rollback_unreg_log == std::vector<void*>{in1, in0, out0}));
             assert(in_st[0] == voice_litert::BufferRegState::NotRegistered);
-            assert(in_st[1] == voice_litert::BufferRegState::NotRegistered);
-            assert(out_st[0] == voice_litert::BufferRegState::NotRegistered);
+            assert(in_st[1] == voice_litert::BufferRegState::UnregisterFailedDeferDestroy);
+            assert(out_st[0] == voice_litert::BufferRegState::UnregisterFailedDeferDestroy);
+            assert(out_st[1] == voice_litert::BufferRegState::NotRegistered);
+
+            std::vector<std::string> events;
+            voice_litert::teardown_compiled_and_tensor_buffers(
+                /*has_compiled=*/true, /*has_unregister_api=*/true,
+                in_bufs, in_st, out_bufs, out_st,
+                [&](void* b) {
+                    events.push_back("unreg:" + std::to_string(reinterpret_cast<uintptr_t>(b)));
+                    return true;
+                },
+                [&](void* b) {
+                    events.push_back("destroy_buf:" + std::to_string(reinterpret_cast<uintptr_t>(b)));
+                },
+                [&]() {
+                    events.push_back("destroy_compiled");
+                },
+                [&]() {
+                    events.push_back("destroy_model");
+                },
+                [&]() {
+                    events.push_back("destroy_env");
+                });
+
+            // Exact sequence: zero unregister retries on teardown; normal buffers (in0, out1)
+            // destroyed first -> destroy_compiled -> deferred buffers (in1, out0, once each) ->
+            // destroy_model -> destroy_env.
+            const std::vector<std::string> expected_partial = {
+                "destroy_buf:16",
+                "destroy_buf:64",
+                "destroy_compiled",
+                "destroy_buf:32",
+                "destroy_buf:48",
+                "destroy_model",
+                "destroy_env",
+            };
+            assert(events == expected_partial);
+            assert(in_bufs[0] == nullptr && in_bufs[1] == nullptr &&
+                   out_bufs[0] == nullptr && out_bufs[1] == nullptr);
         }
 
-        // (3) Unregister failure during teardown MUST defer destroying the failed buffer
-        //     strictly AFTER `DestroyCompiledModel` completes (preventing UAF).
+        // (3) Unregister failure during normal teardown MUST defer destroying the failed buffer
+        //     strictly AFTER `destroy_compiled` and BEFORE `destroy_model` / `destroy_env`.
         {
             void* b0 = reinterpret_cast<void*>(0x100);
             void* b1 = reinterpret_cast<void*>(0x200);
@@ -425,10 +555,13 @@ void test_io_neon_sparse_and_transactional_commit() {
                 },
                 [&]() {
                     events.push_back("destroy_compiled");
+                },
+                [&]() {
+                    events.push_back("destroy_model");
+                },
+                [&]() {
+                    events.push_back("destroy_env");
                 });
-            // Expected exact sequence:
-            //   unreg b0 (ok), unreg b1 (fail -> defer), unreg b2 (ok),
-            //   destroy b0, destroy b2, destroy_compiled, THEN destroy b1!
             const std::vector<std::string> expected = {
                 "unreg:256",
                 "unreg:512",
@@ -437,6 +570,8 @@ void test_io_neon_sparse_and_transactional_commit() {
                 "destroy_buf:768",
                 "destroy_compiled",
                 "destroy_buf:512",
+                "destroy_model",
+                "destroy_env",
             };
             assert(events == expected);
             assert(in_bufs[0] == nullptr && in_bufs[1] == nullptr && out_bufs[0] == nullptr);

@@ -246,22 +246,43 @@ struct TensorBufferRegApi {
     }
 };
 
-// Resolve paired optional NPU tensor-buffer pre-registration symbols dynamically so older
-// or heterogeneous `libLiteRt.so` runtimes lacking either symbol still `dlopen` cleanly
-// and gracefully fall back to bind-time registration.
-TensorBufferRegApi resolve_tensor_buffer_reg_api(const std::string& lib_litert_path) noexcept {
-    void* handle = ::dlopen(lib_litert_path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
-    void* reg_sym = handle ? ::dlsym(handle, "LiteRtCompiledModelRegisterTensorBuffer")
-                           : ::dlsym(RTLD_DEFAULT, "LiteRtCompiledModelRegisterTensorBuffer");
-    void* unreg_sym = handle ? ::dlsym(handle, "LiteRtCompiledModelUnregisterTensorBuffer")
-                             : ::dlsym(RTLD_DEFAULT, "LiteRtCompiledModelUnregisterTensorBuffer");
-    if (handle != nullptr) ::dlclose(handle);
-    if (reg_sym == nullptr || unreg_sym == nullptr) {
+// Resolve paired optional NPU tensor-buffer pre-registration symbols strictly from the
+// exact `libLiteRt.so` DSO backing the strongly bound `LiteRtDestroyCompiledModel` symbol
+// (verified via `dladdr().dli_fbase`, zero `RTLD_DEFAULT` fallback). Missing either symbol
+// or any DSO mismatch gracefully skips pre-registration.
+TensorBufferRegApi resolve_tensor_buffer_reg_api() noexcept {
+    Dl_info anchor_info{};
+    if (::dladdr(reinterpret_cast<const void*>(&LiteRtDestroyCompiledModel), &anchor_info) == 0 ||
+        anchor_info.dli_fname == nullptr || anchor_info.dli_fbase == nullptr) {
+        return TensorBufferRegApi{};
+    }
+    const auto resolved = voice_litert::resolve_paired_symbols_same_dso(
+        anchor_info.dli_fname,
+        anchor_info.dli_fbase,
+        "LiteRtCompiledModelRegisterTensorBuffer",
+        "LiteRtCompiledModelUnregisterTensorBuffer",
+        [](const char* fname) noexcept -> void* {
+            return ::dlopen(fname, RTLD_NOW | RTLD_NOLOAD);
+        },
+        [](void* dso, const char* name) noexcept -> void* {
+            return ::dlsym(dso, name);
+        },
+        [](const void* sym) noexcept -> const void* {
+            Dl_info sym_info{};
+            if (sym == nullptr || ::dladdr(sym, &sym_info) == 0) {
+                return nullptr;
+            }
+            return sym_info.dli_fbase;
+        },
+        [](void* dso) noexcept {
+            (void)::dlclose(dso);
+        });
+    if (!resolved.available()) {
         return TensorBufferRegApi{};
     }
     return TensorBufferRegApi{
-        reinterpret_cast<RegisterTensorBufferFn>(reg_sym),
-        reinterpret_cast<UnregisterTensorBufferFn>(unreg_sym),
+        reinterpret_cast<RegisterTensorBufferFn>(resolved.register_sym),
+        reinterpret_cast<UnregisterTensorBufferFn>(resolved.unregister_sym),
     };
 }
 
@@ -334,8 +355,19 @@ struct LiteRtHandle {
                     LiteRtDestroyCompiledModel(compiled);
                     compiled = nullptr;
                 }
+            },
+            [&]() noexcept {
+                if (model != nullptr) {
+                    LiteRtDestroyModel(model);
+                    model = nullptr;
+                }
+            },
+            [&]() noexcept {
+                if (env != nullptr) {
+                    LiteRtDestroyEnvironment(env);
+                    env = nullptr;
+                }
             });
-        destroy_compile_state();
     }
 
     int32_t fail(int32_t code, const std::string& msg) {
@@ -1041,7 +1073,7 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
             h->out_packed_bytes[i] = packed_bytes;
         }
 
-        h->reg_api = resolve_tensor_buffer_reg_api(lib_litert_path);
+        h->reg_api = resolve_tensor_buffer_reg_api();
         (void)voice_litert::register_tensor_buffers_paired(
             h->reg_api.available(),
             h->in_buffers,

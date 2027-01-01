@@ -16,9 +16,6 @@
 #include <sys/syscall.h>
 #endif
 #include <unistd.h>
-#if defined(__aarch64__) && defined(__ARM_NEON)
-#include <arm_neon.h>
-#endif
 
 #include <algorithm>
 #include <array>
@@ -341,65 +338,27 @@ inline InputSyncOutcome sync_input_buffer(
     };
 
     size_t i = 0u;
-#if defined(__aarch64__) && defined(__ARM_NEON)
-    const uint32x4_t exp_mask = vdupq_n_u32(voice_f32::kF32ExpMask);
     for (; i + 16u <= total_elems; i += 16u) {
         const size_t off = i * sizeof(uint32_t);
-        const uint32x4_t s0 = vreinterpretq_u32_u8(vld1q_u8(src_u8 + off));
-        const uint32x4_t s1 = vreinterpretq_u32_u8(vld1q_u8(src_u8 + off + 16u));
-        const uint32x4_t s2 = vreinterpretq_u32_u8(vld1q_u8(src_u8 + off + 32u));
-        const uint32x4_t s3 = vreinterpretq_u32_u8(vld1q_u8(src_u8 + off + 48u));
-        const uint32x4_t d0 = vld1q_u32(shadow + i);
-        const uint32x4_t d1 = vld1q_u32(shadow + i + 4u);
-        const uint32x4_t d2 = vld1q_u32(shadow + i + 8u);
-        const uint32x4_t d3 = vld1q_u32(shadow + i + 12u);
-        const uint32x4_t diff = vorrq_u32(
-            vorrq_u32(veorq_u32(s0, d0), veorq_u32(s1, d1)),
-            vorrq_u32(veorq_u32(s2, d2), veorq_u32(s3, d3)));
-        if (vmaxvq_u32(diff) == 0u) {
+        const auto res = voice_f32::sync_sparse_block16_f32(
+            src_u8 + off,
+            shadow + i,
+            [&](uint8_t** out_mapped_blk) noexcept -> bool {
+                if (!ensure_locked()) return false;
+                *out_mapped_blk = mapped_u8 + off;
+                return true;
+            });
+        if (res == voice_f32::SparseBlock16Result::Unchanged) {
             continue;
         }
-        if (!voice_f32::block16_f32_finite_neon(s0, s1, s2, s3, exp_mask)) {
+        if (res == voice_f32::SparseBlock16Result::NonFinite) {
             return abort_with(InputSyncOutcome::NonFinite);
         }
-        if (!ensure_locked()) {
+        if (res == voice_f32::SparseBlock16Result::LockFailed) {
             return abort_with(InputSyncOutcome::LockError);
         }
-        vst1q_u8(mapped_u8 + off, vreinterpretq_u8_u32(s0));
-        vst1q_u8(mapped_u8 + off + 16u, vreinterpretq_u8_u32(s1));
-        vst1q_u8(mapped_u8 + off + 32u, vreinterpretq_u8_u32(s2));
-        vst1q_u8(mapped_u8 + off + 48u, vreinterpretq_u8_u32(s3));
-        vst1q_u32(shadow + i, s0);
-        vst1q_u32(shadow + i + 4u, s1);
-        vst1q_u32(shadow + i + 8u, s2);
-        vst1q_u32(shadow + i + 12u, s3);
         ++changed_chunks;
     }
-#else
-    // Match ARM64 NEON's 16-float (64-byte cache-line) diff & churn granularity on host
-    // so host unit tests exercise the exact same state machine and disable thresholds.
-    for (; i + 16u <= total_elems; i += 16u) {
-        const size_t off = i * sizeof(uint32_t);
-        uint32_t blk[16];
-        std::memcpy(blk, src_u8 + off, sizeof(blk));
-        uint32_t diff = 0u;
-        for (size_t k = 0u; k < 16u; ++k) {
-            diff |= (blk[k] ^ shadow[i + k]);
-        }
-        if (diff == 0u) {
-            continue;
-        }
-        if (!voice_f32::block16_f32_bits_finite(blk)) {
-            return abort_with(InputSyncOutcome::NonFinite);
-        }
-        if (!ensure_locked()) {
-            return abort_with(InputSyncOutcome::LockError);
-        }
-        std::memcpy(mapped_u8 + off, blk, sizeof(blk));
-        std::memcpy(shadow + i, blk, sizeof(blk));
-        ++changed_chunks;
-    }
-#endif
     bool tail_changed = false;
     for (; i < total_elems; ++i) {
         uint32_t sbits = 0u;
@@ -436,6 +395,49 @@ inline InputSyncOutcome sync_input_buffer(
         state.high_churn_streak = 0u;
     }
     return InputSyncOutcome::Ok;
+}
+
+// Same-DSO paired optional symbol validation helper: resolves BOTH optional symbols from
+// the exact DSO backing a strongly bound anchor symbol (`anchor_fname` + `anchor_fbase`),
+// verifies that each resolved symbol's `dli_fbase` equals `anchor_fbase`, and fails closed
+// (never falls back to `RTLD_DEFAULT`) on any missing symbol or DSO base mismatch.
+struct PairedOptionalSymbols {
+    void* register_sym = nullptr;
+    void* unregister_sym = nullptr;
+    bool available() const noexcept {
+        return register_sym != nullptr && unregister_sym != nullptr;
+    }
+};
+
+template <typename OpenDsoFn, typename LookupSymFn, typename SymFbaseFn, typename CloseDsoFn>
+inline PairedOptionalSymbols resolve_paired_symbols_same_dso(
+    const char*   anchor_fname,
+    const void*   anchor_fbase,
+    const char*   register_sym_name,
+    const char*   unregister_sym_name,
+    OpenDsoFn&&   open_dso_fn,
+    LookupSymFn&& lookup_sym_fn,
+    SymFbaseFn&&  sym_fbase_fn,
+    CloseDsoFn&&  close_dso_fn
+) noexcept {
+    if (anchor_fname == nullptr || anchor_fname[0] == '\0' || anchor_fbase == nullptr ||
+        register_sym_name == nullptr || unregister_sym_name == nullptr) {
+        return PairedOptionalSymbols{};
+    }
+    void* dso = open_dso_fn(anchor_fname);
+    if (dso == nullptr) {
+        return PairedOptionalSymbols{};
+    }
+    void* reg_sym = lookup_sym_fn(dso, register_sym_name);
+    void* unreg_sym = lookup_sym_fn(dso, unregister_sym_name);
+    close_dso_fn(dso);
+    if (reg_sym == nullptr || unreg_sym == nullptr) {
+        return PairedOptionalSymbols{};
+    }
+    if (sym_fbase_fn(reg_sym) != anchor_fbase || sym_fbase_fn(unreg_sym) != anchor_fbase) {
+        return PairedOptionalSymbols{};
+    }
+    return PairedOptionalSymbols{reg_sym, unreg_sym};
 }
 
 // Optional TensorBuffer pre-registration lifecycle helpers:
@@ -506,7 +508,13 @@ inline bool register_tensor_buffers_paired(
     return true;
 }
 
-template <typename BufferHandle, typename UnregisterFn, typename DestroyBufFn, typename DestroyCompiledFn>
+template <
+    typename BufferHandle,
+    typename UnregisterFn,
+    typename DestroyBufFn,
+    typename DestroyCompiledFn,
+    typename DestroyModelFn,
+    typename DestroyEnvFn>
 inline void teardown_compiled_and_tensor_buffers(
     bool                         has_compiled,
     bool                         has_unregister_api,
@@ -516,7 +524,9 @@ inline void teardown_compiled_and_tensor_buffers(
     std::vector<BufferRegState>& out_states,
     UnregisterFn&&               unregister_fn,
     DestroyBufFn&&               destroy_buf_fn,
-    DestroyCompiledFn&&          destroy_compiled_fn
+    DestroyCompiledFn&&          destroy_compiled_fn,
+    DestroyModelFn&&             destroy_model_fn,
+    DestroyEnvFn&&               destroy_env_fn
 ) noexcept {
     auto unregister_vec = [&](std::vector<BufferHandle>& bufs, std::vector<BufferRegState>& states) {
         for (size_t i = 0u; i < bufs.size(); ++i) {
@@ -553,6 +563,8 @@ inline void teardown_compiled_and_tensor_buffers(
     destroy_compiled_fn();
     destroy_matching(in_buffers, in_states, /*deferred_only=*/true);
     destroy_matching(out_buffers, out_states, /*deferred_only=*/true);
+    destroy_model_fn();
+    destroy_env_fn();
 }
 
 enum class OutputCommitOutcome {

@@ -54,6 +54,81 @@ inline bool block16_f32_bits_finite(const uint32_t (&blk)[16]) noexcept {
     return bad == 0u;
 }
 
+enum class SparseBlock16Result : uint8_t {
+    Unchanged = 0u,
+    Updated = 1u,
+    NonFinite = 2u,
+    LockFailed = 3u,
+};
+
+// Compare a 16-float (64-byte) block at `src_blk_u8` against `shadow_blk[16]`.
+//   - If bit-identical: returns `Unchanged` without invoking `ensure_locked_fn`.
+//   - If any bit differs and any float in the block is NaN/Inf: returns `NonFinite`
+//     without invoking `ensure_locked_fn`.
+//   - Otherwise invokes `ensure_locked_fn(&mapped_blk_u8)` (returning `LockFailed` on
+//     failure) and writes the 16 floats to both `mapped_blk_u8` and `shadow_blk`.
+// Encapsulates ARM64 NEON 16-wide vector ops inside `crates/voice-hal/include/`.
+template <typename EnsureLockedFn>
+inline SparseBlock16Result sync_sparse_block16_f32(
+    const uint8_t*   src_blk_u8,
+    uint32_t*        shadow_blk,
+    EnsureLockedFn&& ensure_locked_fn
+) noexcept {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const uint32x4_t exp_mask = vdupq_n_u32(kF32ExpMask);
+    const uint32x4_t s0 = vreinterpretq_u32_u8(vld1q_u8(src_blk_u8));
+    const uint32x4_t s1 = vreinterpretq_u32_u8(vld1q_u8(src_blk_u8 + 16u));
+    const uint32x4_t s2 = vreinterpretq_u32_u8(vld1q_u8(src_blk_u8 + 32u));
+    const uint32x4_t s3 = vreinterpretq_u32_u8(vld1q_u8(src_blk_u8 + 48u));
+    const uint32x4_t d0 = vld1q_u32(shadow_blk);
+    const uint32x4_t d1 = vld1q_u32(shadow_blk + 4u);
+    const uint32x4_t d2 = vld1q_u32(shadow_blk + 8u);
+    const uint32x4_t d3 = vld1q_u32(shadow_blk + 12u);
+    const uint32x4_t diff = vorrq_u32(
+        vorrq_u32(veorq_u32(s0, d0), veorq_u32(s1, d1)),
+        vorrq_u32(veorq_u32(s2, d2), veorq_u32(s3, d3)));
+    if (vmaxvq_u32(diff) == 0u) {
+        return SparseBlock16Result::Unchanged;
+    }
+    if (!block16_f32_finite_neon(s0, s1, s2, s3, exp_mask)) {
+        return SparseBlock16Result::NonFinite;
+    }
+    uint8_t* mapped_blk_u8 = nullptr;
+    if (!ensure_locked_fn(&mapped_blk_u8)) {
+        return SparseBlock16Result::LockFailed;
+    }
+    vst1q_u8(mapped_blk_u8, vreinterpretq_u8_u32(s0));
+    vst1q_u8(mapped_blk_u8 + 16u, vreinterpretq_u8_u32(s1));
+    vst1q_u8(mapped_blk_u8 + 32u, vreinterpretq_u8_u32(s2));
+    vst1q_u8(mapped_blk_u8 + 48u, vreinterpretq_u8_u32(s3));
+    vst1q_u32(shadow_blk, s0);
+    vst1q_u32(shadow_blk + 4u, s1);
+    vst1q_u32(shadow_blk + 8u, s2);
+    vst1q_u32(shadow_blk + 12u, s3);
+    return SparseBlock16Result::Updated;
+#else
+    uint32_t blk[16];
+    std::memcpy(blk, src_blk_u8, sizeof(blk));
+    uint32_t diff = 0u;
+    for (size_t k = 0u; k < 16u; ++k) {
+        diff |= (blk[k] ^ shadow_blk[k]);
+    }
+    if (diff == 0u) {
+        return SparseBlock16Result::Unchanged;
+    }
+    if (!block16_f32_bits_finite(blk)) {
+        return SparseBlock16Result::NonFinite;
+    }
+    uint8_t* mapped_blk_u8 = nullptr;
+    if (!ensure_locked_fn(&mapped_blk_u8)) {
+        return SparseBlock16Result::LockFailed;
+    }
+    std::memcpy(mapped_blk_u8, blk, sizeof(blk));
+    std::memcpy(shadow_blk, blk, sizeof(blk));
+    return SparseBlock16Result::Updated;
+#endif
+}
+
 // Byte-safe IEEE-754 finiteness check over `count` float32 elements (no alignment UB).
 inline bool all_finite_f32_bytes(const void* data, size_t count) noexcept {
     if (count == 0u) return true;
