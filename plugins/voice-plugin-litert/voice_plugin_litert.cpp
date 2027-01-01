@@ -25,6 +25,7 @@
 #include "litert/c/litert_tensor_buffer_requirements.h"
 
 #include <dlfcn.h>
+#include <link.h>
 #if defined(__ANDROID__)
 #include <malloc.h>
 #endif
@@ -119,6 +120,106 @@ bool try_dlopen_symbol(const char* so_name) {
     return false;
 }
 
+const void* lookup_sym_fbase(const void* sym) noexcept {
+    Dl_info sym_info{};
+    if (sym == nullptr || ::dladdr(sym, &sym_info) == 0) {
+        return nullptr;
+    }
+    return sym_info.dli_fbase;
+}
+
+// Determine the exact `dladdr().dli_fbase` of an open `dlopen` handle via a two-phase
+// `dl_iterate_phdr` snapshot followed by `dlopen(..., RTLD_NOLOAD) == target_handle`
+// (never calls `dlopen`/`dlclose`/`dladdr` inside the `dl_iterate_phdr` callback, avoiding
+// Bionic linker mutex deadlocks; Pass 1 matches exact `dlpi_name`, Pass 2 falls back to
+// unique basenames for Android `sphal` linker namespaces; fails closed on OOM or ambiguity).
+const void* resolve_open_dso_fbase(void* target_handle) noexcept {
+    if (target_handle == nullptr) {
+        return nullptr;
+    }
+    try {
+        struct LoadedDso {
+            std::string name;
+            const void* seg_addr = nullptr;
+        };
+        std::vector<LoadedDso> loaded;
+        const int rc = ::dl_iterate_phdr(
+            [](struct dl_phdr_info* info, size_t /*size*/, void* data) -> int {
+                auto* out = static_cast<std::vector<LoadedDso>*>(data);
+                if (info == nullptr || info->dlpi_name == nullptr || info->dlpi_name[0] == '\0' ||
+                    info->dlpi_phdr == nullptr) {
+                    return 0;
+                }
+                uintptr_t min_vaddr = 0u;
+                bool has_load = false;
+                for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
+                    if (info->dlpi_phdr[i].p_type == PT_LOAD && info->dlpi_phdr[i].p_memsz > 0) {
+                        const uintptr_t vaddr = static_cast<uintptr_t>(info->dlpi_phdr[i].p_vaddr);
+                        if (!has_load || vaddr < min_vaddr) {
+                            min_vaddr = vaddr;
+                            has_load = true;
+                        }
+                    }
+                }
+                if (!has_load) {
+                    return 0;
+                }
+                const void* seg_addr = reinterpret_cast<const void*>(
+                    static_cast<uintptr_t>(info->dlpi_addr) + min_vaddr);
+                try {
+                    out->push_back(LoadedDso{std::string(info->dlpi_name), seg_addr});
+                } catch (...) {
+                    return 1;
+                }
+                return 0;
+            },
+            &loaded);
+        if (rc != 0) {
+            return nullptr;
+        }
+        auto matches_target = [target_handle](const char* name) noexcept -> bool {
+            void* probe = ::dlopen(name, RTLD_LAZY | RTLD_NOLOAD);
+            if (probe == nullptr) {
+                return false;
+            }
+            const bool match = (probe == target_handle);
+            (void)::dlclose(probe);
+            return match;
+        };
+        // Pass 1: exact `dlpi_name` lookup (unambiguous across directories).
+        for (const auto& entry : loaded) {
+            if (matches_target(entry.name.c_str())) {
+                return lookup_sym_fbase(entry.seg_addr);
+            }
+        }
+        // Pass 2: unique basename fallback for Android `sphal` linker namespaces where
+        // full `/vendor/lib64/...` paths are rejected by `classloader-namespace` allowlists.
+        auto dso_basename = [](const std::string& path) noexcept -> const char* {
+            const size_t slash = path.find_last_of('/');
+            return (slash == std::string::npos) ? path.c_str() : (path.c_str() + slash + 1u);
+        };
+        for (size_t i = 0; i < loaded.size(); ++i) {
+            const char* base = dso_basename(loaded[i].name);
+            if (base[0] == '\0' || base == loaded[i].name.c_str()) {
+                continue;
+            }
+            bool unique = true;
+            for (size_t j = 0; j < loaded.size(); ++j) {
+                if (i != j && std::strcmp(base, dso_basename(loaded[j].name)) == 0) {
+                    unique = false;
+                    break;
+                }
+            }
+            if (unique && matches_target(base)) {
+                return lookup_sym_fbase(loaded[i].seg_addr);
+            }
+        }
+    } catch (...) {
+        return nullptr;
+    }
+    return nullptr;
+}
+
 voice_litert::MtkNeuronCaps probe_mtk_npu_caps(
     const std::string& runtime_dir,
     bool               probe_l1_symbols
@@ -137,8 +238,14 @@ voice_litert::MtkNeuronCaps probe_mtk_npu_caps(
         [flags](const char* adapter) noexcept -> void* {
             return ::dlopen(adapter, flags);
         },
+        [](void* h) noexcept -> const void* {
+            return resolve_open_dso_fbase(h);
+        },
         [](void* h, const char* sym) noexcept -> void* {
             return ::dlsym(h, sym);
+        },
+        [](const void* sym) noexcept -> const void* {
+            return lookup_sym_fbase(sym);
         },
         [](void* h) noexcept {
             (void)::dlclose(h);
@@ -291,11 +398,7 @@ TensorBufferRegApi resolve_tensor_buffer_reg_api() noexcept {
             return ::dlsym(dso, name);
         },
         [](const void* sym) noexcept -> const void* {
-            Dl_info sym_info{};
-            if (sym == nullptr || ::dladdr(sym, &sym_info) == 0) {
-                return nullptr;
-            }
-            return sym_info.dli_fbase;
+            return lookup_sym_fbase(sym);
         },
         [](void* dso) noexcept {
             (void)::dlclose(dso);

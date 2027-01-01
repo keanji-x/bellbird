@@ -71,24 +71,99 @@ inline constexpr const char* kMtkNeuronAdapterCandidates[] = {
     "libneuronusdk_adapter.so",
 };
 
+// Same-DSO paired optional symbol validation helpers:
+//   - `resolve_paired_symbols_on_open_dso`: looks up two symbols on an already-open DSO
+//     handle and verifies via `sym_fbase_fn` that BOTH resolve inside `expected_fbase`
+//     (rejecting missing symbols, `dladdr` failures, or symbols from `DT_NEEDED` deps).
+//   - `resolve_paired_symbols_same_dso`: opens the DSO backing a strongly bound anchor
+//     symbol (`anchor_fname` + `anchor_fbase`), delegates to `resolve_paired_symbols_on_open_dso`,
+//     and closes the DSO handle (zero `RTLD_DEFAULT` fallback).
+struct PairedOptionalSymbols {
+    void* register_sym = nullptr;
+    void* unregister_sym = nullptr;
+    bool available() const noexcept {
+        return register_sym != nullptr && unregister_sym != nullptr;
+    }
+};
+
+template <typename LookupSymFn, typename SymFbaseFn>
+inline PairedOptionalSymbols resolve_paired_symbols_on_open_dso(
+    void*         dso,
+    const void*   expected_fbase,
+    const char*   first_sym_name,
+    const char*   second_sym_name,
+    LookupSymFn&& lookup_sym_fn,
+    SymFbaseFn&&  sym_fbase_fn
+) noexcept {
+    if (dso == nullptr || expected_fbase == nullptr ||
+        first_sym_name == nullptr || second_sym_name == nullptr) {
+        return PairedOptionalSymbols{};
+    }
+    void* first_sym = lookup_sym_fn(dso, first_sym_name);
+    void* second_sym = lookup_sym_fn(dso, second_sym_name);
+    if (first_sym == nullptr || second_sym == nullptr) {
+        return PairedOptionalSymbols{};
+    }
+    const void* first_base = sym_fbase_fn(first_sym);
+    const void* second_base = sym_fbase_fn(second_sym);
+    if (first_base == nullptr || second_base == nullptr ||
+        first_base != expected_fbase || second_base != expected_fbase) {
+        return PairedOptionalSymbols{};
+    }
+    return PairedOptionalSymbols{first_sym, second_sym};
+}
+
+template <typename OpenDsoFn, typename LookupSymFn, typename SymFbaseFn, typename CloseDsoFn>
+inline PairedOptionalSymbols resolve_paired_symbols_same_dso(
+    const char*   anchor_fname,
+    const void*   anchor_fbase,
+    const char*   register_sym_name,
+    const char*   unregister_sym_name,
+    OpenDsoFn&&   open_dso_fn,
+    LookupSymFn&& lookup_sym_fn,
+    SymFbaseFn&&  sym_fbase_fn,
+    CloseDsoFn&&  close_dso_fn
+) noexcept {
+    if (anchor_fname == nullptr || anchor_fname[0] == '\0' || anchor_fbase == nullptr ||
+        register_sym_name == nullptr || unregister_sym_name == nullptr) {
+        return PairedOptionalSymbols{};
+    }
+    void* dso = open_dso_fn(anchor_fname);
+    if (dso == nullptr) {
+        return PairedOptionalSymbols{};
+    }
+    const PairedOptionalSymbols resolved = resolve_paired_symbols_on_open_dso(
+        dso,
+        anchor_fbase,
+        register_sym_name,
+        unregister_sym_name,
+        lookup_sym_fn,
+        sym_fbase_fn);
+    close_dso_fn(dso);
+    return resolved;
+}
+
 struct MtkNeuronCaps {
     bool ready = false;
     bool has_l1_cache_api = false;
 };
 
-// Probe MediaTek Neuron adapter candidates via injectable dlopen/dlsym/dlclose hooks.
+// Probe MediaTek Neuron adapter candidates via injectable dlopen/dlsym/dladdr/dlclose hooks.
 //   - When `probe_l1_symbols == false` (`probe_v3` fast path), stops at the first loadable
 //     adapter and leaves `has_l1_cache_api = false`.
 //   - When `probe_l1_symbols == true` (`open_v3` path), inspects EVERY loadable candidate
 //     and sets `has_l1_cache_api = true` ONLY when >= 1 adapter loaded AND EVERY loadable
 //     adapter exports BOTH `Neuron_getL1MemorySizeKb` and `NeuronCompilation_setL1MemorySizeKb`
-//     (guarding against NULL-deref in LiteRT 2.5.0's `libLiteRtCompilerPlugin_MediaTek.so`).
-template <typename OpenFn, typename SymFn, typename CloseFn>
+//     inside that candidate adapter's OWN DSO (`dli_fbase == adapter_fbase`, verified before
+//     `dlclose` via `resolve_paired_symbols_on_open_dso`).
+template <typename OpenFn, typename HandleFbaseFn, typename SymFn, typename SymFbaseFn, typename CloseFn>
 inline MtkNeuronCaps probe_mtk_neuron_adapter_caps(
-    bool      probe_l1_symbols,
-    OpenFn&&  open_fn,
-    SymFn&&   sym_fn,
-    CloseFn&& close_fn
+    bool            probe_l1_symbols,
+    OpenFn&&        open_fn,
+    HandleFbaseFn&& handle_fbase_fn,
+    SymFn&&         sym_fn,
+    SymFbaseFn&&    sym_fbase_fn,
+    CloseFn&&       close_fn
 ) noexcept {
     MtkNeuronCaps caps{};
     bool all_loaded_have_l1 = true;
@@ -99,10 +174,15 @@ inline MtkNeuronCaps probe_mtk_neuron_adapter_caps(
         }
         caps.ready = true;
         if (probe_l1_symbols) {
-            const bool has_l1 =
-                (sym_fn(h, "Neuron_getL1MemorySizeKb") != nullptr) &&
-                (sym_fn(h, "NeuronCompilation_setL1MemorySizeKb") != nullptr);
-            if (!has_l1) {
+            const void* adapter_fbase = handle_fbase_fn(h);
+            const PairedOptionalSymbols syms = resolve_paired_symbols_on_open_dso(
+                h,
+                adapter_fbase,
+                "Neuron_getL1MemorySizeKb",
+                "NeuronCompilation_setL1MemorySizeKb",
+                sym_fn,
+                sym_fbase_fn);
+            if (!syms.available()) {
                 all_loaded_have_l1 = false;
             }
         }
@@ -460,49 +540,6 @@ inline InputSyncOutcome sync_input_buffer(
         state.high_churn_streak = 0u;
     }
     return InputSyncOutcome::Ok;
-}
-
-// Same-DSO paired optional symbol validation helper: resolves BOTH optional symbols from
-// the exact DSO backing a strongly bound anchor symbol (`anchor_fname` + `anchor_fbase`),
-// verifies that each resolved symbol's `dli_fbase` equals `anchor_fbase`, and fails closed
-// (never falls back to `RTLD_DEFAULT`) on any missing symbol or DSO base mismatch.
-struct PairedOptionalSymbols {
-    void* register_sym = nullptr;
-    void* unregister_sym = nullptr;
-    bool available() const noexcept {
-        return register_sym != nullptr && unregister_sym != nullptr;
-    }
-};
-
-template <typename OpenDsoFn, typename LookupSymFn, typename SymFbaseFn, typename CloseDsoFn>
-inline PairedOptionalSymbols resolve_paired_symbols_same_dso(
-    const char*   anchor_fname,
-    const void*   anchor_fbase,
-    const char*   register_sym_name,
-    const char*   unregister_sym_name,
-    OpenDsoFn&&   open_dso_fn,
-    LookupSymFn&& lookup_sym_fn,
-    SymFbaseFn&&  sym_fbase_fn,
-    CloseDsoFn&&  close_dso_fn
-) noexcept {
-    if (anchor_fname == nullptr || anchor_fname[0] == '\0' || anchor_fbase == nullptr ||
-        register_sym_name == nullptr || unregister_sym_name == nullptr) {
-        return PairedOptionalSymbols{};
-    }
-    void* dso = open_dso_fn(anchor_fname);
-    if (dso == nullptr) {
-        return PairedOptionalSymbols{};
-    }
-    void* reg_sym = lookup_sym_fn(dso, register_sym_name);
-    void* unreg_sym = lookup_sym_fn(dso, unregister_sym_name);
-    close_dso_fn(dso);
-    if (reg_sym == nullptr || unreg_sym == nullptr) {
-        return PairedOptionalSymbols{};
-    }
-    if (sym_fbase_fn(reg_sym) != anchor_fbase || sym_fbase_fn(unreg_sym) != anchor_fbase) {
-        return PairedOptionalSymbols{};
-    }
-    return PairedOptionalSymbols{reg_sym, unreg_sym};
 }
 
 // Optional TensorBuffer pre-registration lifecycle helpers:

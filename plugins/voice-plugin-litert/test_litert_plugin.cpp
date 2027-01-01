@@ -1055,11 +1055,33 @@ int main() {
             assert(!voice_litert::resolve_litert_compile_cache_dir(gen_dir, k, "ming.dit").empty());
         }
 
-        // 6c. Multi-adapter MediaTek Neuron L1 capability aggregation matrix.
+        // 6c. Multi-adapter MediaTek Neuron L1 capability aggregation & same-DSO ownership matrix.
         struct FakeAdapter {
-            bool present = false;
-            bool has_get_l1 = false;
-            bool has_set_l1 = false;
+            bool        present = false;
+            bool        has_get_l1 = false;
+            bool        has_set_l1 = false;
+            const void* adapter_fbase = nullptr;
+            const void* get_l1_fbase = nullptr;
+            const void* set_l1_fbase = nullptr;
+        };
+        const void* kDepFbase = reinterpret_cast<const void*>(0x900000);
+        auto make_adapter = [](bool present,
+                               bool has_get,
+                               bool has_set,
+                               uintptr_t own_base_id,
+                               const void* override_adapter_fbase = reinterpret_cast<const void*>(1u),
+                               const void* override_get_fbase = reinterpret_cast<const void*>(1u),
+                               const void* override_set_fbase = reinterpret_cast<const void*>(1u)) {
+            const void* own = reinterpret_cast<const void*>(0x100000u + own_base_id * 0x1000u);
+            const void* sentinel = reinterpret_cast<const void*>(1u);
+            FakeAdapter fa{};
+            fa.present = present;
+            fa.has_get_l1 = has_get;
+            fa.has_set_l1 = has_set;
+            fa.adapter_fbase = (override_adapter_fbase == sentinel) ? own : override_adapter_fbase;
+            fa.get_l1_fbase = (override_get_fbase == sentinel) ? own : override_get_fbase;
+            fa.set_l1_fbase = (override_set_fbase == sentinel) ? own : override_set_fbase;
+            return fa;
         };
         auto run_probe = [](bool probe_l1,
                             const std::vector<FakeAdapter>& table,
@@ -1071,6 +1093,7 @@ int main() {
                 sizeof(voice_litert::kMtkNeuronAdapterCandidates[0]);
             assert(table.size() == kN);
             int opens = 0, closes = 0, syms = 0;
+            // Encode (idx, is_set_sym) into synthetic non-null symbol addresses for sym_fbase_fn.
             auto caps = voice_litert::probe_mtk_neuron_adapter_caps(
                 probe_l1,
                 [&](const char* name) -> void* {
@@ -1083,16 +1106,33 @@ int main() {
                     }
                     return nullptr;
                 },
+                [&](void* h) -> const void* {
+                    assert(opens == closes + 1);
+                    const size_t idx = static_cast<size_t>(reinterpret_cast<uintptr_t>(h)) - 1u;
+                    return table[idx].adapter_fbase;
+                },
                 [&](void* h, const char* sym) -> void* {
+                    assert(opens == closes + 1);
                     ++syms;
                     const size_t idx = static_cast<size_t>(reinterpret_cast<uintptr_t>(h)) - 1u;
                     if (std::strcmp(sym, "Neuron_getL1MemorySizeKb") == 0) {
-                        return table[idx].has_get_l1 ? h : nullptr;
+                        return table[idx].has_get_l1
+                            ? reinterpret_cast<void*>(static_cast<uintptr_t>(0x100u + idx * 2u))
+                            : nullptr;
                     }
                     if (std::strcmp(sym, "NeuronCompilation_setL1MemorySizeKb") == 0) {
-                        return table[idx].has_set_l1 ? h : nullptr;
+                        return table[idx].has_set_l1
+                            ? reinterpret_cast<void*>(static_cast<uintptr_t>(0x100u + idx * 2u + 1u))
+                            : nullptr;
                     }
                     return nullptr;
+                },
+                [&](const void* sym) -> const void* {
+                    assert(opens == closes + 1);
+                    const uintptr_t raw = reinterpret_cast<uintptr_t>(sym) - 0x100u;
+                    const size_t idx = static_cast<size_t>(raw / 2u);
+                    const bool is_set = (raw % 2u) != 0u;
+                    return is_set ? table[idx].set_l1_fbase : table[idx].get_l1_fbase;
                 },
                 [&](void*) { ++closes; });
             if (out_opens) *out_opens = opens;
@@ -1115,52 +1155,99 @@ int main() {
         // Single adapter missing Neuron_getL1MemorySizeKb only -> ready=true, has_l1=false.
         {
             std::vector<FakeAdapter> tbl(kCandN);
-            tbl[0] = {true, false, true};
+            tbl[0] = make_adapter(true, false, true, 0u);
             auto c = run_probe(true, tbl, &opens, &closes, &syms);
             assert(c.ready && !c.has_l1_cache_api && opens == 1 && closes == 1);
         }
         // Single adapter missing NeuronCompilation_setL1MemorySizeKb only -> ready=true, has_l1=false.
         {
             std::vector<FakeAdapter> tbl(kCandN);
-            tbl[0] = {true, true, false};
+            tbl[0] = make_adapter(true, true, false, 0u);
             auto c = run_probe(true, tbl, &opens, &closes, &syms);
             assert(c.ready && !c.has_l1_cache_api && opens == 1 && closes == 1);
         }
-        // Single adapter exporting BOTH symbols -> ready=true, has_l1=true.
+        // Single adapter exporting BOTH symbols in its own DSO -> ready=true, has_l1=true.
         {
             std::vector<FakeAdapter> tbl(kCandN);
-            tbl[2] = {true, true, true};
+            tbl[2] = make_adapter(true, true, true, 2u);
             auto c = run_probe(true, tbl, &opens, &closes, &syms);
             assert(c.ready && c.has_l1_cache_api && opens == 1 && closes == 1);
+        }
+        // Negative (same-DSO): get_l1 in adapter DSO, set_l1 resolved from DT_NEEDED dep -> fail closed.
+        {
+            std::vector<FakeAdapter> tbl(kCandN);
+            tbl[0] = make_adapter(true, true, true, 0u,
+                                  reinterpret_cast<const void*>(1u),
+                                  reinterpret_cast<const void*>(1u),
+                                  kDepFbase);
+            auto c = run_probe(true, tbl, &opens, &closes, &syms);
+            assert(c.ready && !c.has_l1_cache_api && opens == 1 && closes == 1);
+        }
+        // Negative (same-DSO): set_l1 in adapter DSO, get_l1 resolved from DT_NEEDED dep -> fail closed.
+        {
+            std::vector<FakeAdapter> tbl(kCandN);
+            tbl[0] = make_adapter(true, true, true, 0u,
+                                  reinterpret_cast<const void*>(1u),
+                                  kDepFbase,
+                                  reinterpret_cast<const void*>(1u));
+            auto c = run_probe(true, tbl, &opens, &closes, &syms);
+            assert(c.ready && !c.has_l1_cache_api && opens == 1 && closes == 1);
+        }
+        // Negative (dependency-only): BOTH symbols share same DSO, but it is a DT_NEEDED dep != adapter -> fail closed.
+        {
+            std::vector<FakeAdapter> tbl(kCandN);
+            tbl[0] = make_adapter(true, true, true, 0u,
+                                  reinterpret_cast<const void*>(1u),
+                                  kDepFbase,
+                                  kDepFbase);
+            auto c = run_probe(true, tbl, &opens, &closes, &syms);
+            assert(c.ready && !c.has_l1_cache_api && opens == 1 && closes == 1);
+        }
+        // Negative (dladdr/base lookup failure): adapter_fbase is nullptr -> fail closed.
+        {
+            std::vector<FakeAdapter> tbl(kCandN);
+            tbl[0] = make_adapter(true, true, true, 0u, nullptr);
+            auto c = run_probe(true, tbl, &opens, &closes, &syms);
+            assert(c.ready && !c.has_l1_cache_api && opens == 1 && closes == 1);
+        }
+        // Negative (dladdr failure on symbol): sym_fbase_fn returns nullptr -> fail closed.
+        {
+            std::vector<FakeAdapter> tbl(kCandN);
+            tbl[0] = make_adapter(true, true, true, 0u,
+                                  reinterpret_cast<const void*>(1u),
+                                  nullptr,
+                                  reinterpret_cast<const void*>(1u));
+            auto c = run_probe(true, tbl, &opens, &closes, &syms);
+            assert(c.ready && !c.has_l1_cache_api && opens == 1 && closes == 1);
         }
         // Mixed capabilities across multiple adapters (both candidate orders) -> conservative has_l1=false.
         {
             std::vector<FakeAdapter> tbl(kCandN);
-            tbl[0] = {true, true, true};
-            tbl[5] = {true, false, false};
+            tbl[0] = make_adapter(true, true, true, 0u);
+            tbl[5] = make_adapter(true, false, false, 5u);
             auto c = run_probe(true, tbl, &opens, &closes, &syms);
             assert(c.ready && !c.has_l1_cache_api && opens == 2 && closes == 2);
         }
         {
             std::vector<FakeAdapter> tbl(kCandN);
-            tbl[0] = {true, true, false};
-            tbl[5] = {true, true, true};
+            tbl[0] = make_adapter(true, true, false, 0u);
+            tbl[5] = make_adapter(true, true, true, 5u);
             auto c = run_probe(true, tbl, &opens, &closes, &syms);
             assert(c.ready && !c.has_l1_cache_api && opens == 2 && closes == 2);
         }
-        // Multiple adapters ALL exporting both symbols -> ready=true, has_l1=true.
+        // Multiple adapters ALL exporting both symbols in their own DSO -> ready=true, has_l1=true.
         {
             std::vector<FakeAdapter> tbl(kCandN);
-            tbl[0] = {true, true, true};
-            tbl[1] = {true, true, true};
+            tbl[0] = make_adapter(true, true, true, 0u);
+            tbl[1] = make_adapter(true, true, true, 1u);
             auto c = run_probe(true, tbl, &opens, &closes, &syms);
             assert(c.ready && c.has_l1_cache_api && opens == 2 && closes == 2);
         }
         // Fast probe_v3 path (`probe_l1=false`) stops on first loadable adapter with 0 dlsym calls.
         {
             std::vector<FakeAdapter> tbl(kCandN);
-            tbl[0] = {true, true, true};
-            tbl[1] = {true, true, true};
+            tbl[0] = make_adapter(true, true, true, 0u);
+            tbl[1] = make_adapter(true, true, true, 1u);
             auto c = run_probe(false, tbl, &opens, &closes, &syms);
             assert(c.ready && !c.has_l1_cache_api && opens == 1 && closes == 1 && syms == 0);
         }
