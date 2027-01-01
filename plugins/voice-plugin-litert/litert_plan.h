@@ -15,6 +15,9 @@
 #include <sys/syscall.h>
 #endif
 #include <unistd.h>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -202,12 +205,400 @@ inline bool is_safe_subgraph_id(const std::string& id) {
     return true;
 }
 
-inline bool all_finite_f32(const float* data, size_t count) {
-    if (count > 0 && data == nullptr) return false;
-    for (size_t i = 0; i < count; ++i) {
-        if (!std::isfinite(data[i])) return false;
+inline bool all_finite_f32_bytes(const void* data, size_t count) noexcept {
+    if (count == 0u) return true;
+    if (data == nullptr) return false;
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    size_t i = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
+    uint32x4_t acc = vdupq_n_u32(0u);
+    for (; i + 16u <= count; i += 16u) {
+        const size_t off = i * sizeof(uint32_t);
+        const uint32x4_t r0 = vreinterpretq_u32_u8(vld1q_u8(bytes + off));
+        const uint32x4_t r1 = vreinterpretq_u32_u8(vld1q_u8(bytes + off + 16u));
+        const uint32x4_t r2 = vreinterpretq_u32_u8(vld1q_u8(bytes + off + 32u));
+        const uint32x4_t r3 = vreinterpretq_u32_u8(vld1q_u8(bytes + off + 48u));
+        const uint32x4_t v0 = vceqq_u32(vandq_u32(r0, exp_mask), exp_mask);
+        const uint32x4_t v1 = vceqq_u32(vandq_u32(r1, exp_mask), exp_mask);
+        const uint32x4_t v2 = vceqq_u32(vandq_u32(r2, exp_mask), exp_mask);
+        const uint32x4_t v3 = vceqq_u32(vandq_u32(r3, exp_mask), exp_mask);
+        acc = vorrq_u32(acc, vorrq_u32(vorrq_u32(v0, v1), vorrq_u32(v2, v3)));
     }
-    return true;
+    if (vmaxvq_u32(acc) != 0u) return false;
+#endif
+    uint32_t bad = 0u;
+    for (; i < count; ++i) {
+        uint32_t bits = 0u;
+        std::memcpy(&bits, bytes + i * sizeof(uint32_t), sizeof(bits));
+        bad |= ((bits & 0x7F800000u) == 0x7F800000u) ? 1u : 0u;
+    }
+    return bad == 0u;
+}
+
+inline bool all_finite_f32(const float* data, size_t count) noexcept {
+    return all_finite_f32_bytes(data, count);
+}
+
+// Single-pass copy + IEEE-754 finiteness check (for plugin-owned input buffers).
+// Returns false iff any float is NaN/Inf (or a required pointer is NULL).
+inline bool copy_and_check_finite_f32(void* dst, const float* src, size_t count) noexcept {
+    if (count == 0u) return true;
+    if (dst == nullptr || src == nullptr) return false;
+    auto* dst_u8 = static_cast<uint8_t*>(dst);
+    const auto* src_u8 = reinterpret_cast<const uint8_t*>(src);
+    size_t i = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
+    uint32x4_t acc = vdupq_n_u32(0u);
+    for (; i + 16u <= count; i += 16u) {
+        const size_t off = i * sizeof(uint32_t);
+        const uint32x4_t r0 = vreinterpretq_u32_u8(vld1q_u8(src_u8 + off));
+        const uint32x4_t r1 = vreinterpretq_u32_u8(vld1q_u8(src_u8 + off + 16u));
+        const uint32x4_t r2 = vreinterpretq_u32_u8(vld1q_u8(src_u8 + off + 32u));
+        const uint32x4_t r3 = vreinterpretq_u32_u8(vld1q_u8(src_u8 + off + 48u));
+        const uint32x4_t v0 = vceqq_u32(vandq_u32(r0, exp_mask), exp_mask);
+        const uint32x4_t v1 = vceqq_u32(vandq_u32(r1, exp_mask), exp_mask);
+        const uint32x4_t v2 = vceqq_u32(vandq_u32(r2, exp_mask), exp_mask);
+        const uint32x4_t v3 = vceqq_u32(vandq_u32(r3, exp_mask), exp_mask);
+        acc = vorrq_u32(acc, vorrq_u32(vorrq_u32(v0, v1), vorrq_u32(v2, v3)));
+        vst1q_u8(dst_u8 + off, vreinterpretq_u8_u32(r0));
+        vst1q_u8(dst_u8 + off + 16u, vreinterpretq_u8_u32(r1));
+        vst1q_u8(dst_u8 + off + 32u, vreinterpretq_u8_u32(r2));
+        vst1q_u8(dst_u8 + off + 48u, vreinterpretq_u8_u32(r3));
+    }
+    if (vmaxvq_u32(acc) != 0u) return false;
+#endif
+    uint32_t bad = 0u;
+    for (; i < count; ++i) {
+        uint32_t bits = 0u;
+        const size_t off = i * sizeof(uint32_t);
+        std::memcpy(&bits, src_u8 + off, sizeof(bits));
+        bad |= ((bits & 0x7F800000u) == 0x7F800000u) ? 1u : 0u;
+        std::memcpy(dst_u8 + off, &bits, sizeof(bits));
+    }
+    return bad == 0u;
+}
+
+// Auto-adaptive sparse differential input sync for large, persistent, unstrided input
+// buffers (e.g. autoregressive KV caches where >99% of bytes are unchanged across steps).
+// Restricted to HostMemory and AHWB (whose LiteRT 2.5.0 `AhwbBuffer::Lock(Write)` caches
+// the persistent mapping and preserves unmodified bytes across runs).
+inline constexpr size_t kSparseInputMinBytes = 64u * 1024u;
+inline constexpr uint8_t kSparseInputHighChurnLimit = 2u;
+
+inline bool is_sparse_input_buffer_eligible(
+    size_t   total_bytes,
+    size_t   packed_bytes,
+    size_t   hw_bytes,
+    int      num_strides,
+    uint32_t buf_type,
+    uint32_t host_mem_type,
+    uint32_t ahwb_type
+) noexcept {
+    if (total_bytes < kSparseInputMinBytes) return false;
+    if (num_strides != 0) return false;
+    if (packed_bytes < total_bytes || hw_bytes != packed_bytes) return false;
+    return buf_type == host_mem_type || buf_type == ahwb_type;
+}
+
+struct SparseInputState {
+    bool eligible = false;
+    bool disabled = false;
+    bool valid = false;
+    uint8_t high_churn_streak = 0u;
+    // Raw IEEE-754 float32 bit patterns of the last successfully committed input buffer.
+    // Invariant: whenever `valid == true`, every element in `shadow` is finite and
+    // bit-identical to the underlying device input tensor buffer.
+    std::vector<uint32_t> shadow;
+
+    void invalidate() noexcept {
+        valid = false;
+    }
+
+    void disable() noexcept {
+        valid = false;
+        disabled = true;
+        high_churn_streak = 0u;
+        std::vector<uint32_t>().swap(shadow);
+    }
+};
+
+enum class InputSyncOutcome {
+    Ok,
+    NonFinite,
+    InvalidArg,
+    LockError,
+    UnlockError,
+};
+
+// Synchronize one float32 input tensor into a lockable device buffer:
+//   - Direct single-pass NEON copy+check for small, strided, partial-batch, or high-churn slots.
+//   - Sparse NEON XOR-diff against `state.shadow` for persistent large unstrided slots:
+//       * skips Lock/Unlock completely when 0 bytes changed;
+//       * validates and writes only differing 64-byte blocks (minimizing dirty DMA-BUF cache lines);
+//       * permanently frees `shadow` after `kSparseInputHighChurnLimit` consecutive >50% churn steps;
+//       * invalidates `state` on any non-finite input or lock/unlock failure so the next call reseeds.
+template <typename LockFn, typename UnlockFn>
+inline InputSyncOutcome sync_input_buffer(
+    SparseInputState& state,
+    const float*      src,
+    size_t            copy_elems,
+    size_t            total_elems,
+    LockFn&&          lock_fn,
+    UnlockFn&&        unlock_fn
+) {
+    if (copy_elems > total_elems || (copy_elems > 0u && src == nullptr)) {
+        state.invalidate();
+        return InputSyncOutcome::InvalidArg;
+    }
+
+    const bool use_sparse =
+        state.eligible && !state.disabled && copy_elems == total_elems && total_elems > 0u;
+
+    // Path A: direct 1-pass fused copy + check (small, strided, partial-batch, disabled, or cold seed).
+    if (!use_sparse || !state.valid || state.shadow.size() != total_elems) {
+        state.invalidate();
+        void* mapped = nullptr;
+        if (!lock_fn(&mapped) || mapped == nullptr) {
+            return InputSyncOutcome::LockError;
+        }
+        const bool finite = copy_and_check_finite_f32(mapped, src, copy_elems);
+        if (finite && copy_elems < total_elems) {
+            const size_t copy_bytes = copy_elems * sizeof(float);
+            const size_t total_bytes = total_elems * sizeof(float);
+            std::memset(static_cast<uint8_t*>(mapped) + copy_bytes, 0, total_bytes - copy_bytes);
+        }
+        const bool unlocked = unlock_fn();
+        if (!unlocked) {
+            return InputSyncOutcome::UnlockError;
+        }
+        if (!finite) {
+            return InputSyncOutcome::NonFinite;
+        }
+        if (use_sparse) {
+            state.shadow.resize(total_elems);
+            std::memcpy(state.shadow.data(), src, total_elems * sizeof(uint32_t));
+            state.valid = true;
+            state.high_churn_streak = 0u;
+        }
+        return InputSyncOutcome::Ok;
+    }
+
+    // Path B: hot sparse differential update (state.valid == true && shadow.size() == total_elems).
+    const auto* src_u8 = reinterpret_cast<const uint8_t*>(src);
+    uint32_t* shadow = state.shadow.data();
+    void* mapped = nullptr;
+    uint8_t* mapped_u8 = nullptr;
+    bool locked = false;
+    size_t changed_elems = 0u;
+
+    auto ensure_locked = [&]() -> bool {
+        if (locked) return true;
+        if (!lock_fn(&mapped) || mapped == nullptr) {
+            return false;
+        }
+        mapped_u8 = static_cast<uint8_t*>(mapped);
+        locked = true;
+        return true;
+    };
+
+    auto abort_with = [&](InputSyncOutcome reason) -> InputSyncOutcome {
+        state.invalidate();
+        if (locked && !unlock_fn()) {
+            return InputSyncOutcome::UnlockError;
+        }
+        return reason;
+    };
+
+    size_t i = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
+    for (; i + 16u <= total_elems; i += 16u) {
+        const size_t off = i * sizeof(uint32_t);
+        const uint32x4_t s0 = vreinterpretq_u32_u8(vld1q_u8(src_u8 + off));
+        const uint32x4_t s1 = vreinterpretq_u32_u8(vld1q_u8(src_u8 + off + 16u));
+        const uint32x4_t s2 = vreinterpretq_u32_u8(vld1q_u8(src_u8 + off + 32u));
+        const uint32x4_t s3 = vreinterpretq_u32_u8(vld1q_u8(src_u8 + off + 48u));
+        const uint32x4_t d0 = vld1q_u32(shadow + i);
+        const uint32x4_t d1 = vld1q_u32(shadow + i + 4u);
+        const uint32x4_t d2 = vld1q_u32(shadow + i + 8u);
+        const uint32x4_t d3 = vld1q_u32(shadow + i + 12u);
+        const uint32x4_t diff = vorrq_u32(
+            vorrq_u32(veorq_u32(s0, d0), veorq_u32(s1, d1)),
+            vorrq_u32(veorq_u32(s2, d2), veorq_u32(s3, d3)));
+        if (vmaxvq_u32(diff) == 0u) {
+            continue;
+        }
+        const uint32x4_t v0 = vceqq_u32(vandq_u32(s0, exp_mask), exp_mask);
+        const uint32x4_t v1 = vceqq_u32(vandq_u32(s1, exp_mask), exp_mask);
+        const uint32x4_t v2 = vceqq_u32(vandq_u32(s2, exp_mask), exp_mask);
+        const uint32x4_t v3 = vceqq_u32(vandq_u32(s3, exp_mask), exp_mask);
+        if (vmaxvq_u32(vorrq_u32(vorrq_u32(v0, v1), vorrq_u32(v2, v3))) != 0u) {
+            return abort_with(InputSyncOutcome::NonFinite);
+        }
+        if (!ensure_locked()) {
+            return abort_with(InputSyncOutcome::LockError);
+        }
+        vst1q_u8(mapped_u8 + off, vreinterpretq_u8_u32(s0));
+        vst1q_u8(mapped_u8 + off + 16u, vreinterpretq_u8_u32(s1));
+        vst1q_u8(mapped_u8 + off + 32u, vreinterpretq_u8_u32(s2));
+        vst1q_u8(mapped_u8 + off + 48u, vreinterpretq_u8_u32(s3));
+        vst1q_u32(shadow + i, s0);
+        vst1q_u32(shadow + i + 4u, s1);
+        vst1q_u32(shadow + i + 8u, s2);
+        vst1q_u32(shadow + i + 12u, s3);
+        changed_elems += 16u;
+    }
+#else
+    // Match ARM64 NEON's 16-float (64-byte cache-line) diff & churn granularity on host
+    // so host unit tests exercise the exact same state machine and disable thresholds.
+    for (; i + 16u <= total_elems; i += 16u) {
+        const size_t off = i * sizeof(uint32_t);
+        uint32_t blk[16];
+        std::memcpy(blk, src_u8 + off, sizeof(blk));
+        uint32_t diff = 0u;
+        for (size_t k = 0u; k < 16u; ++k) {
+            diff |= (blk[k] ^ shadow[i + k]);
+        }
+        if (diff == 0u) {
+            continue;
+        }
+        uint32_t bad = 0u;
+        for (size_t k = 0u; k < 16u; ++k) {
+            bad |= ((blk[k] & 0x7F800000u) == 0x7F800000u) ? 1u : 0u;
+        }
+        if (bad != 0u) {
+            return abort_with(InputSyncOutcome::NonFinite);
+        }
+        if (!ensure_locked()) {
+            return abort_with(InputSyncOutcome::LockError);
+        }
+        std::memcpy(mapped_u8 + off, blk, sizeof(blk));
+        std::memcpy(shadow + i, blk, sizeof(blk));
+        changed_elems += 16u;
+    }
+#endif
+    for (; i < total_elems; ++i) {
+        uint32_t sbits = 0u;
+        const size_t off = i * sizeof(uint32_t);
+        std::memcpy(&sbits, src_u8 + off, sizeof(sbits));
+        if (sbits == shadow[i]) {
+            continue;
+        }
+        if ((sbits & 0x7F800000u) == 0x7F800000u) {
+            return abort_with(InputSyncOutcome::NonFinite);
+        }
+        if (!ensure_locked()) {
+            return abort_with(InputSyncOutcome::LockError);
+        }
+        std::memcpy(mapped_u8 + off, &sbits, sizeof(sbits));
+        shadow[i] = sbits;
+        ++changed_elems;
+    }
+
+    if (locked && !unlock_fn()) {
+        state.invalidate();
+        return InputSyncOutcome::UnlockError;
+    }
+
+    if (changed_elems > total_elems / 2u) {
+        if (++state.high_churn_streak >= kSparseInputHighChurnLimit) {
+            state.disable();
+        }
+    } else {
+        state.high_churn_streak = 0u;
+    }
+    return InputSyncOutcome::Ok;
+}
+
+enum class OutputCommitOutcome {
+    Ok,
+    SizeInsufficient,
+    LockError,
+    NullMapped,
+    NonFinite,
+    UnlockError,
+};
+
+// Zero-double-copy transactional output commit:
+//   Pass 1 (pre-commit): verify capacity, lock all outputs (Read), and validate finiteness
+//           of EVERY output BEFORE mutating any caller output buffer. Any failure here
+//           (SizeInsufficient, LockError, NullMapped, NonFinite) leaves ALL caller output
+//           buffers untouched and unlocks every buffer locked so far.
+//   Pass 2 (commit + unlock): copy directly from locked buffers into caller output buffers,
+//           then unlock every locked buffer (never leaking locks even if an earlier unlock
+//           fails). A post-commit UnlockError means caller buffers received finite outputs
+//           prior to the unlock failure; the plugin still returns VOICE_ACCEL_ERR_RUNTIME
+//           so the caller discards the failed step.
+template <typename LockFn, typename UnlockFn>
+inline OutputCommitOutcome commit_outputs_transactional(
+    size_t                n_out_slots,
+    const VoiceTensorOut* outputs,
+    const uint32_t*       out_slot_map,
+    const size_t*         out_copy_elems,
+    const size_t*         out_packed_bytes,
+    void**                out_mapped,
+    LockFn&&              lock_fn,
+    UnlockFn&&            unlock_fn,
+    size_t*               out_failed_slot
+) {
+    if (out_failed_slot != nullptr) {
+        *out_failed_slot = 0u;
+    }
+    size_t locked_count = 0u;
+    struct UnlockGuard {
+        std::remove_reference_t<UnlockFn>* fn;
+        size_t* count;
+        ~UnlockGuard() noexcept {
+            for (size_t i = 0u; i < *count; ++i) {
+                (void)(*fn)(i);
+            }
+        }
+    } guard{&unlock_fn, &locked_count};
+
+    for (size_t s = 0u; s < n_out_slots; ++s) {
+        const size_t copy_elems = out_copy_elems[s];
+        if (copy_elems > (std::numeric_limits<size_t>::max() / sizeof(float)) ||
+            out_packed_bytes[s] < copy_elems * sizeof(float)) {
+            if (out_failed_slot != nullptr) *out_failed_slot = s;
+            return OutputCommitOutcome::SizeInsufficient;
+        }
+        void* mapped = nullptr;
+        if (!lock_fn(s, &mapped)) {
+            if (out_failed_slot != nullptr) *out_failed_slot = s;
+            return OutputCommitOutcome::LockError;
+        }
+        locked_count = s + 1u;
+        if (mapped == nullptr) {
+            if (out_failed_slot != nullptr) *out_failed_slot = s;
+            return OutputCommitOutcome::NullMapped;
+        }
+        if (!all_finite_f32_bytes(mapped, copy_elems)) {
+            if (out_failed_slot != nullptr) *out_failed_slot = s;
+            return OutputCommitOutcome::NonFinite;
+        }
+        out_mapped[s] = mapped;
+    }
+
+    for (size_t s = 0u; s < n_out_slots; ++s) {
+        const size_t copy_elems = out_copy_elems[s];
+        if (copy_elems > 0u) {
+            auto& dst = outputs[out_slot_map[s]];
+            std::memcpy(dst.data, out_mapped[s], copy_elems * sizeof(float));
+        }
+    }
+
+    const size_t to_unlock = locked_count;
+    locked_count = 0u;
+    bool had_unlock_err = false;
+    for (size_t s = 0u; s < to_unlock; ++s) {
+        if (!unlock_fn(s) && !had_unlock_err) {
+            had_unlock_err = true;
+            if (out_failed_slot != nullptr) *out_failed_slot = s;
+        }
+    }
+    return had_unlock_err ? OutputCommitOutcome::UnlockError : OutputCommitOutcome::Ok;
 }
 
 struct TensorDesc {

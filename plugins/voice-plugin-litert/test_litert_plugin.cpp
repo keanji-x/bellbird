@@ -75,6 +75,368 @@ voice_litert::detail::VendorReconcileOps fault_ops() {
     };
 }
 
+// 10. Vectorized/branchless finiteness, fused copy+check, sparse input sync, and
+//     transactional zero-double-copy output commit helpers (kept out of main() so
+//     ASan stack frame instrumentation remains bounded).
+void test_io_neon_sparse_and_transactional_commit() {
+    auto make_out = [](const char* name, float* buf, std::initializer_list<uint32_t> dims) {
+        VoiceTensorOut t{};
+        t.name = name;
+        t.data = buf;
+        t.rank = static_cast<uint32_t>(dims.size());
+        size_t i = 0;
+        for (uint32_t d : dims) t.dims[i++] = d;
+        return t;
+    };
+
+    // 10a. all_finite_f32_bytes & copy_and_check_finite_f32 across aligned, unaligned,
+    //      sub-16, exact-16, and >16 lengths, including -0.0f, subnormals, NaN, and +/-Inf.
+    for (size_t len : {size_t{0}, size_t{1}, size_t{3}, size_t{15}, size_t{16},
+                       size_t{17}, size_t{31}, size_t{32}, size_t{37}}) {
+        std::vector<float> src(len);
+        for (size_t i = 0; i < len; ++i) {
+            if (i % 5u == 0u) src[i] = -0.0f;
+            else if (i % 5u == 1u) src[i] = std::numeric_limits<float>::denorm_min();
+            else if (i % 5u == 2u) src[i] = -std::numeric_limits<float>::max();
+            else if (i % 5u == 3u) src[i] = std::numeric_limits<float>::max();
+            else src[i] = static_cast<float>(i) * 0.25f - 3.5f;
+        }
+        assert(voice_litert::all_finite_f32(src.data(), len));
+
+        // Unaligned (+1 byte) byte buffer read & write check (zero alignment UB).
+        std::vector<uint8_t> unaligned_dst(len * sizeof(float) + 3u, 0xAAu);
+        uint8_t* dst_ptr = unaligned_dst.data() + 1u;
+        assert(voice_litert::copy_and_check_finite_f32(dst_ptr, src.data(), len));
+        assert(voice_litert::all_finite_f32_bytes(dst_ptr, len));
+        if (len > 0u) {
+            assert(std::memcmp(dst_ptr, src.data(), len * sizeof(float)) == 0);
+        }
+        assert(unaligned_dst[0] == 0xAAu);
+        assert(unaligned_dst[len * sizeof(float) + 1u] == 0xAAu);
+
+        // Inject NaN, +Inf, -Inf at start, mid, and end positions.
+        if (len > 0u) {
+            for (size_t pos : {size_t{0}, len / 2u, len - 1u}) {
+                for (float bad : {std::numeric_limits<float>::quiet_NaN(),
+                                  std::numeric_limits<float>::infinity(),
+                                  -std::numeric_limits<float>::infinity()}) {
+                    std::vector<float> bad_src = src;
+                    bad_src[pos] = bad;
+                    assert(!voice_litert::all_finite_f32(bad_src.data(), len));
+                    std::vector<uint8_t> bad_unaligned(len * sizeof(float) + 2u, 0u);
+                    std::memcpy(bad_unaligned.data() + 1u, bad_src.data(), len * sizeof(float));
+                    assert(!voice_litert::all_finite_f32_bytes(bad_unaligned.data() + 1u, len));
+                    assert(!voice_litert::copy_and_check_finite_f32(dst_ptr, bad_src.data(), len));
+                }
+            }
+        }
+    }
+    assert(voice_litert::copy_and_check_finite_f32(nullptr, nullptr, 0u));
+    float dummy_f = 1.0f;
+    assert(!voice_litert::copy_and_check_finite_f32(nullptr, &dummy_f, 1u));
+    assert(!voice_litert::copy_and_check_finite_f32(&dummy_f, nullptr, 1u));
+
+    // 10b. Sparse input buffer eligibility predicate (HostMemory and AHWB only).
+    constexpr uint32_t kHost = 1u, kAhwb = 2u, kIon = 3u, kDma = 4u, kCl = 10u;
+    constexpr size_t kMinB = voice_litert::kSparseInputMinBytes;
+    assert(!voice_litert::is_sparse_input_buffer_eligible(kMinB - 4u, kMinB - 4u, kMinB - 4u, 0, kAhwb, kHost, kAhwb));
+    assert(voice_litert::is_sparse_input_buffer_eligible(kMinB, kMinB, kMinB, 0, kAhwb, kHost, kAhwb));
+    assert(voice_litert::is_sparse_input_buffer_eligible(kMinB, kMinB, kMinB, 0, kHost, kHost, kAhwb));
+    assert(!voice_litert::is_sparse_input_buffer_eligible(kMinB, kMinB, kMinB, 0, kIon, kHost, kAhwb));
+    assert(!voice_litert::is_sparse_input_buffer_eligible(kMinB, kMinB, kMinB, 0, kDma, kHost, kAhwb));
+    assert(!voice_litert::is_sparse_input_buffer_eligible(kMinB, kMinB, kMinB, 1, kAhwb, kHost, kAhwb));
+    assert(!voice_litert::is_sparse_input_buffer_eligible(kMinB, kMinB, kMinB + 64u, 0, kAhwb, kHost, kAhwb));
+    assert(!voice_litert::is_sparse_input_buffer_eligible(kMinB, kMinB - 4u, kMinB - 4u, 0, kAhwb, kHost, kAhwb));
+    assert(!voice_litert::is_sparse_input_buffer_eligible(kMinB, kMinB, kMinB, 0, kCl, kHost, kAhwb));
+
+    // 10c. sync_input_buffer: ineligible direct path (partial batch zero-tail & NaN guard).
+    {
+        voice_litert::SparseInputState st{};
+        st.eligible = false;
+        std::vector<float> src = {1.0f, -2.5f, 3.0f, 4.0f};
+        std::vector<float> dev(8u, 99.0f);
+        int locks = 0, unlocks = 0;
+        auto lock_ok = [&](void** p) { ++locks; *p = dev.data(); return true; };
+        auto unlock_ok = [&]() { ++unlocks; return true; };
+
+        assert(voice_litert::sync_input_buffer(st, src.data(), 4u, 8u, lock_ok, unlock_ok) ==
+               voice_litert::InputSyncOutcome::Ok);
+        assert(locks == 1 && unlocks == 1 && !st.valid && st.shadow.empty());
+        for (size_t i = 0; i < 4u; ++i) assert(dev[i] == src[i]);
+        for (size_t i = 4u; i < 8u; ++i) assert(dev[i] == 0.0f);
+
+        src[2] = std::numeric_limits<float>::quiet_NaN();
+        assert(voice_litert::sync_input_buffer(st, src.data(), 4u, 8u, lock_ok, unlock_ok) ==
+               voice_litert::InputSyncOutcome::NonFinite);
+        assert(locks == 2 && unlocks == 2);
+        // Invalid args (copy_elems > total_elems or NULL src) rejected without locking.
+        assert(voice_litert::sync_input_buffer(st, src.data(), 9u, 8u, lock_ok, unlock_ok) ==
+               voice_litert::InputSyncOutcome::InvalidArg);
+        assert(voice_litert::sync_input_buffer(st, nullptr, 1u, 8u, lock_ok, unlock_ok) ==
+               voice_litert::InputSyncOutcome::InvalidArg);
+        assert(locks == 2 && unlocks == 2);
+    }
+
+    // 10d. sync_input_buffer: sparse eligible path (non-multiple-of-16 size + Ming dec KV delta,
+    //      0-lock unchanged fast path, -0.0f toggle, single spike tolerance, NaN rollback/recovery,
+    //      partial-batch invalidation, lock/null/unlock errors, run-failure invalidation, and
+    //      unified 64-byte block churn auto-disable).
+    {
+        const size_t kElems = 16387u;  // 64 KiB + 12 B (tests both 16-wide and tail!)
+        voice_litert::SparseInputState st{};
+        st.eligible = true;
+        std::vector<float> src(kElems, 0.0f);
+        for (size_t i = 0; i < kElems; ++i) src[i] = static_cast<float>((i % 97u)) * 0.125f;
+        std::vector<float> dev(kElems, -77.0f);
+        int locks = 0, unlocks = 0;
+        bool fail_lock = false, fail_unlock = false, return_null = false;
+        auto lock_fn = [&](void** p) {
+            if (fail_lock) return false;
+            if (return_null) { *p = nullptr; return true; }
+            ++locks;
+            *p = dev.data();
+            return true;
+        };
+        auto unlock_fn = [&]() {
+            ++unlocks;
+            return !fail_unlock;
+        };
+
+        // Call 1: cold seed.
+        assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
+               voice_litert::InputSyncOutcome::Ok);
+        assert(locks == 1 && unlocks == 1 && st.valid && !st.disabled && st.shadow.size() == kElems);
+        assert(std::memcmp(dev.data(), src.data(), kElems * sizeof(float)) == 0);
+
+        // Call 2: identical input -> 0 locks, 0 unlocks!
+        assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
+               voice_litert::InputSyncOutcome::Ok);
+        assert(locks == 1 && unlocks == 1 && st.valid);
+
+        // Call 3: sparse delta (64 floats in interior + 1 tail float + -0.0f toggle).
+        for (size_t k = 0; k < 64u; ++k) src[512u + k] = 42.0f + static_cast<float>(k);
+        src[0] = -0.0f;            // +0.0f -> -0.0f bit change in first chunk
+        src[kElems - 1u] = -0.0f;  // tail bit change
+        // Plant sentinel in an untouched element of dev to verify untouched blocks are NOT overwritten.
+        const float orig_untouched = dev[4000u];
+        dev[4000u] = 12345.0f;
+        assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
+               voice_litert::InputSyncOutcome::Ok);
+        assert(locks == 2 && unlocks == 2 && st.valid && st.high_churn_streak == 0u);
+        assert(dev[4000u] == 12345.0f);  // untouched chunk was genuinely skipped!
+        dev[4000u] = orig_untouched;
+        assert(std::memcmp(dev.data(), src.data(), kElems * sizeof(float)) == 0);
+        uint32_t bits0 = 0u, bits_last = 0u;
+        std::memcpy(&bits0, &dev[0], 4u);
+        std::memcpy(&bits_last, &dev[kElems - 1u], 4u);
+        assert(bits0 == 0x80000000u && bits_last == 0x80000000u);
+
+        // Call 4: single utterance-boundary spike (>50% mutated) increments streak to 1, stays enabled.
+        for (size_t i = 0; i < (kElems * 3u) / 4u; ++i) src[i] += 1.0f;
+        assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
+               voice_litert::InputSyncOutcome::Ok);
+        assert(locks == 3 && unlocks == 3 && st.valid && !st.disabled && st.high_churn_streak == 1u);
+        assert(std::memcmp(dev.data(), src.data(), kElems * sizeof(float)) == 0);
+
+        // Call 5: sparse step resets high_churn_streak back to 0.
+        src[100u] += 0.5f;
+        assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
+               voice_litert::InputSyncOutcome::Ok);
+        assert(locks == 4 && unlocks == 4 && st.valid && !st.disabled && st.high_churn_streak == 0u);
+
+        // Call 6: NaN in a later changed chunk AFTER an earlier valid changed chunk ->
+        //         returns NonFinite, unlocks cleanly, invalidates shadow; Call 7 reseeds cleanly.
+        src[32u] = 777.0f;
+        src[kElems - 1u] = std::numeric_limits<float>::infinity();
+        assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
+               voice_litert::InputSyncOutcome::NonFinite);
+        assert(locks == 5 && unlocks == 5 && !st.valid);
+        src[kElems - 1u] = -3.25f;
+        assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
+               voice_litert::InputSyncOutcome::Ok);
+        assert(locks == 6 && unlocks == 6 && st.valid);
+        assert(std::memcmp(dev.data(), src.data(), kElems * sizeof(float)) == 0);
+
+        // Lock error, null-mapped error, unlock error, and run-failure invalidation all
+        // invalidate shadow cleanly and recover on re-seed without leaking locks.
+        src[64u] += 2.0f;
+        fail_lock = true;
+        assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
+               voice_litert::InputSyncOutcome::LockError);
+        assert(locks == 6 && unlocks == 6 && !st.valid);
+        fail_lock = false;
+        // Null-mapped on cold seed (Path A).
+        return_null = true;
+        assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
+               voice_litert::InputSyncOutcome::LockError);
+        assert(locks == 6 && unlocks == 6 && !st.valid);
+        return_null = false;
+        // Re-seed.
+        assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
+               voice_litert::InputSyncOutcome::Ok);
+        assert(locks == 7 && unlocks == 7 && st.valid);
+        // Null-mapped on hot sparse path (Path B).
+        src[80u] += 1.0f;
+        return_null = true;
+        assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
+               voice_litert::InputSyncOutcome::LockError);
+        assert(locks == 7 && unlocks == 7 && !st.valid);
+        return_null = false;
+        // Re-seed, then simulate post-run failure invalidation (`st.invalidate()`).
+        assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
+               voice_litert::InputSyncOutcome::Ok);
+        assert(locks == 8 && unlocks == 8 && st.valid);
+        st.invalidate();
+        dev[2000u] = -999.0f;  // corrupted/stale device memory must be overwritten on reseed
+        assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
+               voice_litert::InputSyncOutcome::Ok);
+        assert(locks == 9 && unlocks == 9 && st.valid);
+        assert(std::memcmp(dev.data(), src.data(), kElems * sizeof(float)) == 0);
+        // Unlock error on sparse write invalidates shadow.
+        src[128u] += 2.0f;
+        fail_unlock = true;
+        assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
+               voice_litert::InputSyncOutcome::UnlockError);
+        assert(locks == 10 && unlocks == 10 && !st.valid);
+        fail_unlock = false;
+
+        // Partial batch on an eligible slot invalidates shadow and zero-fills tail.
+        assert(voice_litert::sync_input_buffer(st, src.data(), 100u, kElems, lock_fn, unlock_fn) ==
+               voice_litert::InputSyncOutcome::Ok);
+        assert(!st.valid && dev[100u] == 0.0f && dev[kElems - 1u] == 0.0f);
+
+        // Re-seed and verify exact 50% vs >50% 64-byte block churn threshold parity between
+        // ARM64 NEON and host scalar (1 dirty float per 16-float block marks the full block).
+        assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
+               voice_litert::InputSyncOutcome::Ok);
+        assert(st.valid && !st.disabled && st.high_churn_streak == 0u);
+        // 512 blocks * 16 = 8192 <= kElems / 2 (8193) -> NOT high churn.
+        for (size_t b = 0u; b < 512u; ++b) src[b * 16u] += 0.25f;
+        assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
+               voice_litert::InputSyncOutcome::Ok);
+        assert(st.valid && !st.disabled && st.high_churn_streak == 0u);
+        // 513 blocks * 16 = 8208 > kElems / 2 (8193) via 1 float per 16-float block -> streak=1.
+        for (size_t b = 0u; b < 513u; ++b) src[b * 16u] += 0.25f;
+        assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
+               voice_litert::InputSyncOutcome::Ok);
+        assert(st.valid && !st.disabled && st.high_churn_streak == 1u);
+        // Second consecutive >50% block-churn step permanently disables sparse sync & frees shadow.
+        for (size_t b = 0u; b < 513u; ++b) src[b * 16u] += 0.25f;
+        assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
+               voice_litert::InputSyncOutcome::Ok);
+        assert(st.disabled && !st.valid && st.shadow.empty() && st.shadow.capacity() == 0u);
+        assert(std::memcmp(dev.data(), src.data(), kElems * sizeof(float)) == 0);
+        // Subsequent call stays on direct path without re-allocating shadow.
+        const int prev_locks = locks;
+        assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
+               voice_litert::InputSyncOutcome::Ok);
+        assert(locks == prev_locks + 1 && unlocks == locks && st.shadow.empty());
+    }
+
+    // 10e. commit_outputs_transactional: happy path, NaN transactionality, lock/null/size/unlock errors.
+    {
+        std::vector<float> dev0 = {1.0f, 2.0f, -3.5f, 4.25f};
+        std::vector<float> dev1 = {10.0f, -0.0f, 30.0f};
+        std::vector<float> caller0(4u, -99.0f);
+        std::vector<float> caller1(3u, -88.0f);
+        // Deliberately reorder caller descriptors (`out_slot_map = {1, 0}`).
+        VoiceTensorOut outs[2] = {
+            make_out("b", caller1.data(), {3}),
+            make_out("a", caller0.data(), {4}),
+        };
+        const uint32_t slot_map[2] = {1u, 0u};
+        const size_t copy_elems[2] = {4u, 3u};
+        size_t packed_bytes[2] = {16u, 12u};
+        void* mapped_ptrs[2] = {nullptr, nullptr};
+        void* dev_ptrs[2] = {dev0.data(), dev1.data()};
+
+        int lock_cnt[2] = {0, 0};
+        int unlock_cnt[2] = {0, 0};
+        int fail_lock_slot = -1;
+        int null_map_slot = -1;
+        int fail_unlock_slot = -1;
+        auto reset_io = [&]() {
+            lock_cnt[0] = lock_cnt[1] = 0;
+            unlock_cnt[0] = unlock_cnt[1] = 0;
+            fail_lock_slot = null_map_slot = fail_unlock_slot = -1;
+            std::fill(caller0.begin(), caller0.end(), -99.0f);
+            std::fill(caller1.begin(), caller1.end(), -88.0f);
+        };
+        auto lock_fn = [&](size_t s, void** p) {
+            if (static_cast<int>(s) == fail_lock_slot) return false;
+            ++lock_cnt[s];
+            *p = (static_cast<int>(s) == null_map_slot) ? nullptr : dev_ptrs[s];
+            return true;
+        };
+        auto unlock_fn = [&](size_t s) {
+            ++unlock_cnt[s];
+            return static_cast<int>(s) != fail_unlock_slot;
+        };
+
+        // Happy path.
+        reset_io();
+        size_t failed_slot = 99u;
+        assert(voice_litert::commit_outputs_transactional(
+                   2u, outs, slot_map, copy_elems, packed_bytes, mapped_ptrs,
+                   lock_fn, unlock_fn, &failed_slot) == voice_litert::OutputCommitOutcome::Ok);
+        assert(lock_cnt[0] == 1 && lock_cnt[1] == 1 && unlock_cnt[0] == 1 && unlock_cnt[1] == 1);
+        assert(std::memcmp(caller0.data(), dev0.data(), 16u) == 0);
+        assert(std::memcmp(caller1.data(), dev1.data(), 12u) == 0);
+
+        // Non-finite in slot 1 MUST NOT mutate caller0 OR caller1, and MUST unlock both!
+        reset_io();
+        dev1[2] = std::numeric_limits<float>::quiet_NaN();
+        assert(voice_litert::commit_outputs_transactional(
+                   2u, outs, slot_map, copy_elems, packed_bytes, mapped_ptrs,
+                   lock_fn, unlock_fn, &failed_slot) == voice_litert::OutputCommitOutcome::NonFinite);
+        assert(failed_slot == 1u);
+        assert(lock_cnt[0] == 1 && lock_cnt[1] == 1 && unlock_cnt[0] == 1 && unlock_cnt[1] == 1);
+        for (float v : caller0) assert(v == -99.0f);
+        for (float v : caller1) assert(v == -88.0f);
+        dev1[2] = 30.0f;
+
+        // LockError on slot 1 unlocks slot 0 and mutates nothing.
+        reset_io();
+        fail_lock_slot = 1;
+        assert(voice_litert::commit_outputs_transactional(
+                   2u, outs, slot_map, copy_elems, packed_bytes, mapped_ptrs,
+                   lock_fn, unlock_fn, &failed_slot) == voice_litert::OutputCommitOutcome::LockError);
+        assert(failed_slot == 1u && lock_cnt[0] == 1 && unlock_cnt[0] == 1 && lock_cnt[1] == 0 && unlock_cnt[1] == 0);
+        for (float v : caller0) assert(v == -99.0f);
+
+        // NullMapped on slot 1 unlocks BOTH slot 0 and slot 1 and mutates nothing.
+        reset_io();
+        null_map_slot = 1;
+        assert(voice_litert::commit_outputs_transactional(
+                   2u, outs, slot_map, copy_elems, packed_bytes, mapped_ptrs,
+                   lock_fn, unlock_fn, &failed_slot) == voice_litert::OutputCommitOutcome::NullMapped);
+        assert(failed_slot == 1u && lock_cnt[0] == 1 && lock_cnt[1] == 1 && unlock_cnt[0] == 1 && unlock_cnt[1] == 1);
+        for (float v : caller0) assert(v == -99.0f);
+
+        // SizeInsufficient on slot 1 unlocks slot 0 and mutates nothing.
+        reset_io();
+        packed_bytes[1] = 8u;
+        assert(voice_litert::commit_outputs_transactional(
+                   2u, outs, slot_map, copy_elems, packed_bytes, mapped_ptrs,
+                   lock_fn, unlock_fn, &failed_slot) == voice_litert::OutputCommitOutcome::SizeInsufficient);
+        assert(failed_slot == 1u && lock_cnt[0] == 1 && unlock_cnt[0] == 1 && lock_cnt[1] == 0);
+        for (float v : caller0) assert(v == -99.0f);
+        packed_bytes[1] = 12u;
+
+        // Post-commit UnlockError on slot 0: finite outputs were already committed prior
+        // to unlock, slot 1 is still unlocked (zero leaked locks), and UnlockError is returned
+        // so the caller discards the failed step.
+        reset_io();
+        fail_unlock_slot = 0;
+        assert(voice_litert::commit_outputs_transactional(
+                   2u, outs, slot_map, copy_elems, packed_bytes, mapped_ptrs,
+                   lock_fn, unlock_fn, &failed_slot) == voice_litert::OutputCommitOutcome::UnlockError);
+        assert(failed_slot == 0u && lock_cnt[0] == 1 && lock_cnt[1] == 1 && unlock_cnt[0] == 1 && unlock_cnt[1] == 1);
+        assert(std::memcmp(caller0.data(), dev0.data(), 16u) == 0);
+        assert(std::memcmp(caller1.data(), dev1.data(), 12u) == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2194,6 +2556,8 @@ int main() {
 
         std::filesystem::remove_all(guard_root);
     }
+
+    test_io_neon_sparse_and_transactional_commit();
 
     ::unlink(ext_file.c_str());
     std::filesystem::remove_all(tmp);
