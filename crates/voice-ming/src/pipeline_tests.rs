@@ -1207,6 +1207,26 @@ impl AccelBackend for TaggedMockBackend {
 /// Build a sparse 24-layer `ming_dense` `.qtts` container that passes full `WeightPackage::open`
 /// and `Backbone::load` validation while keeping zero-filled weight bodies as filesystem holes.
 fn write_sparse_ming_qtts(qtts_path: &Path, sample_rate: u32, voices: serde_json::Value) {
+    write_sparse_ming_qtts_with_config(
+        qtts_path,
+        sample_rate,
+        voices,
+        serde_json::json!({
+            "prefix": [0],
+            "suffix": [0],
+            "speaker_pad": 0
+        }),
+        &[],
+    );
+}
+
+fn write_sparse_ming_qtts_with_config(
+    qtts_path: &Path,
+    sample_rate: u32,
+    voices: serde_json::Value,
+    model_config: serde_json::Value,
+    extra_f32_tensors: &[(&str, &[f32])],
+) {
     use std::io::{Seek, SeekFrom, Write};
 
     const WIDTH: u64 = 896;
@@ -1219,11 +1239,7 @@ fn write_sparse_ming_qtts(qtts_path: &Path, sample_rate: u32, voices: serde_json
         "preset": "ming_dense",
         "sample_rate": sample_rate,
         "frame_rate_hz": 12.5,
-        "model_config": {
-            "prefix": [0],
-            "suffix": [0],
-            "speaker_pad": 0
-        },
+        "model_config": model_config,
         "voices": voices,
     });
     let meta_bytes = meta.to_string().into_bytes();
@@ -1287,6 +1303,18 @@ fn write_sparse_ming_qtts(qtts_path: &Path, sample_rate: u32, voices: serde_json
         specs.push(spec(format!("layers.{i}.gate_up"), 5, 2, FF * 2, WIDTH, (FF * 2) as usize * (WIDTH as usize + 4), Some((FF * 2) as usize)));
         specs.push(spec(format!("layers.{i}.down"), 5, 2, WIDTH, FF, WIDTH as usize * (FF as usize + 4), Some(WIDTH as usize)));
     }
+    let mut raw_writes: Vec<(usize, Vec<u8>)> = Vec::new();
+    for &(name, vals) in extra_f32_tensors {
+        specs.push(spec(
+            name.into(),
+            0,
+            1,
+            vals.len() as u64,
+            0,
+            vals.len() * 4,
+            None,
+        ));
+    }
 
     let meta_off = 128usize;
     let vocab_off = align(meta_off + meta_bytes.len());
@@ -1296,11 +1324,20 @@ fn write_sparse_ming_qtts(qtts_path: &Path, sample_rate: u32, voices: serde_json
 
     let mut tidx_buf = Vec::with_capacity(tidx_len);
     let mut scale_writes: Vec<(usize, usize)> = Vec::new();
-    for s in &specs {
+    let extra_start = specs.len() - extra_f32_tensors.len();
+    for (idx, s) in specs.iter().enumerate() {
         let off = align(payload_cur);
         payload_cur = off + s.byte_len;
         if let Some(rows) = s.q8_rows {
             scale_writes.push((off, rows));
+        }
+        if idx >= extra_start {
+            let vals = extra_f32_tensors[idx - extra_start].1;
+            let mut bytes = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            raw_writes.push((off, bytes));
         }
         tidx_buf.extend_from_slice(&(s.name.len() as u32).to_le_bytes());
         tidx_buf.extend_from_slice(s.name.as_bytes());
@@ -1355,7 +1392,109 @@ fn write_sparse_ming_qtts(qtts_path: &Path, sample_rate: u32, voices: serde_json
         file.seek(SeekFrom::Start(off as u64)).unwrap();
         file.write_all(&ones[..rows * 4]).unwrap();
     }
+    for (off, bytes) in raw_writes {
+        file.seek(SeekFrom::Start(off as u64)).unwrap();
+        file.write_all(&bytes).unwrap();
+    }
     file.flush().unwrap();
+}
+
+#[test]
+fn backbone_load_resolves_and_validates_optional_speaker_embed_tensors() {
+    let base = std::env::temp_dir().join(format!("ming-spk-embed-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let spk_vec: Vec<f32> = (0..896).map(|i| (i as f32 - 448.0) * 0.001).collect();
+    let voices = serde_json::json!([
+        { "voice_id": "v_ip", "display_name": "IP", "language_tag": "zh-CN", "preview_text": "p" },
+        { "voice_id": "v_spk", "display_name": "SPK", "language_tag": "zh-CN", "preview_text": "p" }
+    ]);
+    let cfg = serde_json::json!({
+        "seed": 1234,
+        "prompts": {
+            "v_ip": { "prefix": [1, 2], "suffix": [3], "speaker_pad": 1 },
+            "v_spk": {
+                "prefix": [1, 2],
+                "suffix": [3],
+                "speaker_pad": 1,
+                "speaker_embed": "voices.v_spk.spk_embed"
+            }
+        }
+    });
+
+    // 1. Valid multi-voice package with mixed IP + speaker_embed voice loads and injects accurately.
+    let ok_path = base.join("ok.qtts");
+    write_sparse_ming_qtts_with_config(
+        &ok_path,
+        44100,
+        voices.clone(),
+        cfg.clone(),
+        &[("voices.v_spk.spk_embed", &spk_vec)],
+    );
+    let pkg = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+        ok_path.to_str().unwrap().into(),
+    ))
+    .unwrap();
+    let lm = Backbone::load(&pkg).unwrap();
+    let seq_ip = lm.prompt_for("v_ip", "a").unwrap();
+    let seq_spk = lm.prompt_for("v_spk", "a").unwrap();
+    assert_eq!(seq_ip[1], [0.0f32; 896]);
+    assert_eq!(&seq_spk[1][..], &spk_vec[..]);
+    assert_eq!(seq_spk[0], [0.0f32; 896]);
+
+    // 2. Missing referenced speaker_embed tensor fails closed.
+    let missing_path = base.join("missing.qtts");
+    write_sparse_ming_qtts_with_config(&missing_path, 44100, voices.clone(), cfg.clone(), &[]);
+    let pkg_missing = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+        missing_path.to_str().unwrap().into(),
+    ))
+    .unwrap();
+    assert!(matches!(
+        Backbone::load(&pkg_missing),
+        Err(TtsError::InvalidModel(_))
+    ));
+
+    // 3. Non-finite speaker_embed fails closed.
+    let mut nan_vec = spk_vec.clone();
+    nan_vec[42] = f32::NAN;
+    let nan_path = base.join("nan.qtts");
+    write_sparse_ming_qtts_with_config(
+        &nan_path,
+        44100,
+        voices.clone(),
+        cfg.clone(),
+        &[("voices.v_spk.spk_embed", &nan_vec)],
+    );
+    let pkg_nan = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+        nan_path.to_str().unwrap().into(),
+    ))
+    .unwrap();
+    assert!(matches!(
+        Backbone::load(&pkg_nan),
+        Err(TtsError::InvalidModel(_))
+    ));
+
+    // 4. Wrong-dimension speaker_embed fails closed.
+    let short_vec = vec![1.0f32; 128];
+    let short_path = base.join("short.qtts");
+    write_sparse_ming_qtts_with_config(
+        &short_path,
+        44100,
+        voices,
+        cfg,
+        &[("voices.v_spk.spk_embed", &short_vec)],
+    );
+    let pkg_short = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+        short_path.to_str().unwrap().into(),
+    ))
+    .unwrap();
+    assert!(matches!(
+        Backbone::load(&pkg_short),
+        Err(TtsError::InvalidModel(_))
+    ));
+
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]

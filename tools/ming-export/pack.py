@@ -1,4 +1,4 @@
-"""Self-contained QTTS packer for Ming 3.0 TTS 0.5B dense (single or multi built-in IP voices)."""
+"""Self-contained QTTS packer for Ming 3.0 TTS 0.5B dense (IP or speaker-embedded BASIC voices)."""
 
 from __future__ import annotations
 
@@ -19,6 +19,10 @@ from qtts_packer.safetensors_io import iter_safetensors_file
 from qtts_packer.vocab_prune import PrunedVocab
 
 DEFAULT_SEED = 1234
+SPEAKER_EMBED_DIM = 896
+DEFAULT_BASIC_SPEED = "中速"
+DEFAULT_BASIC_PITCH = "中"
+DEFAULT_BASIC_VOLUME = "中"
 SPECIAL_TOKENS = (
     "<|im_start|>",
     "<|im_end|>",
@@ -29,20 +33,101 @@ SPECIAL_TOKENS = (
 )
 
 
+def default_prompt_language(language_tag: str) -> str:
+    return "English" if language_tag.strip().lower().startswith("en") else "Chinese"
+
+
+def speaker_embed_tensor_name(voice_id: str) -> str:
+    return f"voices.{voice_id}.spk_embed"
+
+
 @dataclass(frozen=True)
 class VoiceSpec:
     voice_id: str
     display_name: str
-    ip_name: str
+    ip_name: str | None = None
     language_tag: str = "zh-CN"
     preview_text: str = "你好，欢迎来到青石镇。"
+    language: str | None = None
+    speaker_embed: Path | None = None
+    speed: str | None = None
+    pitch: str | None = None
+    volume: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.voice_id or not self.voice_id.strip():
+            raise ValueError("voice_id must be non-empty")
+        if not self.display_name or not self.display_name.strip():
+            raise ValueError("display_name must be non-empty")
+        if self.speaker_embed is not None:
+            if self.ip_name is not None:
+                raise ValueError(
+                    f"voice {self.voice_id!r}: cannot combine speaker_embed with ip_name (IP+BASIC is OOD)"
+                )
+            for field_name, val in (
+                ("speed", self.speed),
+                ("pitch", self.pitch),
+                ("volume", self.volume),
+            ):
+                if val is not None and not val.strip():
+                    raise ValueError(
+                        f"voice {self.voice_id!r}: {field_name} must be non-empty when set"
+                    )
+        else:
+            if not self.ip_name or not self.ip_name.strip():
+                raise ValueError(
+                    f"voice {self.voice_id!r}: ip_name must be non-empty when speaker_embed is unset"
+                )
+            if any(v is not None for v in (self.speed, self.pitch, self.volume)):
+                raise ValueError(
+                    f"voice {self.voice_id!r}: BASIC prosody fields require speaker_embed (mixing IP+BASIC is OOD)"
+                )
+
+    def resolved_language(self, fallback: str = "Chinese") -> str:
+        if self.language is not None:
+            if not self.language.strip():
+                raise ValueError(f"voice {self.voice_id!r}: language must be non-empty")
+            return self.language.strip()
+        if self.language_tag:
+            return default_prompt_language(self.language_tag)
+        return fallback
 
 
 DEFAULT_VOICES = (VoiceSpec("lingxiaorou", "灵小柔", "灵小柔"),)
 
 
+def load_speaker_embed(path: Path) -> np.ndarray:
+    """Load and validate an 896-d float32 speaker embedding from `.npy` or raw LE `.bin`/`.f32`."""
+    if not path.is_file():
+        raise ValueError(f"speaker_embed file not found: {path}")
+    if path.suffix.lower() == ".npy":
+        arr = np.load(path, allow_pickle=False)
+        if not np.issubdtype(arr.dtype, np.floating):
+            raise ValueError(
+                f"speaker_embed {path} must have floating dtype, got {arr.dtype}"
+            )
+        arr = np.asarray(arr, dtype="<f4")
+    else:
+        raw = path.read_bytes()
+        expected_bytes = SPEAKER_EMBED_DIM * 4
+        if len(raw) != expected_bytes:
+            raise ValueError(
+                f"raw speaker_embed {path} must be {expected_bytes} bytes ({SPEAKER_EMBED_DIM} f32), got {len(raw)}"
+            )
+        arr = np.frombuffer(raw, dtype="<f4").copy()
+    if arr.shape != (SPEAKER_EMBED_DIM,):
+        raise ValueError(
+            f"speaker_embed {path} must have shape ({SPEAKER_EMBED_DIM},), got {arr.shape}"
+        )
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(f"speaker_embed {path} contains non-finite values")
+    if float(np.linalg.norm(arr)) <= 0.0:
+        raise ValueError(f"speaker_embed {path} must be non-zero")
+    return arr
+
+
 def parse_voice_spec(raw: str) -> VoiceSpec:
-    """Parse `voice_id:display_name[:ip_name]` into a validated VoiceSpec."""
+    """Parse `voice_id:display_name[:ip_name]` into a validated IP VoiceSpec."""
     parts = [p.strip() for p in raw.split(":")]
     if len(parts) not in (2, 3) or any(not p for p in parts):
         raise ValueError(
@@ -53,14 +138,82 @@ def parse_voice_spec(raw: str) -> VoiceSpec:
     return VoiceSpec(voice_id=voice_id, display_name=display_name, ip_name=ip_name)
 
 
-def build_ip_prompt(tokenizer, ip_name: str, *, language: str = "Chinese") -> dict:
-    """Build the upstream Ming 3.0 TTS 0.5B dense IP prompt token IDs without external repos.
+def load_voice_manifest(path: Path) -> tuple[tuple[VoiceSpec, ...], int | None]:
+    """Load declarative multi-voice config JSON (list of voice dicts or `{seed?, voices: [...]}`)."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    seed_override: int | None = None
+    if isinstance(raw, dict):
+        allowed_top = {"seed", "voices"}
+        extra_top = set(raw.keys()) - allowed_top
+        if extra_top:
+            raise ValueError(f"unknown top-level voice manifest keys: {sorted(extra_top)}")
+        if "seed" in raw:
+            seed_override = raw["seed"]
+        entries = raw.get("voices")
+    elif isinstance(raw, list):
+        entries = raw
+    else:
+        raise ValueError("voice manifest must be a JSON array or object with 'voices'")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("voice manifest 'voices' must be a non-empty list")
 
-    Expects a tokenizer exposing `encode(text, add_special_tokens=False)` (returning an object
-    with `.ids` or a `list[int]`) and `token_to_id(token) -> int | None`.
-    """
-    if not ip_name or not ip_name.strip():
-        raise ValueError("ip_name must be non-empty")
+    allowed_voice_keys = {
+        "voice_id",
+        "display_name",
+        "ip_name",
+        "language_tag",
+        "language",
+        "preview_text",
+        "speaker_embed",
+        "speed",
+        "pitch",
+        "volume",
+    }
+    base_dir = path.parent
+    specs: list[VoiceSpec] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("each voice manifest entry must be a JSON object")
+        extra = set(entry.keys()) - allowed_voice_keys
+        if extra:
+            raise ValueError(f"unknown voice manifest keys: {sorted(extra)}")
+        spk_raw = entry.get("speaker_embed")
+        spk_path: Path | None = None
+        if spk_raw is not None:
+            if not isinstance(spk_raw, str) or not spk_raw.strip():
+                raise ValueError("speaker_embed must be a non-empty path string")
+            p = Path(spk_raw)
+            spk_path = p if p.is_absolute() else (base_dir / p)
+        ip_raw = entry.get("ip_name")
+        if spk_path is None and ip_raw is None:
+            ip_raw = entry.get("display_name")
+        specs.append(
+            VoiceSpec(
+                voice_id=entry["voice_id"],
+                display_name=entry["display_name"],
+                ip_name=ip_raw,
+                language_tag=entry.get("language_tag", "zh-CN"),
+                preview_text=entry.get("preview_text", "你好，欢迎来到青石镇。"),
+                language=entry.get("language"),
+                speaker_embed=spk_path,
+                speed=entry.get("speed"),
+                pitch=entry.get("pitch"),
+                volume=entry.get("volume"),
+            )
+        )
+    return tuple(specs), seed_override
+
+
+def _build_prompt(
+    tokenizer,
+    *,
+    language: str,
+    ip_name: str | None,
+    speed: str | None,
+    pitch: str | None,
+    volume: str | None,
+    speaker_embed_tensor: str | None,
+) -> dict:
     specials = {}
     for tok in SPECIAL_TOKENS:
         tid = tokenizer.token_to_id(tok)
@@ -101,9 +254,9 @@ def build_ip_prompt(tokenizer, ip_name: str, *, language: str = "Chinese") -> di
                     "说话人": "speaker_1",
                     "方言": None,
                     "风格": None,
-                    "语速": None,
-                    "基频": None,
-                    "音量": None,
+                    "语速": speed,
+                    "基频": pitch,
+                    "音量": volume,
                     "情感": None,
                     "BGM": {
                         "Genre": None,
@@ -127,11 +280,74 @@ def build_ip_prompt(tokenizer, ip_name: str, *, language: str = "Chinese") -> di
         specials["<|im_end|>"],
         specials["<audio>"],
     ]
-    return {
+    out: dict = {
         "prefix": prefix,
         "suffix": suffix,
         "speaker_pad": pad_slots[0],
     }
+    if speaker_embed_tensor is not None:
+        out["speaker_embed"] = speaker_embed_tensor
+    return out
+
+
+def build_ip_prompt(tokenizer, ip_name: str, *, language: str = "Chinese") -> dict:
+    """Build the upstream Ming 3.0 TTS 0.5B dense IP prompt token IDs without external repos.
+
+    Expects a tokenizer exposing `encode(text, add_special_tokens=False)` (returning an object
+    with `.ids` or a `list[int]`) and `token_to_id(token) -> int | None`.
+    """
+    if not ip_name or not ip_name.strip():
+        raise ValueError("ip_name must be non-empty")
+    return _build_prompt(
+        tokenizer,
+        language=language,
+        ip_name=ip_name,
+        speed=None,
+        pitch=None,
+        volume=None,
+        speaker_embed_tensor=None,
+    )
+
+
+def build_basic_prompt(
+    tokenizer,
+    *,
+    speaker_embed_tensor: str,
+    language: str = "Chinese",
+    speed: str = DEFAULT_BASIC_SPEED,
+    pitch: str = DEFAULT_BASIC_PITCH,
+    volume: str = DEFAULT_BASIC_VOLUME,
+) -> dict:
+    """Build an in-distribution Ming 3.0 speaker-embedded BASIC prompt (`IP=null`)."""
+    if not speaker_embed_tensor or not speaker_embed_tensor.strip():
+        raise ValueError("speaker_embed_tensor must be non-empty")
+    for field_name, val in (("speed", speed), ("pitch", pitch), ("volume", volume)):
+        if not val or not val.strip():
+            raise ValueError(f"{field_name} must be non-empty")
+    return _build_prompt(
+        tokenizer,
+        language=language,
+        ip_name=None,
+        speed=speed.strip(),
+        pitch=pitch.strip(),
+        volume=volume.strip(),
+        speaker_embed_tensor=speaker_embed_tensor,
+    )
+
+
+def _build_voice_prompt(tokenizer, voice: VoiceSpec, *, default_language: str) -> dict:
+    lang = voice.resolved_language(default_language)
+    if voice.speaker_embed is not None:
+        return build_basic_prompt(
+            tokenizer,
+            speaker_embed_tensor=speaker_embed_tensor_name(voice.voice_id),
+            language=lang,
+            speed=voice.speed or DEFAULT_BASIC_SPEED,
+            pitch=voice.pitch or DEFAULT_BASIC_PITCH,
+            volume=voice.volume or DEFAULT_BASIC_VOLUME,
+        )
+    assert voice.ip_name is not None
+    return build_ip_prompt(tokenizer, voice.ip_name, language=lang)
 
 
 def build_model_config(
@@ -150,13 +366,13 @@ def build_model_config(
         if v.voice_id in seen:
             raise ValueError(f"duplicate voice_id: {v.voice_id!r}")
         seen.add(v.voice_id)
-    if len(voices) == 1 and seed == DEFAULT_SEED:
+    if len(voices) == 1 and seed == DEFAULT_SEED and voices[0].speaker_embed is None:
         # Preserve legacy single-voice flat format for byte-exact backward compatibility.
-        return build_ip_prompt(tokenizer, voices[0].ip_name, language=language)
+        return _build_voice_prompt(tokenizer, voices[0], default_language=language)
     return {
         "seed": seed,
         "prompts": {
-            v.voice_id: build_ip_prompt(tokenizer, v.ip_name, language=language)
+            v.voice_id: _build_voice_prompt(tokenizer, v, default_language=language)
             for v in voices
         },
     }
@@ -215,6 +431,10 @@ def pack(
             )
         )
 
+    for v in voices:
+        if v.speaker_embed is not None:
+            add(speaker_embed_tensor_name(v.voice_id), load_speaker_embed(v.speaker_embed))
+
     lm = {}
     for key, a, _ in iter_safetensors_file(root / "model.safetensors"):
         if key == "model.model.embed_tokens.weight":
@@ -264,13 +484,26 @@ if __name__ == "__main__":
         help="Built-in IP voice spec 'voice_id:display_name[:ip_name]' (repeatable; defaults to lingxiaorou:灵小柔)",
     )
     parser.add_argument(
+        "--voice-manifest",
+        type=Path,
+        default=None,
+        help="JSON manifest defining multi-voice IP or speaker_embed+BASIC entries (mutually exclusive with --voice)",
+    )
+    parser.add_argument(
         "--seed",
         type=int,
-        default=DEFAULT_SEED,
-        help="Default RNG seed recorded in model_config (default: 1234)",
+        default=None,
+        help=f"Default RNG seed recorded in model_config (default: {DEFAULT_SEED})",
     )
     args = parser.parse_args()
-    voice_specs = (
-        tuple(parse_voice_spec(v) for v in args.voice) if args.voice else DEFAULT_VOICES
-    )
-    print(pack(args.root, args.output, voices=voice_specs, seed=args.seed).hex())
+    if args.voice and args.voice_manifest is not None:
+        parser.error("--voice and --voice-manifest are mutually exclusive")
+    if args.voice_manifest is not None:
+        voice_specs, manifest_seed = load_voice_manifest(args.voice_manifest)
+        seed = args.seed if args.seed is not None else (manifest_seed if manifest_seed is not None else DEFAULT_SEED)
+    else:
+        voice_specs = (
+            tuple(parse_voice_spec(v) for v in args.voice) if args.voice else DEFAULT_VOICES
+        )
+        seed = args.seed if args.seed is not None else DEFAULT_SEED
+    print(pack(args.root, args.output, voices=voice_specs, seed=seed).hex())

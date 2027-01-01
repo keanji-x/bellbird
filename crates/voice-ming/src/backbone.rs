@@ -51,6 +51,16 @@ struct Prompt {
     prefix: Vec<usize>,
     suffix: Vec<usize>,
     speaker_pad: usize,
+    #[serde(default)]
+    speaker_embed: Option<String>,
+}
+
+#[derive(Clone)]
+struct ResolvedPrompt {
+    prefix: Vec<usize>,
+    suffix: Vec<usize>,
+    speaker_pad: usize,
+    speaker_embed: Option<Hidden>,
 }
 
 #[derive(serde::Deserialize)]
@@ -92,6 +102,10 @@ fn validate_prompt(prompt: &Prompt, vocab_rows: usize) -> Result<(), TtsError> {
         || prompt.speaker_pad >= prompt.prefix.len()
         || prompt.suffix.is_empty()
         || prompt
+            .speaker_embed
+            .as_deref()
+            .is_some_and(str::is_empty)
+        || prompt
             .prefix
             .iter()
             .chain(&prompt.suffix)
@@ -104,6 +118,29 @@ fn validate_prompt(prompt: &Prompt, vocab_rows: usize) -> Result<(), TtsError> {
     Ok(())
 }
 
+fn resolve_prompt(
+    pkg: &WeightPackage,
+    prompt: Prompt,
+    vocab_rows: usize,
+) -> Result<ResolvedPrompt, TtsError> {
+    validate_prompt(&prompt, vocab_rows)?;
+    let speaker_embed = match prompt.speaker_embed.as_deref() {
+        Some(name) => {
+            let v = finite_vec(name, pkg.tensor_f32_vec_checked(name, WIDTH)?)?;
+            let mut arr = [0.0f32; WIDTH];
+            arr.copy_from_slice(&v);
+            Some(arr)
+        }
+        None => None,
+    };
+    Ok(ResolvedPrompt {
+        prefix: prompt.prefix,
+        suffix: prompt.suffix,
+        speaker_pad: prompt.speaker_pad,
+        speaker_embed,
+    })
+}
+
 pub struct Backbone<'a> {
     layers: Vec<Layer<'a>>,
     rope: RopeTable,
@@ -112,7 +149,7 @@ pub struct Backbone<'a> {
     bias: Vec<f32>,
     tokenizer: ByteLevelBpeTokenizer,
     table: EmbeddingTable<'a>,
-    prompts: HashMap<String, Prompt>,
+    prompts: HashMap<String, ResolvedPrompt>,
     default_voice: String,
     default_seed: u64,
 }
@@ -245,27 +282,34 @@ impl<'a> Backbone<'a> {
                         "multi-voice Ming package requires model_config.prompts map".into(),
                     ));
                 }
-                validate_prompt(&prompt, table.rows())?;
+                let resolved = resolve_prompt(pkg, prompt, table.rows())?;
                 let mut map = HashMap::with_capacity(1);
-                map.insert(default_voice.clone(), prompt);
+                map.insert(default_voice.clone(), resolved);
                 (map, DEFAULT_RNG_SEED)
             }
-            ModelConfig::Multi { prompts, seed } => {
+            ModelConfig::Multi {
+                mut prompts,
+                seed,
+            } => {
                 if prompts.len() != pkg.metadata.voices.len() {
                     return Err(TtsError::InvalidModel(
                         "Ming prompts map must match declared voices".into(),
                     ));
                 }
+                let mut resolved_map = HashMap::with_capacity(prompts.len());
                 for v in &pkg.metadata.voices {
-                    let prompt = prompts.get(&v.voice_id).ok_or_else(|| {
+                    let prompt = prompts.remove(&v.voice_id).ok_or_else(|| {
                         TtsError::InvalidModel(format!(
                             "missing Ming prompt for voice {}",
                             v.voice_id
                         ))
                     })?;
-                    validate_prompt(prompt, table.rows())?;
+                    resolved_map.insert(
+                        v.voice_id.clone(),
+                        resolve_prompt(pkg, prompt, table.rows())?,
+                    );
                 }
-                (prompts, seed)
+                (resolved_map, seed)
             }
         };
         let tokenizer = ByteLevelBpeTokenizer::from_tokenizer_json_bytes(
@@ -331,8 +375,16 @@ impl<'a> Backbone<'a> {
             })
             .sum();
         let rope_bytes = (CONTEXT * 64) as u64 * f32_bytes; // cos + sin tables ([CONTEXT, head_dim/2] each)
+        let spk_embed_bytes = (self
+            .prompts
+            .values()
+            .filter(|p| p.speaker_embed.is_some())
+            .count()
+            * WIDTH) as u64
+            * f32_bytes;
         (per_layer_f32 + (self.norm.len() + self.stop.len() + self.bias.len()) as u64) * f32_bytes
             + rope_bytes
+            + spk_embed_bytes
             + self.tokenizer.heap_bytes()
     }
 
@@ -370,11 +422,13 @@ impl<'a> Backbone<'a> {
             .chain(p.suffix.iter().copied());
         ids.enumerate()
             .map(|(j, id)| {
-                let mut x = [0.; WIDTH];
-                if j != p.speaker_pad {
+                if j == p.speaker_pad {
+                    Ok(p.speaker_embed.unwrap_or([0.; WIDTH]))
+                } else {
+                    let mut x = [0.; WIDTH];
                     self.table.lookup(id, &mut x)?;
+                    Ok(x)
                 }
-                Ok(x)
             })
             .collect()
     }
@@ -632,10 +686,11 @@ pub(super) mod tests {
         let mut prompts = HashMap::new();
         prompts.insert(
             voice_id.to_string(),
-            Prompt {
+            ResolvedPrompt {
                 prefix: vec![0; prefix_len],
                 suffix: vec![0; suffix_len],
                 speaker_pad: 0,
+                speaker_embed: None,
             },
         );
         let vocab_rows = embed_bytes.len() / (WIDTH * 2);
@@ -711,10 +766,11 @@ pub(super) mod tests {
         let mut prompts = HashMap::new();
         prompts.insert(
             "lingxiaorou".to_string(),
-            Prompt {
+            ResolvedPrompt {
                 prefix: vec![0],
                 suffix: vec![0],
                 speaker_pad: 0,
+                speaker_embed: None,
             },
         );
         Backbone {
@@ -879,7 +935,12 @@ pub(super) mod tests {
             "seed": 4242,
             "prompts": {
                 "voice_a": { "prefix": [1, 2], "suffix": [3], "speaker_pad": 0 },
-                "voice_b": { "prefix": [1, 2, 3], "suffix": [4, 5], "speaker_pad": 2 }
+                "voice_b": {
+                    "prefix": [1, 2, 3],
+                    "suffix": [4, 5],
+                    "speaker_pad": 2,
+                    "speaker_embed": "voices.voice_b.spk_embed"
+                }
             }
         });
         match parse_model_config(&multi_json).unwrap() {
@@ -887,11 +948,46 @@ pub(super) mod tests {
                 assert_eq!(seed, 4242);
                 assert_eq!(prompts.len(), 2);
                 assert_eq!(prompts["voice_b"].prefix.len(), 3);
+                assert_eq!(
+                    prompts["voice_b"].speaker_embed.as_deref(),
+                    Some("voices.voice_b.spk_embed")
+                );
+                assert!(prompts["voice_a"].speaker_embed.is_none());
                 validate_prompt(&prompts["voice_a"], 10).unwrap();
                 validate_prompt(&prompts["voice_b"], 10).unwrap();
             }
             ModelConfig::Single(_) => panic!("expected multi-voice prompts"),
         }
+
+        // Empty speaker_embed tensor name must fail closed.
+        let empty_spk = Prompt {
+            prefix: vec![1, 2],
+            suffix: vec![3],
+            speaker_pad: 0,
+            speaker_embed: Some(String::new()),
+        };
+        assert!(matches!(
+            validate_prompt(&empty_spk, 10),
+            Err(TtsError::InvalidModel(_))
+        ));
+
+        // Prompt injection uses speaker_embed at speaker_pad and leaves other slots untouched.
+        let dummy_payloads: [Vec<u8>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let embed_bytes = vec![0u8; 256 * WIDTH * 2];
+        let mut backbone = make_synthetic_backbone_shared(
+            0,
+            &dummy_payloads,
+            &embed_bytes,
+            "lingxiaorou",
+            1,
+            1,
+            [0.0, 0.0],
+        );
+        let custom_spk = [0.25f32; WIDTH];
+        backbone.prompts.get_mut("lingxiaorou").unwrap().speaker_embed = Some(custom_spk);
+        let seq = backbone.prompt_for("lingxiaorou", "A").unwrap();
+        assert_eq!(seq[0], custom_spk);
+        assert_eq!(seq[1], [0.0f32; WIDTH]);
 
         // Mixed, corrupted, or out-of-range configs must fail closed instead of falling back.
         for bad in [
