@@ -252,6 +252,7 @@ fn resident_tracks_active_leased_scratch_bytes_and_growth() {
 #[derive(Default)]
 struct RecordedCalls {
     prefill_ids: Vec<String>,
+    prefill0_past: Vec<Vec<f32>>,
     dec_calls: Vec<(String, usize)>,
 }
 
@@ -286,7 +287,13 @@ impl CompiledSubgraph for RecordingSubgraph {
         _params: &AccelRunParams,
     ) -> Result<(), String> {
         if self.id.starts_with("ming.prefill") {
-            self.calls.lock().unwrap().prefill_ids.push(self.id.clone());
+            let mut calls = self.calls.lock().unwrap();
+            calls.prefill_ids.push(self.id.clone());
+            if self.id == "ming.prefill0" {
+                if let Some(past) = inputs.iter().find(|t| t.name.to_str() == Ok("past")) {
+                    calls.prefill0_past.push(past.data.to_vec());
+                }
+            }
             outputs[0].data.fill(0.0);
             outputs[1].data.fill(0.0);
         } else if self.id.starts_with("ming.dec") {
@@ -1583,75 +1590,6 @@ fn backbone_load_resolves_and_validates_optional_speaker_embed_tensors() {
     // 8. Real Prefill::run per-voice prefix cache isolation (A -> B -> A -> B):
     // identical 40-token prefix IDs with distinct speaker_embeds produce distinct cached K/V
     // prefixes and warm re-entry returns bit-exact per-voice cached prefixes without pollution.
-    struct PastCaptureGraph {
-        id: String,
-        health: Arc<AccelBackendHealth>,
-        captured_group0: Arc<Mutex<Vec<Vec<f32>>>>,
-    }
-    impl CompiledSubgraph for PastCaptureGraph {
-        fn subgraph_id(&self) -> &str {
-            &self.id
-        }
-        fn backend_name(&self) -> &str {
-            "mock"
-        }
-        fn info(&self) -> &voice_hal::plugin_abi::AccelInfo {
-            unreachable!()
-        }
-        fn health(&self) -> &Arc<AccelBackendHealth> {
-            &self.health
-        }
-        fn run_raw(
-            &self,
-            inputs: &[TensorIn],
-            outputs: &mut [TensorOut],
-            _params: &AccelRunParams,
-        ) -> Result<(), String> {
-            if self.id == "ming.prefill0" {
-                let past = inputs
-                    .iter()
-                    .find(|t| t.name.to_str() == Ok("past"))
-                    .expect("prefill0 past input");
-                self.captured_group0
-                    .lock()
-                    .unwrap()
-                    .push(past.data.to_vec());
-            }
-            for out in outputs {
-                out.data.fill(0.0);
-            }
-            Ok(())
-        }
-    }
-    struct PastCaptureBackend {
-        health: Arc<AccelBackendHealth>,
-        captured_group0: Arc<Mutex<Vec<Vec<f32>>>>,
-    }
-    impl AccelBackend for PastCaptureBackend {
-        fn backend_id(&self) -> &str {
-            "qnn"
-        }
-        fn target(&self) -> AccelTarget {
-            AccelTarget::from_tag("qnn:v79").unwrap()
-        }
-        fn health(&self) -> &Arc<AccelBackendHealth> {
-            &self.health
-        }
-        fn open_subgraph(
-            &self,
-            subgraph_id: &str,
-            _dir: &Path,
-            _fp: [u8; 16],
-            _hint: PerfHint,
-        ) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
-            Ok(Arc::new(PastCaptureGraph {
-                id: subgraph_id.into(),
-                health: self.health.clone(),
-                captured_group0: self.captured_group0.clone(),
-            }))
-        }
-    }
-
     let spk_a: Vec<f32> = (0..896).map(|i| 0.05 + (i % 7) as f32 * 0.01).collect();
     let spk_b: Vec<f32> = (0..896).map(|i| -0.08 - (i % 5) as f32 * 0.01).collect();
     let spk_a_bytes = f32_bytes(&spk_a);
@@ -1698,13 +1636,13 @@ fn backbone_load_resolves_and_validates_optional_speaker_embed_tensors() {
     ))
     .unwrap();
     let iso_lm = Backbone::load(&iso_pkg).unwrap();
-    let captured = Arc::new(Mutex::new(Vec::new()));
-    let cap_backend = PastCaptureBackend {
+    let calls = Arc::new(Mutex::new(RecordedCalls::default()));
+    let rec_backend = RecordingBackend {
         health: Arc::new(AccelBackendHealth::new()),
-        captured_group0: captured.clone(),
+        calls: calls.clone(),
     };
     let prefill =
-        prefill::Prefill::open(&cap_backend, &iso_dir, [0; 16], PerfHint::Balanced).unwrap();
+        prefill::Prefill::open(&rec_backend, &iso_dir, [0; 16], PerfHint::Balanced).unwrap();
     let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0]);
     let cpu = PoolCpuBackend::new(&pool);
     let mut state = State::default();
@@ -1734,7 +1672,7 @@ fn backbone_load_resolves_and_validates_optional_speaker_embed_tensors() {
         .run("voice_b", &prompt_b, &iso_lm, &cpu, &mut state, PerfHint::Balanced, &cancel)
         .unwrap();
 
-    let runs = captured.lock().unwrap();
+    let runs = &calls.lock().unwrap().prefill0_past;
     assert_eq!(runs.len(), 4);
     assert!(runs[0].iter().any(|&v| v != 0.0));
     assert!(runs[1].iter().any(|&v| v != 0.0));
