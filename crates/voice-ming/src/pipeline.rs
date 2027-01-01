@@ -4,7 +4,7 @@ use super::{
     *,
 };
 use voice_models::{
-    audio_boundary::{AudioBoundaryAssembler, NoopBoundaryObserver},
+    audio_boundary::{AudioBoundaryAssembler, LoudnessMode, NoopBoundaryObserver},
     factory::{OutputMode, TtsFactory},
     text_frontend::{split_with_ranges_budget, ChunkBudget},
     PipelineDiagnostics, PipelineExecutionInfo, VoicePipeline,
@@ -613,30 +613,26 @@ impl LoadedModel for MingPipeline {
 /// Canonical BCP-47 primary language codes natively supported by Ming 3.0 (7 languages; no Thai).
 pub const MING_SUPPORTED_LANGUAGES: &[&str] = &["zh", "en", "de", "es", "fr", "ko", "ja"];
 
-impl VoicePipeline for MingPipeline {
-    fn pipeline_name(&self) -> &'static str {
-        "ming_dense"
-    }
-    fn output_sample_rate(&self) -> u32 {
-        self.rate
-    }
-    fn supported_languages(&self) -> &'static [&'static str] {
-        MING_SUPPORTED_LANGUAGES
-    }
-    fn list_voices(&self) -> Vec<VoiceInfo> {
-        self.weights.borrow_owner().voices()
-    }
-    fn stream_chunk_budget(&self) -> ChunkBudget {
-        READING_BUDGET
-    }
-    fn diagnostics(&self) -> Option<&dyn PipelineDiagnostics> {
-        Some(self)
-    }
-    fn synthesize_stream(
+fn plan_ming_stream_boundary(
+    text: &str,
+    output_hz: u32,
+    speech_rate: f32,
+    is_self_check: bool,
+) -> (Vec<voice_models::text_frontend::Sentence>, AudioBoundaryAssembler) {
+    let pieces = split_with_ranges_budget(text.trim(), READING_BUDGET);
+    let loudness_mode = LoudnessMode::for_stream_plan(pieces.len(), is_self_check);
+    let boundary =
+        AudioBoundaryAssembler::new(44100, output_hz, speech_rate).with_loudness_mode(loudness_mode);
+    (pieces, boundary)
+}
+
+impl MingPipeline {
+    fn synthesize_stream_inner(
         &self,
         req: SynthesisRequest,
         cancel: CancelToken,
         thermal: ThermalLevel,
+        is_self_check: bool,
     ) -> Result<Box<dyn PcmStream>, TtsError> {
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
@@ -703,18 +699,14 @@ impl VoicePipeline for MingPipeline {
                 let mut first_emit_recorded = false;
                 let mut run = || -> Result<(), TtsError> {
                     let cpu = PoolCpuBackend::new(&pool);
-                    let mut boundary = AudioBoundaryAssembler::new(44100, rate, clamped_rate)
-                        .with_audiobook_loudness_leveling();
+                    let (pieces, mut boundary) =
+                        plan_ming_stream_boundary(&req.text, rate, clamped_rate, is_self_check);
                     let mut obs = NoopBoundaryObserver;
                     let mut wave_frag = Fragment::new(resident.wave.clone(), base_hint);
                     let lm = weights.borrow_dependent();
                     let mut state_lease = ScratchLease::acquire(&resident);
                     let mut rng = SplitMix64::new(lm.default_seed());
-                    for (piece_idx, piece) in
-                        split_with_ranges_budget(req.text.trim(), READING_BUDGET)
-                            .into_iter()
-                            .enumerate()
-                    {
+                    for (piece_idx, piece) in pieces.into_iter().enumerate() {
                         if token.is_cancelled() {
                             return Err(TtsError::Cancelled);
                         }
@@ -902,6 +894,35 @@ impl VoicePipeline for MingPipeline {
     }
 }
 
+impl VoicePipeline for MingPipeline {
+    fn pipeline_name(&self) -> &'static str {
+        "ming_dense"
+    }
+    fn output_sample_rate(&self) -> u32 {
+        self.rate
+    }
+    fn supported_languages(&self) -> &'static [&'static str] {
+        MING_SUPPORTED_LANGUAGES
+    }
+    fn list_voices(&self) -> Vec<VoiceInfo> {
+        self.weights.borrow_owner().voices()
+    }
+    fn stream_chunk_budget(&self) -> ChunkBudget {
+        READING_BUDGET
+    }
+    fn diagnostics(&self) -> Option<&dyn PipelineDiagnostics> {
+        Some(self)
+    }
+    fn synthesize_stream(
+        &self,
+        req: SynthesisRequest,
+        cancel: CancelToken,
+        thermal: ThermalLevel,
+    ) -> Result<Box<dyn PcmStream>, TtsError> {
+        self.synthesize_stream_inner(req, cancel, thermal, false)
+    }
+}
+
 impl PipelineDiagnostics for MingPipeline {
     fn is_htp_active(&self) -> bool {
         is_htp_active_for_state(self.residency(), self.is_healthy())
@@ -929,7 +950,7 @@ impl PipelineDiagnostics for MingPipeline {
 
     fn public_self_check(&self, thermal: ThermalLevel) -> Result<Box<dyn PcmStream>, TtsError> {
         let req = build_public_self_check_request(&self.weights.borrow_owner().metadata.voices)?;
-        self.synthesize_stream(req, CancelToken::new(), thermal)
+        self.synthesize_stream_inner(req, CancelToken::new(), thermal, true)
     }
 }
 

@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use voice_contract::{CancelToken, ThermalLevel, TtsError, AUDIO_BYTES_PER_SAMPLE};
 use voice_hal::{ClusterThreadPool, DeviceProfile};
-use voice_models::audio_boundary::{AudioBoundaryAssembler, BoundaryObserver};
+use voice_models::audio_boundary::{AudioBoundaryAssembler, BoundaryObserver, LoudnessMode};
 use voice_models::text_frontend::BreakKind;
 use voice_runtime::decoder::{DecoderFactory, DecoderSession};
 use voice_runtime::observation::{self, enter, Phase};
@@ -40,6 +40,7 @@ pub(super) struct VocoderWorkerCtx<'a, 'b> {
     pub(super) native_sr: u32,
     pub(super) output_hz: u32,
     pub(super) speech_rate: f32,
+    pub(super) loudness_mode: LoudnessMode,
     pub(super) started: Instant,
     pub(super) trace: &'a observation::Observation,
     pub(super) audit: Option<(u64, Vec<Vec<f32>>)>,
@@ -252,7 +253,7 @@ pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), Vo
         total_pcm_samples: &ctx.total_pcm_samples,
     };
     let mut boundary = AudioBoundaryAssembler::new(ctx.native_sr, ctx.output_hz, ctx.speech_rate)
-        .with_audiobook_loudness_leveling();
+        .with_loudness_mode(ctx.loudness_mode);
     let mut emitted_first = false;
     let mut batch_buf: Vec<f32> = Vec::new();
     let mut silence_watchdog = SilenceWatchdog::default();
@@ -484,5 +485,106 @@ mod tests {
         assert!(matches!(emitter.emit(vec![1, 0]), Err(TtsError::Cancelled)));
         assert!(rx.try_recv().is_err());
         assert_eq!(samples.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn vox_stream_boundary_bypasses_short_utterance_and_self_check_but_levels_multi_chunk_reading() {
+        use super::super::stream_driver::plan_vox_stream_sentences;
+        use voice_models::audio_boundary::NoopBoundaryObserver;
+        use voice_models::text_frontend::ChunkBudget;
+        use voice_models::PUBLIC_SELF_CHECK_TEXT;
+
+        let native_sr = 24_000u32;
+        let budget = ChunkBudget::for_lm_max_seq(Some(256));
+        let sine = |ms: usize, rms_dbfs: f32| -> Vec<f32> {
+            let amp = 10.0_f32.powf(rms_dbfs / 20.0) * std::f32::consts::SQRT_2;
+            let n = (native_sr as usize * ms) / 1000;
+            (0..n)
+                .map(|i| amp * (std::f32::consts::TAU * 240.0 * i as f32 / native_sr as f32).sin())
+                .collect()
+        };
+        let run_chunks = |mode: LoudnessMode, chunks: &[&[f32]]| -> Vec<Vec<u8>> {
+            let mut asm = AudioBoundaryAssembler::new(native_sr, native_sr, 1.0)
+                .with_loudness_mode(mode);
+            let mut obs = NoopBoundaryObserver;
+            chunks
+                .iter()
+                .enumerate()
+                .map(|(idx, samples)| {
+                    let mut pcm = Vec::new();
+                    asm.push_native(samples, 0.0, &mut obs, &mut |b| {
+                        pcm.extend_from_slice(&b);
+                        Ok(())
+                    })
+                    .unwrap();
+                    let bk = if idx + 1 == chunks.len() {
+                        BreakKind::End
+                    } else {
+                        BreakKind::Sentence
+                    };
+                    asm.finish_chunk(bk, 1.0, 0.0, &mut obs, &mut |b| {
+                        pcm.extend_from_slice(&b);
+                        Ok(())
+                    })
+                    .unwrap();
+                    pcm
+                })
+                .collect()
+        };
+        let rms_dbfs_pcm16 = |bytes: &[u8], start_ms: usize, end_ms: usize| -> f32 {
+            let samples: Vec<f32> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[lo, hi]| i16::from_le_bytes([lo, hi]) as f32 / i16::MAX as f32)
+                .collect();
+            let s0 = (native_sr as usize * start_ms) / 1000;
+            let s1 = (native_sr as usize * end_ms) / 1000;
+            let slice = &samples[s0..s1];
+            let msq = slice.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()
+                / slice.len() as f64;
+            (10.0 * msq.max(1e-12).log10()) as f32
+        };
+
+        let quiet = sine(1200, -26.0);
+        let loud = sine(1200, -16.0);
+
+        // 1. Short single-sentence request: bypasses leveling, bit-exact identical to raw PCM.
+        let (short_sents, short_mode) = plan_vox_stream_sentences("你好。", budget, false);
+        assert_eq!(short_sents.len(), 1);
+        assert_eq!(short_mode, LoudnessMode::Bypass);
+        let mut raw_asm = AudioBoundaryAssembler::new(native_sr, native_sr, 1.0);
+        let mut raw_pcm = Vec::new();
+        let mut obs = NoopBoundaryObserver;
+        raw_asm
+            .push_native(&quiet, 0.0, &mut obs, &mut |b| {
+                raw_pcm.extend_from_slice(&b);
+                Ok(())
+            })
+            .unwrap();
+        raw_asm
+            .finish_chunk(BreakKind::End, 1.0, 0.0, &mut obs, &mut |b| {
+                raw_pcm.extend_from_slice(&b);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(run_chunks(short_mode, &[&quiet])[0], raw_pcm);
+
+        // 2. Public self-check: always bypasses leveling regardless of chunk count.
+        let (_, check_mode) = plan_vox_stream_sentences(PUBLIC_SELF_CHECK_TEXT, budget, true);
+        assert_eq!(check_mode, LoudnessMode::Bypass);
+        assert_eq!(run_chunks(check_mode, &[&quiet])[0], raw_pcm);
+
+        // 3. Multi-chunk audiobook paragraph: enables bounded leveling and converges chunks.
+        let long_text = "夜风吹过寂静的青石长街，远处灯火在薄雾里微微晃动。他推开半掩的木门，听见院子里落叶沙沙作响。";
+        let (book_sents, book_mode) = plan_vox_stream_sentences(long_text, budget, false);
+        assert!(book_sents.len() > 1, "expected multi-chunk plan, got {}", book_sents.len());
+        assert_eq!(book_mode, LoudnessMode::AudiobookBounded);
+        let outs = run_chunks(book_mode, &[&quiet, &loud]);
+        let q_db = rms_dbfs_pcm16(&outs[0], 750, 1150);
+        let l_db = rms_dbfs_pcm16(&outs[1], 750, 1150);
+        assert!((q_db - (-21.0)).abs() < 0.8, "quiet chunk {q_db:.2} dBFS");
+        assert!((l_db - (-21.0)).abs() < 0.8, "loud chunk {l_db:.2} dBFS");
+        assert!((q_db - l_db).abs() < 0.8, "cross-chunk spread {:.2} dB", (q_db - l_db).abs());
     }
 }

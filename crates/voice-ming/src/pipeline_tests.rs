@@ -2328,3 +2328,91 @@ fn ming_stream_observation_records_accel_or_cpu_fallback_accurately() {
         assert_eq!(out[35], 1.0);
     }
 }
+
+#[test]
+fn ming_stream_boundary_bypasses_short_utterance_and_self_check_but_levels_multi_chunk_reading() {
+    use voice_models::text_frontend::BreakKind;
+
+    let sr = 44_100u32;
+    let sine = |ms: usize, rms_dbfs: f32| -> Vec<f32> {
+        let amp = 10.0_f32.powf(rms_dbfs / 20.0) * std::f32::consts::SQRT_2;
+        let n = (sr as usize * ms) / 1000;
+        (0..n)
+            .map(|i| amp * (std::f32::consts::TAU * 260.0 * i as f32 / sr as f32).sin())
+            .collect()
+    };
+    let run_chunks = |asm: &mut AudioBoundaryAssembler, chunks: &[&[f32]]| -> Vec<Vec<u8>> {
+        let mut obs = NoopBoundaryObserver;
+        chunks
+            .iter()
+            .enumerate()
+            .map(|(idx, samples)| {
+                let mut pcm = Vec::new();
+                asm.push_native(samples, 0.0, &mut obs, &mut |b| {
+                    pcm.extend_from_slice(&b);
+                    Ok(())
+                })
+                .unwrap();
+                let bk = if idx + 1 == chunks.len() {
+                    BreakKind::End
+                } else {
+                    BreakKind::Sentence
+                };
+                asm.finish_chunk(bk, 1.0, 0.0, &mut obs, &mut |b| {
+                    pcm.extend_from_slice(&b);
+                    Ok(())
+                })
+                .unwrap();
+                pcm
+            })
+            .collect()
+    };
+    let rms_dbfs_pcm16 = |bytes: &[u8], start_ms: usize, end_ms: usize| -> f32 {
+        let samples: Vec<f32> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[lo, hi]| i16::from_le_bytes([lo, hi]) as f32 / i16::MAX as f32)
+            .collect();
+        let s0 = (sr as usize * start_ms) / 1000;
+        let s1 = (sr as usize * end_ms) / 1000;
+        let slice = &samples[s0..s1];
+        let msq = slice.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / slice.len() as f64;
+        (10.0 * msq.max(1e-12).log10()) as f32
+    };
+
+    let quiet = sine(1200, -26.0);
+    let loud = sine(1200, -16.0);
+
+    // 1. Short single-sentence request: bypasses leveling, bit-exact identical to raw PCM.
+    let (short_pieces, mut short_boundary) = plan_ming_stream_boundary("你好。", sr, 1.0, false);
+    assert_eq!(short_pieces.len(), 1);
+    assert_eq!(short_boundary.loudness_mode(), LoudnessMode::Bypass);
+    let mut raw_boundary = AudioBoundaryAssembler::new(sr, sr, 1.0);
+    assert_eq!(
+        run_chunks(&mut short_boundary, &[&quiet]),
+        run_chunks(&mut raw_boundary, &[&quiet])
+    );
+
+    // 2. Public self-check: always bypasses leveling even if text splits into multiple pieces.
+    let (_, mut check_boundary) =
+        plan_ming_stream_boundary(voice_models::PUBLIC_SELF_CHECK_TEXT, sr, 1.0, true);
+    assert_eq!(check_boundary.loudness_mode(), LoudnessMode::Bypass);
+    let mut raw_check = AudioBoundaryAssembler::new(sr, sr, 1.0);
+    assert_eq!(
+        run_chunks(&mut check_boundary, &[&quiet]),
+        run_chunks(&mut raw_check, &[&quiet])
+    );
+
+    // 3. Multi-chunk audiobook/reading paragraph: enables bounded leveling and converges chunks.
+    let long_text = "夜风吹过寂静的青石长街，远处灯火在薄雾里微微晃动。他推开半掩的木门，听见院子里落叶沙沙作响。";
+    let (book_pieces, mut book_boundary) = plan_ming_stream_boundary(long_text, sr, 1.0, false);
+    assert!(book_pieces.len() > 1, "expected multi-chunk plan, got {}", book_pieces.len());
+    assert_eq!(book_boundary.loudness_mode(), LoudnessMode::AudiobookBounded);
+    let outs = run_chunks(&mut book_boundary, &[&quiet, &loud]);
+    let q_db = rms_dbfs_pcm16(&outs[0], 750, 1150);
+    let l_db = rms_dbfs_pcm16(&outs[1], 750, 1150);
+    assert!((q_db - (-21.0)).abs() < 0.8, "quiet chunk {q_db:.2} dBFS");
+    assert!((l_db - (-21.0)).abs() < 0.8, "loud chunk {l_db:.2} dBFS");
+    assert!((q_db - l_db).abs() < 0.8, "cross-chunk spread {:.2} dB", (q_db - l_db).abs());
+}

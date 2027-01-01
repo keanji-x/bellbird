@@ -108,6 +108,31 @@ impl TailSilenceTracker {
     }
 }
 
+/// Loudness leveling policy for [`AudioBoundaryAssembler`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoudnessMode {
+    /// Bypass leveling completely: zero gain modification, zero limiter intervention, and zero
+    /// extra frame buffering delay (used for short single-chunk utterances and self-checks).
+    Bypass,
+    /// Streaming bounded audiobook loudness leveling (`-21 dBFS` target, `±6 dB` clamp,
+    /// active-speech gated) to keep multi-chunk / audiobook streams consistent across chunks.
+    AudiobookBounded,
+}
+
+impl LoudnessMode {
+    /// Unified stream-plan policy shared across TTS pipelines:
+    /// - Public self-check probes always bypass leveling so diagnostics inspect raw acoustics.
+    /// - Multi-chunk reading/audiobook streams (`planned_chunks > 1`) enable bounded leveling.
+    /// - Single-chunk short utterances bypass leveling to preserve original PCM bit-for-bit.
+    pub fn for_stream_plan(planned_chunks: usize, is_self_check: bool) -> Self {
+        if !is_self_check && planned_chunks > 1 {
+            Self::AudiobookBounded
+        } else {
+            Self::Bypass
+        }
+    }
+}
+
 pub struct AudioBoundaryAssembler {
     resampler: StreamingResampler,
     trimmer: StreamingSilenceTrimmer,
@@ -138,15 +163,28 @@ impl AudioBoundaryAssembler {
         }
     }
 
-    /// Enable streaming bounded loudness leveling (`-21 dBFS` target, `±6 dB` clamp, active-speech
-    /// gated) across chunks within this stream.
+    /// Configure streaming loudness leveling according to [`LoudnessMode`].
     ///
-    /// When enabled, the leveler owns gain adjustment and C1 soft peak limiting; any manual
-    /// `gain_db` passed to `push_native` / `finish_chunk*` is bypassed to avoid double-boost
-    /// stacking (`> 6 dB`) or double soft-limiting.
-    pub fn with_audiobook_loudness_leveling(mut self) -> Self {
-        self.leveler = Some(BoundedLoudnessLeveler::new(self.output_hz as usize));
+    /// When [`LoudnessMode::AudiobookBounded`] is active, the leveler owns gain adjustment and
+    /// C1 soft peak limiting; any manual `gain_db` passed to `push_native` / `finish_chunk*` is
+    /// bypassed to avoid double-boost stacking (`> 6 dB`) or double soft-limiting.
+    pub fn with_loudness_mode(mut self, mode: LoudnessMode) -> Self {
+        self.leveler = match mode {
+            LoudnessMode::Bypass => None,
+            LoudnessMode::AudiobookBounded => {
+                Some(BoundedLoudnessLeveler::new(self.output_hz as usize))
+            }
+        };
         self
+    }
+
+    /// Active loudness leveling mode for this assembler.
+    pub fn loudness_mode(&self) -> LoudnessMode {
+        if self.leveler.is_some() {
+            LoudnessMode::AudiobookBounded
+        } else {
+            LoudnessMode::Bypass
+        }
     }
 
     pub fn output_hz(&self) -> u32 {
@@ -587,6 +625,54 @@ mod tests {
     }
 
     #[test]
+    fn loudness_mode_stream_plan_bypasses_single_chunk_and_self_check() {
+        assert_eq!(LoudnessMode::for_stream_plan(0, false), LoudnessMode::Bypass);
+        assert_eq!(LoudnessMode::for_stream_plan(1, false), LoudnessMode::Bypass);
+        assert_eq!(
+            LoudnessMode::for_stream_plan(2, false),
+            LoudnessMode::AudiobookBounded
+        );
+        assert_eq!(LoudnessMode::for_stream_plan(2, true), LoudnessMode::Bypass);
+        assert_eq!(LoudnessMode::for_stream_plan(8, true), LoudnessMode::Bypass);
+
+        let sr = 24_000u32;
+        let sub_frame = voiced_sine(sr, 10, 300.0, 0.25);
+        let mut raw = AudioBoundaryAssembler::new(sr, sr, 1.0);
+        let mut bypass =
+            AudioBoundaryAssembler::new(sr, sr, 1.0).with_loudness_mode(LoudnessMode::Bypass);
+        assert_eq!(bypass.loudness_mode(), LoudnessMode::Bypass);
+
+        let mut obs = NoopBoundaryObserver;
+        let mut raw_bytes = Vec::new();
+        let mut bypass_bytes = Vec::new();
+        raw.push_native(&sub_frame, 0.0, &mut obs, &mut |b| {
+            raw_bytes.extend_from_slice(&b);
+            Ok(())
+        })
+        .unwrap();
+        bypass
+            .push_native(&sub_frame, 0.0, &mut obs, &mut |b| {
+                bypass_bytes.extend_from_slice(&b);
+                Ok(())
+            })
+            .unwrap();
+        // Bypass mode introduces zero <20 ms frame buffering and matches raw PCM bit-for-bit.
+        assert_eq!(bypass_bytes, raw_bytes);
+        raw.finish_chunk(BreakKind::End, 1.0, 0.0, &mut obs, &mut |b| {
+            raw_bytes.extend_from_slice(&b);
+            Ok(())
+        })
+        .unwrap();
+        bypass
+            .finish_chunk(BreakKind::End, 1.0, 0.0, &mut obs, &mut |b| {
+                bypass_bytes.extend_from_slice(&b);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(bypass_bytes, raw_bytes);
+    }
+
+    #[test]
     fn audiobook_loudness_leveling_converges_chunks_and_preserves_pauses() {
         let sr = 24_000u32;
         let ms = |n: usize| (sr as usize * n) / 1000;
@@ -603,11 +689,8 @@ mod tests {
         let mut loud_chunk = voiced_sine(sr, 900, 310.0, amp_loud);
         loud_chunk.extend(std::iter::repeat_n(0.0f32, ms(100)));
 
-        let run_stream = |chunk: &[f32], leveling: bool| -> Vec<u8> {
-            let mut asm = AudioBoundaryAssembler::new(sr, sr, 1.0);
-            if leveling {
-                asm = asm.with_audiobook_loudness_leveling();
-            }
+        let run_stream = |chunk: &[f32], mode: LoudnessMode| -> Vec<u8> {
+            let mut asm = AudioBoundaryAssembler::new(sr, sr, 1.0).with_loudness_mode(mode);
             let mut obs = NoopBoundaryObserver;
             let mut out = Vec::new();
             for part in chunk.chunks(317) {
@@ -625,9 +708,9 @@ mod tests {
             out
         };
 
-        let quiet_raw = run_stream(&quiet_chunk, false);
-        let quiet_lvl = run_stream(&quiet_chunk, true);
-        let loud_lvl = run_stream(&loud_chunk, true);
+        let quiet_raw = run_stream(&quiet_chunk, LoudnessMode::Bypass);
+        let quiet_lvl = run_stream(&quiet_chunk, LoudnessMode::AudiobookBounded);
+        let loud_lvl = run_stream(&loud_chunk, LoudnessMode::AudiobookBounded);
 
         // Exact sample count and pause duration must stay invariant when leveling is enabled.
         assert_eq!(quiet_lvl.len(), quiet_raw.len());
@@ -643,7 +726,9 @@ mod tests {
         assert!((q_db - l_db).abs() < 0.6, "spread={:.2} dB", (q_db - l_db).abs());
 
         // Consecutive chunks inside one stream keep the learned gain; explicit reset() clears it.
-        let mut asm = AudioBoundaryAssembler::new(sr, sr, 1.0).with_audiobook_loudness_leveling();
+        let mut asm = AudioBoundaryAssembler::new(sr, sr, 1.0)
+            .with_loudness_mode(LoudnessMode::AudiobookBounded);
+        assert_eq!(asm.loudness_mode(), LoudnessMode::AudiobookBounded);
         let mut obs = NoopBoundaryObserver;
         let mut first = Vec::new();
         let mut second = Vec::new();
@@ -677,7 +762,8 @@ mod tests {
 
         // Manual non-zero gain_db must not stack on top of active audiobook leveling.
         let mut stacked = Vec::new();
-        let mut asm_stack = AudioBoundaryAssembler::new(sr, sr, 1.0).with_audiobook_loudness_leveling();
+        let mut asm_stack = AudioBoundaryAssembler::new(sr, sr, 1.0)
+            .with_loudness_mode(LoudnessMode::AudiobookBounded);
         asm_stack
             .push_native(&quiet_chunk, 6.0, &mut obs, &mut |b| {
                 stacked.extend_from_slice(&b);
