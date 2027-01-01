@@ -140,6 +140,10 @@ impl AudioBoundaryAssembler {
 
     /// Enable streaming bounded loudness leveling (`-21 dBFS` target, `±6 dB` clamp, active-speech
     /// gated) across chunks within this stream.
+    ///
+    /// When enabled, the leveler owns gain adjustment and C1 soft peak limiting; any manual
+    /// `gain_db` passed to `push_native` / `finish_chunk*` is bypassed to avoid double-boost
+    /// stacking (`> 6 dB`) or double soft-limiting.
     pub fn with_audiobook_loudness_leveling(mut self) -> Self {
         self.leveler = Some(BoundedLoudnessLeveler::new(self.output_hz as usize));
         self
@@ -168,11 +172,11 @@ impl AudioBoundaryAssembler {
         };
         // Track tail silence before loudness leveling so silence accounting stays invariant to gain.
         self.tail_tracker.push(&scaled);
-        let leveled = match self.leveler.as_mut() {
-            Some(leveler) => leveler.push(&scaled),
-            None => scaled,
+        let (leveled, effective_gain_db) = match self.leveler.as_mut() {
+            Some(leveler) => (leveler.push(&scaled), 0.0),
+            None => (scaled, gain_db),
         };
-        emit_pcm16(&leveled, gain_db, emit)
+        emit_pcm16(&leveled, effective_gain_db, emit)
     }
 
     /// Flush all per-chunk DSP buffers, emit trailing PCM16, append the rate-scaled semantic
@@ -217,15 +221,15 @@ impl AudioBoundaryAssembler {
         };
         self.tail_tracker.push(&out_tail);
         let emitted_tail_silence_samples = self.tail_tracker.finish();
-        let leveled_tail = match self.leveler.as_mut() {
+        let (leveled_tail, effective_gain_db) = match self.leveler.as_mut() {
             Some(leveler) => {
                 let mut out = leveler.push(&out_tail);
                 out.extend(leveler.flush_chunk());
-                out
+                (out, 0.0)
             }
-            None => out_tail,
+            None => (out_tail, gain_db),
         };
-        emit_pcm16(&leveled_tail, gain_db, emit)?;
+        emit_pcm16(&leveled_tail, effective_gain_db, emit)?;
 
         let clamped_ms = pause_ms.min(MAX_PAUSE_MS) as usize;
         let scaled_ms = scale_pause_ms(clamped_ms, pause_scale_rate);
@@ -670,5 +674,22 @@ mod tests {
             (reset_head_db - first_head_db).abs() < 0.1,
             "reset() must restore cold start ({reset_head_db:.2} vs {first_head_db:.2} dBFS)"
         );
+
+        // Manual non-zero gain_db must not stack on top of active audiobook leveling.
+        let mut stacked = Vec::new();
+        let mut asm_stack = AudioBoundaryAssembler::new(sr, sr, 1.0).with_audiobook_loudness_leveling();
+        asm_stack
+            .push_native(&quiet_chunk, 6.0, &mut obs, &mut |b| {
+                stacked.extend_from_slice(&b);
+                Ok(())
+            })
+            .unwrap();
+        asm_stack
+            .finish_chunk(BreakKind::Sentence, 1.0, 6.0, &mut obs, &mut |b| {
+                stacked.extend_from_slice(&b);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(stacked, quiet_lvl, "manual gain_db must be bypassed when leveler is active");
     }
 }

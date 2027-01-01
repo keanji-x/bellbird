@@ -1380,12 +1380,12 @@ pub(crate) fn f32_to_pcm16_le(samples: &[f32], out_bytes: &mut [u8]) -> usize {
 }
 
 /// C1-smooth soft peak limiter (linear below `0.88`, `tanh` soft ceiling approaching `0.985`).
-/// Non-finite inputs are sanitized to `0.0`.
+/// Preserves `±Inf -> ±0.985` saturation and maps `NaN -> 0.0`.
 #[inline]
 pub(crate) fn soft_limit_sample(x: f32) -> f32 {
     const KNEE: f32 = 0.88;
     const HEADROOM: f32 = 0.105; // KNEE + HEADROOM = 0.985 ceiling
-    if !x.is_finite() {
+    if x.is_nan() {
         return 0.0;
     }
     let ax = x.abs();
