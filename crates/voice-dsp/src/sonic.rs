@@ -1379,6 +1379,24 @@ pub(crate) fn f32_to_pcm16_le(samples: &[f32], out_bytes: &mut [u8]) -> usize {
     count * 2
 }
 
+/// C1-smooth soft peak limiter (linear below `0.88`, `tanh` soft ceiling approaching `0.985`).
+/// Non-finite inputs are sanitized to `0.0`.
+#[inline]
+pub(crate) fn soft_limit_sample(x: f32) -> f32 {
+    const KNEE: f32 = 0.88;
+    const HEADROOM: f32 = 0.105; // KNEE + HEADROOM = 0.985 ceiling
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let ax = x.abs();
+    if ax > KNEE {
+        let excess = (ax - KNEE) / HEADROOM;
+        x.signum() * (KNEE + HEADROOM * excess.tanh())
+    } else {
+        x
+    }
+}
+
 /// Apply a bounded per-sentence gain (in dB, clamped to `[-6.0, +6.0]`) followed by a C1-smooth
 /// soft peak limiter (linear below `0.88`, `tanh` soft ceiling approaching `0.985`) before
 /// converting directly to 16-bit Signed Little-Endian PCM bytes.
@@ -1392,17 +1410,10 @@ pub fn f32_to_pcm16_le_with_gain_limit(
     if !gain_db.is_finite() || gain_db.abs() < 1e-3 {
         return f32_to_pcm16_le(samples, out_bytes);
     }
-    const KNEE: f32 = 0.88;
-    const HEADROOM: f32 = 0.105; // KNEE + HEADROOM = 0.985 ceiling
     let linear_gain = 10.0f32.powf(gain_db.clamp(-6.0, 6.0) / 20.0);
     let count = samples.len().min(out_bytes.len() / 2);
     for i in 0..count {
-        let mut x = samples[i] * linear_gain;
-        let ax = x.abs();
-        if ax > KNEE {
-            let excess = (ax - KNEE) / HEADROOM;
-            x = x.signum() * (KNEE + HEADROOM * excess.tanh());
-        }
+        let x = soft_limit_sample(samples[i] * linear_gain);
         let q = (x.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
         let le = q.to_le_bytes();
         out_bytes[i * 2] = le[0];

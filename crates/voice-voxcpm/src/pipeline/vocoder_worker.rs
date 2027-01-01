@@ -251,7 +251,8 @@ pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), Vo
         emitted_any_pcm: &ctx.emitted_any_pcm,
         total_pcm_samples: &ctx.total_pcm_samples,
     };
-    let mut boundary = AudioBoundaryAssembler::new(ctx.native_sr, ctx.output_hz, ctx.speech_rate);
+    let mut boundary = AudioBoundaryAssembler::new(ctx.native_sr, ctx.output_hz, ctx.speech_rate)
+        .with_audiobook_loudness_leveling();
     let mut emitted_first = false;
     let mut batch_buf: Vec<f32> = Vec::new();
     let mut silence_watchdog = SilenceWatchdog::default();

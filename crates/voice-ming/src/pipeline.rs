@@ -703,7 +703,8 @@ impl VoicePipeline for MingPipeline {
                 let mut first_emit_recorded = false;
                 let mut run = || -> Result<(), TtsError> {
                     let cpu = PoolCpuBackend::new(&pool);
-                    let mut boundary = AudioBoundaryAssembler::new(44100, rate, clamped_rate);
+                    let mut boundary = AudioBoundaryAssembler::new(44100, rate, clamped_rate)
+                        .with_audiobook_loudness_leveling();
                     let mut obs = NoopBoundaryObserver;
                     let mut wave_frag = Fragment::new(resident.wave.clone(), base_hint);
                     let lm = weights.borrow_dependent();

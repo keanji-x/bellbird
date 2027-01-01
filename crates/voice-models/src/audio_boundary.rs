@@ -9,8 +9,8 @@
 
 use voice_contract::TtsError;
 use voice_dsp::{
-    f32_to_pcm16_le_with_gain_limit, is_low_energy_silence, scale_pause_ms, SonicStreamScaler,
-    StreamingResampler, StreamingSilenceTrimmer,
+    f32_to_pcm16_le_with_gain_limit, is_low_energy_silence, scale_pause_ms,
+    BoundedLoudnessLeveler, SonicStreamScaler, StreamingResampler, StreamingSilenceTrimmer,
 };
 
 use crate::text_frontend::BreakKind;
@@ -113,6 +113,7 @@ pub struct AudioBoundaryAssembler {
     trimmer: StreamingSilenceTrimmer,
     scaler: SonicStreamScaler,
     tail_tracker: TailSilenceTracker,
+    leveler: Option<BoundedLoudnessLeveler>,
     output_hz: u32,
     speech_rate: f32,
     use_rate: bool,
@@ -130,10 +131,18 @@ impl AudioBoundaryAssembler {
             trimmer: StreamingSilenceTrimmer::new(output_hz as usize),
             scaler: SonicStreamScaler::new(output_hz as usize),
             tail_tracker: TailSilenceTracker::new(output_hz),
+            leveler: None,
             output_hz,
             speech_rate: rate,
             use_rate: (rate - 1.0).abs() >= 1e-3,
         }
+    }
+
+    /// Enable streaming bounded loudness leveling (`-21 dBFS` target, `±6 dB` clamp, active-speech
+    /// gated) across chunks within this stream.
+    pub fn with_audiobook_loudness_leveling(mut self) -> Self {
+        self.leveler = Some(BoundedLoudnessLeveler::new(self.output_hz as usize));
+        self
     }
 
     pub fn output_hz(&self) -> u32 {
@@ -157,8 +166,13 @@ impl AudioBoundaryAssembler {
         } else {
             trimmed
         };
+        // Track tail silence before loudness leveling so silence accounting stays invariant to gain.
         self.tail_tracker.push(&scaled);
-        emit_pcm16(&scaled, gain_db, emit)
+        let leveled = match self.leveler.as_mut() {
+            Some(leveler) => leveler.push(&scaled),
+            None => scaled,
+        };
+        emit_pcm16(&leveled, gain_db, emit)
     }
 
     /// Flush all per-chunk DSP buffers, emit trailing PCM16, append the rate-scaled semantic
@@ -203,7 +217,15 @@ impl AudioBoundaryAssembler {
         };
         self.tail_tracker.push(&out_tail);
         let emitted_tail_silence_samples = self.tail_tracker.finish();
-        emit_pcm16(&out_tail, gain_db, emit)?;
+        let leveled_tail = match self.leveler.as_mut() {
+            Some(leveler) => {
+                let mut out = leveler.push(&out_tail);
+                out.extend(leveler.flush_chunk());
+                out
+            }
+            None => out_tail,
+        };
+        emit_pcm16(&leveled_tail, gain_db, emit)?;
 
         let clamped_ms = pause_ms.min(MAX_PAUSE_MS) as usize;
         let scaled_ms = scale_pause_ms(clamped_ms, pause_scale_rate);
@@ -215,15 +237,24 @@ impl AudioBoundaryAssembler {
             emit(vec![0u8; effective_pause_samples * AUDIO_BYTES_PER_SAMPLE])?;
         }
 
-        self.reset();
+        // Reset per-chunk DSP state while preserving the learned loudness envelope across chunks
+        // of the same stream.
+        self.reset_chunk_dsp();
         Ok(())
     }
 
-    pub fn reset(&mut self) {
+    fn reset_chunk_dsp(&mut self) {
         self.resampler.reset();
         self.trimmer.reset();
         self.scaler.reset();
         self.tail_tracker.reset();
+    }
+
+    pub fn reset(&mut self) {
+        self.reset_chunk_dsp();
+        if let Some(leveler) = self.leveler.as_mut() {
+            leveler.reset();
+        }
     }
 }
 
@@ -548,6 +579,96 @@ mod tests {
             sentence_len - base_len,
             ms(BreakKind::Sentence.default_pause_ms() as usize),
             "whisper pause was eaten by tail-silence accounting"
+        );
+    }
+
+    #[test]
+    fn audiobook_loudness_leveling_converges_chunks_and_preserves_pauses() {
+        let sr = 24_000u32;
+        let ms = |n: usize| (sr as usize * n) / 1000;
+        let rms_dbfs = |s: &[f32]| -> f32 {
+            let msq = s.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / s.len().max(1) as f64;
+            (10.0 * msq.max(1e-12).log10()) as f32
+        };
+
+        // Quiet (-26 dBFS) vs loud (-16 dBFS) speech chunks with trailing silence.
+        let amp_quiet = 10.0_f32.powf(-26.0 / 20.0) * std::f32::consts::SQRT_2;
+        let amp_loud = 10.0_f32.powf(-16.0 / 20.0) * std::f32::consts::SQRT_2;
+        let mut quiet_chunk = voiced_sine(sr, 900, 260.0, amp_quiet);
+        quiet_chunk.extend(std::iter::repeat_n(0.0f32, ms(100)));
+        let mut loud_chunk = voiced_sine(sr, 900, 310.0, amp_loud);
+        loud_chunk.extend(std::iter::repeat_n(0.0f32, ms(100)));
+
+        let run_stream = |chunk: &[f32], leveling: bool| -> Vec<u8> {
+            let mut asm = AudioBoundaryAssembler::new(sr, sr, 1.0);
+            if leveling {
+                asm = asm.with_audiobook_loudness_leveling();
+            }
+            let mut obs = NoopBoundaryObserver;
+            let mut out = Vec::new();
+            for part in chunk.chunks(317) {
+                asm.push_native(part, 0.0, &mut obs, &mut |b| {
+                    out.extend_from_slice(&b);
+                    Ok(())
+                })
+                .unwrap();
+            }
+            asm.finish_chunk(BreakKind::Sentence, 1.0, 0.0, &mut obs, &mut |b| {
+                out.extend_from_slice(&b);
+                Ok(())
+            })
+            .unwrap();
+            out
+        };
+
+        let quiet_raw = run_stream(&quiet_chunk, false);
+        let quiet_lvl = run_stream(&quiet_chunk, true);
+        let loud_lvl = run_stream(&loud_chunk, true);
+
+        // Exact sample count and pause duration must stay invariant when leveling is enabled.
+        assert_eq!(quiet_lvl.len(), quiet_raw.len());
+        assert_eq!(loud_lvl.len(), quiet_raw.len());
+
+        // Compare steady active slice [400 ms .. 850 ms] of both leveled outputs.
+        let q_pcm = pcm16_to_f32(&quiet_lvl);
+        let l_pcm = pcm16_to_f32(&loud_lvl);
+        let q_db = rms_dbfs(&q_pcm[ms(400)..ms(850)]);
+        let l_db = rms_dbfs(&l_pcm[ms(400)..ms(850)]);
+        assert!((q_db - (-21.0)).abs() < 0.6, "quiet leveled={q_db:.2} dBFS");
+        assert!((l_db - (-21.0)).abs() < 0.6, "loud leveled={l_db:.2} dBFS");
+        assert!((q_db - l_db).abs() < 0.6, "spread={:.2} dB", (q_db - l_db).abs());
+
+        // Consecutive chunks inside one stream keep the learned gain; explicit reset() clears it.
+        let mut asm = AudioBoundaryAssembler::new(sr, sr, 1.0).with_audiobook_loudness_leveling();
+        let mut obs = NoopBoundaryObserver;
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        let mut after_reset = Vec::new();
+        for (buf, do_reset) in [(&mut first, false), (&mut second, true), (&mut after_reset, false)] {
+            asm.push_native(&quiet_chunk[..ms(600)], 0.0, &mut obs, &mut |b| {
+                buf.extend_from_slice(&b);
+                Ok(())
+            })
+            .unwrap();
+            asm.finish_chunk(BreakKind::End, 1.0, 0.0, &mut obs, &mut |b| {
+                buf.extend_from_slice(&b);
+                Ok(())
+            })
+            .unwrap();
+            if do_reset {
+                asm.reset();
+            }
+        }
+        let first_head_db = rms_dbfs(&pcm16_to_f32(&first)[ms(20)..ms(120)]);
+        let second_head_db = rms_dbfs(&pcm16_to_f32(&second)[ms(20)..ms(120)]);
+        let reset_head_db = rms_dbfs(&pcm16_to_f32(&after_reset)[ms(20)..ms(120)]);
+        assert!(
+            second_head_db > first_head_db + 2.0,
+            "second chunk head ({second_head_db:.2} dBFS) should inherit learned boost over cold first ({first_head_db:.2} dBFS)"
+        );
+        assert!(
+            (reset_head_db - first_head_db).abs() < 0.1,
+            "reset() must restore cold start ({reset_head_db:.2} vs {first_head_db:.2} dBFS)"
         );
     }
 }

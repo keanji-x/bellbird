@@ -3,11 +3,17 @@
 //! and center-cropped inverse STFT.
 
 pub mod istft;
+pub mod loudness;
 pub mod music_dsp;
 pub mod resample;
 pub mod sonic;
 
 pub use istft::{InverseStft, StereoIstft, StreamingIstft, StreamingStereoIstft};
+pub use loudness::{
+    BoundedLoudnessLeveler, AUDIOBOOK_ACTIVE_GATE_RMS, AUDIOBOOK_EMA_ALPHA,
+    AUDIOBOOK_MAX_GAIN_DB, AUDIOBOOK_SLEW_DB_PER_FRAME, AUDIOBOOK_TARGET_RMS_DBFS,
+    AUDIOBOOK_WARMUP_ACTIVE_FRAMES,
+};
 pub use music_dsp::{
     apply_cosine_fade_in_stereo_pcm16_in_place, apply_cosine_fade_out_stereo_pcm16_in_place,
     check_stereo_pcm16_health, encode_stereo_wav_header, equal_power_crossfade_stereo_pcm16,
