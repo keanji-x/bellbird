@@ -94,24 +94,7 @@ impl LevelerCore {
         }
     }
 
-    fn apply_ramp(slice: &[f32], start_gain: f32, end_gain: f32, out: &mut Vec<f32>) {
-        if slice.is_empty() {
-            return;
-        }
-        if (start_gain - end_gain).abs() < 1e-6 {
-            Self::apply_constant(slice, end_gain, out);
-            return;
-        }
-        let inv_len = 1.0 / (slice.len() as f32);
-        let span = end_gain - start_gain;
-        for (i, &s) in slice.iter().enumerate() {
-            let g = start_gain + span * ((i + 1) as f32 * inv_len);
-            let finite = if s.is_finite() { s } else { 0.0 };
-            out.push(soft_limit_sample(finite * g));
-        }
-    }
-
-    fn apply_ramp_chained(
+    fn apply_ramp(
         first: &[f32],
         second: &[f32],
         start_gain: f32,
@@ -148,7 +131,13 @@ impl LevelerCore {
         let release_db = self.speech_gain_db.min(0.0);
         let release_gain = 10.0_f32.powf(release_db / 20.0);
         if !self.pending_tail.is_empty() {
-            Self::apply_ramp(&self.pending_tail, self.prev_linear_gain, release_gain, out);
+            Self::apply_ramp(
+                &self.pending_tail,
+                &[],
+                self.prev_linear_gain,
+                release_gain,
+                out,
+            );
             self.pending_tail.clear();
         }
         self.applied_gain_db = release_db;
@@ -191,18 +180,20 @@ impl LevelerCore {
 
             let start_gain = self.prev_linear_gain;
             let end_gain = 10.0_f32.powf(self.speech_gain_db / 20.0);
+            let attack_len = self.frame_len.saturating_sub(self.gate_ramp_len);
             if hold_tail {
                 // Next full frame is active speech: emit previous active tail at constant gain.
                 self.flush_pending_tail_constant(out);
                 let body_len = slice.len().saturating_sub(self.gate_ramp_len);
-                Self::apply_ramp(&slice[..body_len], start_gain, end_gain, out);
+                Self::apply_ramp(&slice[..body_len], &[], start_gain, end_gain, out);
                 self.pending_tail.extend_from_slice(&slice[body_len..]);
                 self.applied_gain_db = self.speech_gain_db;
                 self.prev_linear_gain = end_gain;
             } else {
                 // Chunk flush: treat `pending_tail` + active `slice` as one contiguous tail stream
                 // and place the smooth release ramp across the final `min(total, gate_ramp_len)`
-                // samples so short remainders (even 1 sample) never jump inside `flush_chunk`.
+                // samples. Cap any attack recovery over `s_keep` proportionally to `attack_len`
+                // so a short active tail after a below-gate frame never jumps in 1 sample.
                 let p = self.pending_tail.len();
                 let total = p + slice.len();
                 let release_len = total.min(self.gate_ramp_len);
@@ -210,16 +201,22 @@ impl LevelerCore {
                 let p_keep = p.min(ramp_start);
                 let s_keep = ramp_start.saturating_sub(p);
 
-                Self::apply_constant(&self.pending_tail[..p_keep], start_gain, out);
-                Self::apply_ramp(&slice[..s_keep], start_gain, end_gain, out);
+                let peak_gain = if s_keep > 0 {
+                    let frac = (s_keep as f32 / attack_len.max(1) as f32).min(1.0);
+                    start_gain + (end_gain - start_gain) * frac
+                } else {
+                    start_gain
+                };
 
-                let release_start_gain = if s_keep > 0 { end_gain } else { start_gain };
+                Self::apply_constant(&self.pending_tail[..p_keep], start_gain, out);
+                Self::apply_ramp(&slice[..s_keep], &[], start_gain, peak_gain, out);
+
                 let release_db = self.speech_gain_db.min(0.0);
                 let release_gain = 10.0_f32.powf(release_db / 20.0);
-                Self::apply_ramp_chained(
+                Self::apply_ramp(
                     &self.pending_tail[p_keep..],
                     &slice[s_keep..],
-                    release_start_gain,
+                    peak_gain,
                     release_gain,
                     out,
                 );
@@ -546,6 +543,52 @@ mod tests {
                 (chunk2_out[0] - last_chunk1).abs() < 1e-5,
                 "cross-flush discontinuity (rem={rem_samples}): {last_chunk1:.6} -> {:.6}",
                 chunk2_out[0]
+            );
+        }
+    }
+
+    #[test]
+    fn below_gate_frame_into_short_active_flush_never_spikes() {
+        let sr = 24_000usize;
+        let frame_len = sr / 50; // 480 samples (20 ms)
+
+        // Below-gate frame ending with 0.04 so the input waveform itself is continuous into the
+        // following short active remainder of 0.04 samples (`pending_tail` empty, applied = 0 dB,
+        // `speech_gain_db` = +6 dB).
+        let mut below_gate = vec![0.0_f32; frame_len];
+        below_gate[frame_len - 1] = 0.04;
+
+        for rem_samples in [1usize, 24, 25, frame_len / 2] {
+            let mut lvl = BoundedLoudnessLeveler::new(sr);
+            let warmup = vec![0.04_f32; 12 * frame_len];
+            let mut out = lvl.push(&warmup);
+            assert!(lvl.current_gain_db() > 5.5);
+
+            out.extend(lvl.push(&below_gate));
+            assert_eq!(lvl.current_gain_db(), 0.0);
+
+            let active_rem = vec![0.04_f32; rem_samples];
+            let rem_start = out.len();
+            out.extend(lvl.push(&active_rem));
+            out.extend(lvl.flush_chunk());
+
+            assert_eq!(out.len(), warmup.len() + below_gate.len() + rem_samples);
+            assert_eq!(lvl.current_gain_db(), 0.0);
+            assert!(lvl.estimated_gain_db() > 5.0);
+
+            // Inspect from the final sample of `below_gate` (0.04) across the entire flushed
+            // active remainder: must never jump from 0 dB to +6 dB in a single sample.
+            let max_step = out[rem_start - 1..]
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_step < 0.003,
+                "single-sample spike after below-gate frame for rem={rem_samples}: max_step={max_step:.6}"
+            );
+            assert!(
+                (*out.last().unwrap() - 0.04).abs() < 1e-5,
+                "flush tail did not finish at unity 0.04 for rem={rem_samples}"
             );
         }
     }
