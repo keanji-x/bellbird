@@ -111,6 +111,31 @@ impl LevelerCore {
         }
     }
 
+    fn apply_ramp_chained(
+        first: &[f32],
+        second: &[f32],
+        start_gain: f32,
+        end_gain: f32,
+        out: &mut Vec<f32>,
+    ) {
+        let total = first.len() + second.len();
+        if total == 0 {
+            return;
+        }
+        if (start_gain - end_gain).abs() < 1e-6 {
+            Self::apply_constant(first, end_gain, out);
+            Self::apply_constant(second, end_gain, out);
+            return;
+        }
+        let inv_len = 1.0 / (total as f32);
+        let span = end_gain - start_gain;
+        for (i, &s) in first.iter().chain(second.iter()).enumerate() {
+            let g = start_gain + span * ((i + 1) as f32 * inv_len);
+            let finite = if s.is_finite() { s } else { 0.0 };
+            out.push(soft_limit_sample(finite * g));
+        }
+    }
+
     fn flush_pending_tail_constant(&mut self, out: &mut Vec<f32>) {
         if self.pending_tail.is_empty() {
             return;
@@ -146,9 +171,6 @@ impl LevelerCore {
         let msq = sum_sq / (slice.len() as f64);
 
         if msq >= ACTIVE_GATE_MEAN_SQ {
-            // Next slice is active speech: emit previous active tail at constant gain.
-            self.flush_pending_tail_constant(out);
-
             if slice.len() == self.frame_len || self.active_frames == 0 {
                 if self.active_frames < AUDIOBOOK_WARMUP_ACTIVE_FRAMES {
                     self.active_frames += 1;
@@ -169,21 +191,39 @@ impl LevelerCore {
 
             let start_gain = self.prev_linear_gain;
             let end_gain = 10.0_f32.powf(self.speech_gain_db / 20.0);
-            let body_len = slice.len().saturating_sub(self.gate_ramp_len);
             if hold_tail {
+                // Next full frame is active speech: emit previous active tail at constant gain.
+                self.flush_pending_tail_constant(out);
+                let body_len = slice.len().saturating_sub(self.gate_ramp_len);
                 Self::apply_ramp(&slice[..body_len], start_gain, end_gain, out);
                 self.pending_tail.extend_from_slice(&slice[body_len..]);
                 self.applied_gain_db = self.speech_gain_db;
                 self.prev_linear_gain = end_gain;
             } else {
-                // Chunk flush: smoothly ramp any positive boost down to <= 0 dB across the final
-                // <= 1 ms tail so inter-chunk silence or a below-gate next chunk never sees a
-                // step discontinuity, while preserving `speech_gain_db` / `estimated_gain_db`.
-                Self::apply_ramp(&slice[..body_len], start_gain, end_gain, out);
-                let tail_start = if body_len == 0 { start_gain } else { end_gain };
+                // Chunk flush: treat `pending_tail` + active `slice` as one contiguous tail stream
+                // and place the smooth release ramp across the final `min(total, gate_ramp_len)`
+                // samples so short remainders (even 1 sample) never jump inside `flush_chunk`.
+                let p = self.pending_tail.len();
+                let total = p + slice.len();
+                let release_len = total.min(self.gate_ramp_len);
+                let ramp_start = total - release_len;
+                let p_keep = p.min(ramp_start);
+                let s_keep = ramp_start.saturating_sub(p);
+
+                Self::apply_constant(&self.pending_tail[..p_keep], start_gain, out);
+                Self::apply_ramp(&slice[..s_keep], start_gain, end_gain, out);
+
+                let release_start_gain = if s_keep > 0 { end_gain } else { start_gain };
                 let release_db = self.speech_gain_db.min(0.0);
                 let release_gain = 10.0_f32.powf(release_db / 20.0);
-                Self::apply_ramp(&slice[body_len..], tail_start, release_gain, out);
+                Self::apply_ramp_chained(
+                    &self.pending_tail[p_keep..],
+                    &slice[s_keep..],
+                    release_start_gain,
+                    release_gain,
+                    out,
+                );
+                self.pending_tail.clear();
                 self.applied_gain_db = release_db;
                 self.prev_linear_gain = release_gain;
             }
@@ -451,56 +491,61 @@ mod tests {
     fn cross_flush_chunk_into_below_gate_frame_is_continuous_and_preserves_envelope() {
         let sr = 24_000usize;
         let frame_len = sr / 50; // 480 samples (20 ms)
-        let quiet_speech = sine(sr, 600, 220.0, -27.0);
 
         // Next chunk begins with a below-gate frame whose sample 0 matches the previous chunk's
         // final level (0.04) and remaining 479 samples are 0.0 (RMS = 0.04 / sqrt(480) < 0.01).
         let mut below_gate_next = vec![0.0_f32; frame_len];
         below_gate_next[0] = 0.04;
 
-        // Case 1: Chunk 1 ends on an exact 20 ms active boundary (remainder empty, pending_tail held).
-        // Case 2: Chunk 1 ends with a 10 ms active remainder (240 samples).
-        for trailing_active_samples in [frame_len, frame_len / 2] {
-            let mut lvl = BoundedLoudnessLeveler::new(sr);
-            let _ = lvl.push(&quiet_speech);
-            assert!(lvl.current_gain_db() > 5.5);
+        // Warm with 12 full 20 ms frames of constant 0.04 (-28 dBFS -> +6 dB boost), plus
+        // trailing active remainder sizes covering exact frame boundary (0), short remainders
+        // spanning pending_tail (1, 23, 24), and longer remainders (25, 240).
+        for rem_samples in [0usize, 1, 23, 24, 25, frame_len / 2] {
+            let input_len = 12 * frame_len + rem_samples;
+            let active_in = vec![0.04_f32; input_len];
 
-            let active_end = vec![0.04_f32; trailing_active_samples];
-            let mut chunk1_tail = lvl.push(&active_end);
-            chunk1_tail.extend(lvl.flush_chunk());
+            let mut lvl = BoundedLoudnessLeveler::new(sr);
+            let mut chunk1 = lvl.push(&active_in);
+            assert!(lvl.current_gain_db() > 5.5);
+            chunk1.extend(lvl.flush_chunk());
+            assert_eq!(
+                chunk1.len(),
+                input_len,
+                "sample count mismatch for rem_samples={rem_samples}"
+            );
             assert_eq!(
                 lvl.current_gain_db(),
                 0.0,
-                "flush_chunk must release positive boost to 0 dB"
+                "flush_chunk must release positive boost to 0 dB (rem_samples={rem_samples})"
             );
             assert!(
                 lvl.estimated_gain_db() > 5.0,
                 "flush_chunk must preserve learned speech estimate"
             );
 
-            let chunk2_out = lvl.push(&below_gate_next);
-            assert_eq!(chunk2_out, below_gate_next);
-
-            // Final sample emitted by flush_chunk meets sample 0 of the below-gate next chunk
-            // seamlessly at 0.04 (no ~0.0798 -> 0.04 step jump).
-            let last_chunk1 = *chunk1_tail.last().unwrap();
-            assert!(
-                (last_chunk1 - 0.04).abs() < 1e-5,
-                "expected seamless 0.04 end of flush_chunk, got {last_chunk1:.6}"
-            );
-            assert!(
-                (chunk2_out[0] - last_chunk1).abs() < 1e-5,
-                "cross-flush discontinuity: {last_chunk1:.6} -> {:.6}",
-                chunk2_out[0]
-            );
-            let ramp_start = chunk1_tail.len().saturating_sub(sr / 1000 + 1);
-            let max_ramp_step = chunk1_tail[ramp_start..]
+            // Check the entire chunk1 output (including inside flush_chunk) for zero jumps.
+            let max_chunk1_step = chunk1
                 .windows(2)
                 .map(|w| (w[1] - w[0]).abs())
                 .fold(0.0_f32, f32::max);
             assert!(
-                max_ramp_step < 0.003,
-                "release ramp across flush tail was not smooth: max_step={max_ramp_step:.6}"
+                max_chunk1_step < 0.003,
+                "step jump inside chunk1/flush_chunk for rem_samples={rem_samples}: max_step={max_chunk1_step:.6}"
+            );
+
+            // Final sample emitted by flush_chunk meets sample 0 of the below-gate next chunk
+            // seamlessly at 0.04 (no ~0.0798 -> 0.04 step jump).
+            let chunk2_out = lvl.push(&below_gate_next);
+            assert_eq!(chunk2_out, below_gate_next);
+            let last_chunk1 = *chunk1.last().unwrap();
+            assert!(
+                (last_chunk1 - 0.04).abs() < 1e-5,
+                "expected seamless 0.04 end of flush_chunk (rem={rem_samples}), got {last_chunk1:.6}"
+            );
+            assert!(
+                (chunk2_out[0] - last_chunk1).abs() < 1e-5,
+                "cross-flush discontinuity (rem={rem_samples}): {last_chunk1:.6} -> {:.6}",
+                chunk2_out[0]
             );
         }
     }
