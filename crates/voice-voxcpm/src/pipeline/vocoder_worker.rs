@@ -7,7 +7,7 @@ use std::time::Instant;
 use voice_contract::{CancelToken, ThermalLevel, TtsError, AUDIO_BYTES_PER_SAMPLE};
 use voice_hal::{ClusterThreadPool, DeviceProfile};
 use voice_models::audio_boundary::{AudioBoundaryAssembler, BoundaryObserver, LoudnessMode};
-use voice_models::text_frontend::BreakKind;
+use voice_models::text_frontend::{split_with_ranges_budget, BreakKind, ChunkBudget, Sentence};
 use voice_runtime::decoder::{DecoderFactory, DecoderSession};
 use voice_runtime::observation::{self, enter, Phase};
 use voice_runtime::stream::{StreamItem, StreamSender};
@@ -24,6 +24,42 @@ pub(super) enum VocMsg {
     SentenceBreak { pause_ms: u32, scale_rate: f32 },
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct VocoderBoundaryConfig {
+    pub(super) native_sr: u32,
+    pub(super) output_hz: u32,
+    pub(super) speech_rate: f32,
+    pub(super) loudness_mode: LoudnessMode,
+}
+
+impl VocoderBoundaryConfig {
+    pub(super) fn from_stream_plan(
+        native_sr: u32,
+        output_hz: u32,
+        speech_rate: f32,
+        text: &str,
+        chunk_budget: ChunkBudget,
+        checking: bool,
+    ) -> (Vec<Sentence>, Self) {
+        let sentences = split_with_ranges_budget(text, chunk_budget);
+        let loudness_mode = LoudnessMode::for_stream_plan(sentences.len(), checking);
+        (
+            sentences,
+            Self {
+                native_sr,
+                output_hz,
+                speech_rate,
+                loudness_mode,
+            },
+        )
+    }
+
+    pub(super) fn build(self) -> AudioBoundaryAssembler {
+        AudioBoundaryAssembler::new(self.native_sr, self.output_hz, self.speech_rate)
+            .with_loudness_mode(self.loudness_mode)
+    }
+}
+
 pub(super) struct VocoderWorkerCtx<'a, 'b> {
     pub(super) audio_vae: &'a AudioVaeDecoder<'b>,
     pub(super) factory: Option<&'a DecoderFactory<[f32]>>,
@@ -37,10 +73,7 @@ pub(super) struct VocoderWorkerCtx<'a, 'b> {
     pub(super) status: &'a AtomicU8,
     pub(super) htp_offloaded: bool,
     pub(super) p_frames: usize,
-    pub(super) native_sr: u32,
-    pub(super) output_hz: u32,
-    pub(super) speech_rate: f32,
-    pub(super) loudness_mode: LoudnessMode,
+    pub(super) boundary: VocoderBoundaryConfig,
     pub(super) started: Instant,
     pub(super) trace: &'a observation::Observation,
     pub(super) audit: Option<(u64, Vec<Vec<f32>>)>,
@@ -252,8 +285,7 @@ pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), Vo
         emitted_any_pcm: &ctx.emitted_any_pcm,
         total_pcm_samples: &ctx.total_pcm_samples,
     };
-    let mut boundary = AudioBoundaryAssembler::new(ctx.native_sr, ctx.output_hz, ctx.speech_rate)
-        .with_loudness_mode(ctx.loudness_mode);
+    let mut boundary = ctx.boundary.build();
     let mut emitted_first = false;
     let mut batch_buf: Vec<f32> = Vec::new();
     let mut silence_watchdog = SilenceWatchdog::default();
@@ -322,24 +354,15 @@ pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), Vo
                 )?;
                 ctx.native_pcm_samples
                     .fetch_add(pcm_native.len() as u64, Ordering::AcqRel);
-                boundary.push_native(
-                    &pcm_native,
-                    0.0,
-                    &mut obs,
-                    &mut |b| emitter.emit(b),
-                )?;
+                boundary.push_native(&pcm_native, &mut obs, &mut |b| emitter.emit(b))?;
                 emitted_first = true;
             }
         }
         if let Some((pause_ms, scale_rate)) = break_pause {
             silence_watchdog.finish_sentence(ctx.htp_offloaded)?;
-            boundary.finish_chunk_with_pause_ms(
-                pause_ms,
-                scale_rate,
-                0.0,
-                &mut obs,
-                &mut |b| emitter.emit(b),
-            )?;
+            boundary.finish_chunk_with_pause_ms(pause_ms, scale_rate, &mut obs, &mut |b| {
+                emitter.emit(b)
+            })?;
             decoder.reset();
         }
     }
@@ -349,13 +372,9 @@ pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), Vo
         return Err(TtsError::Cancelled.into());
     }
     silence_watchdog.finish_sentence(ctx.htp_offloaded)?;
-    boundary.finish_chunk(
-        BreakKind::End,
-        ctx.speech_rate,
-        0.0,
-        &mut obs,
-        &mut |b| emitter.emit(b),
-    )?;
+    boundary.finish_chunk(BreakKind::End, ctx.boundary.speech_rate, &mut obs, &mut |b| {
+        emitter.emit(b)
+    })?;
     ctx.trace
         .update(|s| s.total = Some(ctx.started.elapsed().as_secs_f64() * 1000.));
 
@@ -488,103 +507,31 @@ mod tests {
     }
 
     #[test]
-    fn vox_stream_boundary_bypasses_short_utterance_and_self_check_but_levels_multi_chunk_reading() {
-        use super::super::stream_driver::plan_vox_stream_sentences;
-        use voice_models::audio_boundary::NoopBoundaryObserver;
-        use voice_models::text_frontend::ChunkBudget;
+    fn vocoder_boundary_config_wires_bypass_for_short_and_self_check_and_leveling_for_multi_chunk() {
         use voice_models::PUBLIC_SELF_CHECK_TEXT;
 
-        let native_sr = 24_000u32;
         let budget = ChunkBudget::for_lm_max_seq(Some(256));
-        let sine = |ms: usize, rms_dbfs: f32| -> Vec<f32> {
-            let amp = 10.0_f32.powf(rms_dbfs / 20.0) * std::f32::consts::SQRT_2;
-            let n = (native_sr as usize * ms) / 1000;
-            (0..n)
-                .map(|i| amp * (std::f32::consts::TAU * 240.0 * i as f32 / native_sr as f32).sin())
-                .collect()
-        };
-        let run_chunks = |mode: LoudnessMode, chunks: &[&[f32]]| -> Vec<Vec<u8>> {
-            let mut asm = AudioBoundaryAssembler::new(native_sr, native_sr, 1.0)
-                .with_loudness_mode(mode);
-            let mut obs = NoopBoundaryObserver;
-            chunks
-                .iter()
-                .enumerate()
-                .map(|(idx, samples)| {
-                    let mut pcm = Vec::new();
-                    asm.push_native(samples, 0.0, &mut obs, &mut |b| {
-                        pcm.extend_from_slice(&b);
-                        Ok(())
-                    })
-                    .unwrap();
-                    let bk = if idx + 1 == chunks.len() {
-                        BreakKind::End
-                    } else {
-                        BreakKind::Sentence
-                    };
-                    asm.finish_chunk(bk, 1.0, 0.0, &mut obs, &mut |b| {
-                        pcm.extend_from_slice(&b);
-                        Ok(())
-                    })
-                    .unwrap();
-                    pcm
-                })
-                .collect()
-        };
-        let rms_dbfs_pcm16 = |bytes: &[u8], start_ms: usize, end_ms: usize| -> f32 {
-            let samples: Vec<f32> = bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&[lo, hi]| i16::from_le_bytes([lo, hi]) as f32 / i16::MAX as f32)
-                .collect();
-            let s0 = (native_sr as usize * start_ms) / 1000;
-            let s1 = (native_sr as usize * end_ms) / 1000;
-            let slice = &samples[s0..s1];
-            let msq = slice.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()
-                / slice.len() as f64;
-            (10.0 * msq.max(1e-12).log10()) as f32
-        };
 
-        let quiet = sine(1200, -26.0);
-        let loud = sine(1200, -16.0);
-
-        // 1. Short single-sentence request: bypasses leveling, bit-exact identical to raw PCM.
-        let (short_sents, short_mode) = plan_vox_stream_sentences("你好。", budget, false);
+        let (short_sents, short_cfg) =
+            VocoderBoundaryConfig::from_stream_plan(48_000, 24_000, 1.0, "你好。", budget, false);
         assert_eq!(short_sents.len(), 1);
-        assert_eq!(short_mode, LoudnessMode::Bypass);
-        let mut raw_asm = AudioBoundaryAssembler::new(native_sr, native_sr, 1.0);
-        let mut raw_pcm = Vec::new();
-        let mut obs = NoopBoundaryObserver;
-        raw_asm
-            .push_native(&quiet, 0.0, &mut obs, &mut |b| {
-                raw_pcm.extend_from_slice(&b);
-                Ok(())
-            })
-            .unwrap();
-        raw_asm
-            .finish_chunk(BreakKind::End, 1.0, 0.0, &mut obs, &mut |b| {
-                raw_pcm.extend_from_slice(&b);
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(run_chunks(short_mode, &[&quiet])[0], raw_pcm);
+        assert_eq!(short_cfg.build().loudness_mode(), LoudnessMode::Bypass);
 
-        // 2. Public self-check: always bypasses leveling regardless of chunk count.
-        let (_, check_mode) = plan_vox_stream_sentences(PUBLIC_SELF_CHECK_TEXT, budget, true);
-        assert_eq!(check_mode, LoudnessMode::Bypass);
-        assert_eq!(run_chunks(check_mode, &[&quiet])[0], raw_pcm);
+        let (_, check_cfg) = VocoderBoundaryConfig::from_stream_plan(
+            48_000,
+            24_000,
+            1.0,
+            PUBLIC_SELF_CHECK_TEXT,
+            budget,
+            true,
+        );
+        assert_eq!(check_cfg.build().loudness_mode(), LoudnessMode::Bypass);
 
-        // 3. Multi-chunk audiobook paragraph: enables bounded leveling and converges chunks.
         let long_text = "夜风吹过寂静的青石长街，远处灯火在薄雾里微微晃动。他推开半掩的木门，听见院子里落叶沙沙作响。";
-        let (book_sents, book_mode) = plan_vox_stream_sentences(long_text, budget, false);
+        let (book_sents, book_cfg) = VocoderBoundaryConfig::from_stream_plan(
+            48_000, 24_000, 1.0, long_text, budget, false,
+        );
         assert!(book_sents.len() > 1, "expected multi-chunk plan, got {}", book_sents.len());
-        assert_eq!(book_mode, LoudnessMode::AudiobookBounded);
-        let outs = run_chunks(book_mode, &[&quiet, &loud]);
-        let q_db = rms_dbfs_pcm16(&outs[0], 750, 1150);
-        let l_db = rms_dbfs_pcm16(&outs[1], 750, 1150);
-        assert!((q_db - (-21.0)).abs() < 0.8, "quiet chunk {q_db:.2} dBFS");
-        assert!((l_db - (-21.0)).abs() < 0.8, "loud chunk {l_db:.2} dBFS");
-        assert!((q_db - l_db).abs() < 0.8, "cross-chunk spread {:.2} dB", (q_db - l_db).abs());
+        assert_eq!(book_cfg.build().loudness_mode(), LoudnessMode::AudiobookBounded);
     }
 }

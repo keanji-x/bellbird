@@ -2,8 +2,10 @@
 //!
 //! Tracks active-speech RMS on 20 ms frames (gating silence below `-40 dBFS` so background
 //! noise never corrupts the estimate and never receives positive boost), smoothly ramps gain
-//! toward `-21.0 dBFS` within `[-6.0, +6.0] dB` at most `0.5 dB` per 20 ms frame, and applies
-//! the shared C1-smooth soft peak limiter.
+//! toward `-21.0 dBFS` within `[-6.0, +6.0] dB` at most `0.5 dB` per 20 ms frame, reserves a
+//! `1 ms` lookahead tail at the end of each active frame so positive boost ramps smoothly back
+//! to unity *before* the first sample of any subsequent below-gate silence/noise slice, and
+//! applies the shared C1-smooth soft peak limiter.
 
 use crate::sonic::soft_limit_sample;
 
@@ -25,11 +27,23 @@ const MAX_FRAME_LEN: usize = 7_680;
 const ACTIVE_GATE_MEAN_SQ: f64 =
     (AUDIOBOOK_ACTIVE_GATE_RMS as f64) * (AUDIOBOOK_ACTIVE_GATE_RMS as f64);
 
+#[inline]
+fn push_unity_sample(s: f32, out: &mut Vec<f32>) {
+    let finite = if s.is_finite() { s } else { 0.0 };
+    out.push(if finite.abs() <= 0.88 {
+        finite
+    } else {
+        soft_limit_sample(finite)
+    });
+}
+
 struct LevelerCore {
     frame_len: usize,
-    /// Short crossfade length (`1 ms`, `frame_len / 20`, at least 1 sample) used when releasing
-    /// positive speech boost down to unity on below-gate silence/noise frames or tails.
+    /// `1 ms` lookahead tail length (`frame_len / 20`, at least 1 sample) held at the end of
+    /// each active frame so a transition into a below-gate frame/tail finishes ramping down to
+    /// `<= 0 dB` strictly *before* sample 0 of the below-gate noise.
     gate_ramp_len: usize,
+    pending_tail: Vec<f32>,
     active_frames: u32,
     mean_sq: f64,
     estimated_gain_db: f32,
@@ -43,10 +57,11 @@ struct LevelerCore {
 impl LevelerCore {
     fn new(sample_rate: usize) -> Self {
         let frame_len = (sample_rate / 50).clamp(1, MAX_FRAME_LEN); // 20 ms frame, bounded
-        let gate_ramp_len = (frame_len / 20).max(1); // 1 ms smooth click-free release ramp
+        let gate_ramp_len = (frame_len / 20).max(1); // 1 ms lookahead release window
         Self {
             frame_len,
             gate_ramp_len,
+            pending_tail: Vec::with_capacity(gate_ramp_len),
             active_frames: 0,
             mean_sq: 0.0,
             estimated_gain_db: 0.0,
@@ -57,6 +72,7 @@ impl LevelerCore {
     }
 
     fn reset(&mut self) {
+        self.pending_tail.clear();
         self.active_frames = 0;
         self.mean_sq = 0.0;
         self.estimated_gain_db = 0.0;
@@ -65,53 +81,47 @@ impl LevelerCore {
         self.prev_linear_gain = 1.0;
     }
 
-    fn apply_gain_ramp(
-        slice: &[f32],
-        start_gain: f32,
-        end_gain: f32,
-        ramp_len: usize,
-        out: &mut Vec<f32>,
-    ) {
-        if (start_gain - 1.0).abs() < 1e-6 && (end_gain - 1.0).abs() < 1e-6 {
+    fn apply_constant(slice: &[f32], gain: f32, out: &mut Vec<f32>) {
+        if (gain - 1.0).abs() < 1e-6 {
+            for &s in slice {
+                push_unity_sample(s, out);
+            }
+        } else {
             for &s in slice {
                 let finite = if s.is_finite() { s } else { 0.0 };
-                out.push(if finite.abs() <= 0.88 {
-                    finite
-                } else {
-                    soft_limit_sample(finite)
-                });
-            }
-            return;
-        }
-        let ramp = ramp_len.clamp(1, slice.len());
-        let inv_ramp = 1.0 / (ramp as f32);
-        let span = end_gain - start_gain;
-        for (i, &s) in slice[..ramp].iter().enumerate() {
-            let g = start_gain + span * ((i + 1) as f32 * inv_ramp);
-            let finite = if s.is_finite() { s } else { 0.0 };
-            out.push(soft_limit_sample(finite * g));
-        }
-        if ramp < slice.len() {
-            if (end_gain - 1.0).abs() < 1e-6 {
-                for &s in &slice[ramp..] {
-                    let finite = if s.is_finite() { s } else { 0.0 };
-                    out.push(if finite.abs() <= 0.88 {
-                        finite
-                    } else {
-                        soft_limit_sample(finite)
-                    });
-                }
-            } else {
-                for &s in &slice[ramp..] {
-                    let finite = if s.is_finite() { s } else { 0.0 };
-                    out.push(soft_limit_sample(finite * end_gain));
-                }
+                out.push(soft_limit_sample(finite * gain));
             }
         }
     }
 
-    /// Unified processor for both full 20 ms frames and trailing `< 20 ms` flush slices.
-    fn process_slice(&mut self, slice: &[f32], out: &mut Vec<f32>) {
+    fn apply_ramp(slice: &[f32], start_gain: f32, end_gain: f32, out: &mut Vec<f32>) {
+        if slice.is_empty() {
+            return;
+        }
+        if (start_gain - end_gain).abs() < 1e-6 {
+            Self::apply_constant(slice, end_gain, out);
+            return;
+        }
+        let inv_len = 1.0 / (slice.len() as f32);
+        let span = end_gain - start_gain;
+        for (i, &s) in slice.iter().enumerate() {
+            let g = start_gain + span * ((i + 1) as f32 * inv_len);
+            let finite = if s.is_finite() { s } else { 0.0 };
+            out.push(soft_limit_sample(finite * g));
+        }
+    }
+
+    fn flush_pending_tail_constant(&mut self, out: &mut Vec<f32>) {
+        if self.pending_tail.is_empty() {
+            return;
+        }
+        Self::apply_constant(&self.pending_tail, self.prev_linear_gain, out);
+        self.pending_tail.clear();
+    }
+
+    /// Unified processor for both full 20 ms frames (`hold_tail = true`) and trailing `< 20 ms`
+    /// flush slices (`hold_tail = false`).
+    fn process_slice(&mut self, slice: &[f32], hold_tail: bool, out: &mut Vec<f32>) {
         if slice.is_empty() {
             return;
         }
@@ -124,7 +134,10 @@ impl LevelerCore {
         }
         let msq = sum_sq / (slice.len() as f64);
 
-        let ramp_len = if msq >= ACTIVE_GATE_MEAN_SQ {
+        if msq >= ACTIVE_GATE_MEAN_SQ {
+            // Next slice is active speech: emit previous active tail at constant gain.
+            self.flush_pending_tail_constant(out);
+
             if slice.len() == self.frame_len || self.active_frames == 0 {
                 if self.active_frames < AUDIOBOOK_WARMUP_ACTIVE_FRAMES {
                     self.active_frames += 1;
@@ -137,24 +150,37 @@ impl LevelerCore {
                 self.estimated_gain_db = (AUDIOBOOK_TARGET_RMS_DBFS - est_db)
                     .clamp(-AUDIOBOOK_MAX_GAIN_DB, AUDIOBOOK_MAX_GAIN_DB);
             }
-            let max_step = AUDIOBOOK_SLEW_DB_PER_FRAME * (slice.len() as f32 / self.frame_len as f32);
+            let max_step =
+                AUDIOBOOK_SLEW_DB_PER_FRAME * (slice.len() as f32 / self.frame_len as f32);
             let delta = (self.estimated_gain_db - self.speech_gain_db).clamp(-max_step, max_step);
             self.speech_gain_db = (self.speech_gain_db + delta)
                 .clamp(-AUDIOBOOK_MAX_GAIN_DB, AUDIOBOOK_MAX_GAIN_DB);
             self.applied_gain_db = self.speech_gain_db;
-            slice.len()
-        } else {
-            // Below-gate silence/noise: never apply positive gain (keep any negative attenuation
-            // so loud-speaker pauses do not step up), while preserving `speech_gain_db` and
-            // `estimated_gain_db` for the next active speech frame/chunk.
-            self.applied_gain_db = self.speech_gain_db.min(0.0);
-            self.gate_ramp_len.min(slice.len())
-        };
 
-        let start_gain = self.prev_linear_gain;
-        let end_gain = 10.0_f32.powf(self.applied_gain_db / 20.0);
-        Self::apply_gain_ramp(slice, start_gain, end_gain, ramp_len, out);
-        self.prev_linear_gain = end_gain;
+            let start_gain = self.prev_linear_gain;
+            let end_gain = 10.0_f32.powf(self.applied_gain_db / 20.0);
+            if hold_tail {
+                let body_len = slice.len().saturating_sub(self.gate_ramp_len);
+                Self::apply_ramp(&slice[..body_len], start_gain, end_gain, out);
+                self.pending_tail.extend_from_slice(&slice[body_len..]);
+            } else {
+                Self::apply_ramp(slice, start_gain, end_gain, out);
+            }
+            self.prev_linear_gain = end_gain;
+        } else {
+            // Next slice is below-gate silence/noise: release any positive gain smoothly across
+            // the held tail of the preceding active frame so every single sample of this
+            // below-gate slice strictly receives gain <= 1.0 (zero positive boost).
+            let target_db = self.speech_gain_db.min(0.0);
+            let target_gain = 10.0_f32.powf(target_db / 20.0);
+            if !self.pending_tail.is_empty() {
+                Self::apply_ramp(&self.pending_tail, self.prev_linear_gain, target_gain, out);
+                self.pending_tail.clear();
+            }
+            Self::apply_constant(slice, target_gain, out);
+            self.applied_gain_db = target_db;
+            self.prev_linear_gain = target_gain;
+        }
     }
 }
 
@@ -184,8 +210,8 @@ impl BoundedLoudnessLeveler {
     }
 
     /// Process streaming mono f32 samples, returning leveled samples for every complete 20 ms
-    /// frame and buffering at most `frame_len - 1` trailing samples until the next call or
-    /// [`Self::flush_chunk`].
+    /// frame (with at most `1 ms` active-tail lookahead) and buffering at most `frame_len - 1`
+    /// trailing samples until the next call or [`Self::flush_chunk`].
     pub fn push(&mut self, samples: &[f32]) -> Vec<f32> {
         if samples.is_empty() {
             return Vec::new();
@@ -193,7 +219,11 @@ impl BoundedLoudnessLeveler {
         let frame_len = self.core.frame_len;
         let total = self.remainder.len().saturating_add(samples.len());
         let complete_frames = total / frame_len;
-        let mut out = Vec::with_capacity(complete_frames * frame_len);
+        let mut out = Vec::with_capacity(
+            complete_frames
+                .saturating_mul(frame_len)
+                .saturating_add(self.core.pending_tail.len()),
+        );
         let mut idx = 0usize;
 
         if !self.remainder.is_empty() {
@@ -203,13 +233,14 @@ impl BoundedLoudnessLeveler {
                 return out;
             }
             self.remainder.extend_from_slice(&samples[..need]);
-            self.core.process_slice(&self.remainder, &mut out);
+            self.core.process_slice(&self.remainder, true, &mut out);
             self.remainder.clear();
             idx = need;
         }
 
         while idx + frame_len <= samples.len() {
-            self.core.process_slice(&samples[idx..idx + frame_len], &mut out);
+            self.core
+                .process_slice(&samples[idx..idx + frame_len], true, &mut out);
             idx += frame_len;
         }
 
@@ -219,16 +250,21 @@ impl BoundedLoudnessLeveler {
         out
     }
 
-    /// Flush buffered `< 20 ms` tail samples using the exact same gating policy as full frames
-    /// while preserving the learned speech loudness envelope across consecutive chunks in the
-    /// same audiobook stream.
+    /// Flush buffered `< 20 ms` tail samples and any held `1 ms` active-tail lookahead using the
+    /// exact same gating policy as full frames while preserving the learned speech loudness
+    /// envelope across consecutive chunks in the same audiobook stream.
     pub fn flush_chunk(&mut self) -> Vec<f32> {
-        if self.remainder.is_empty() {
+        let cap = self.core.pending_tail.len() + self.remainder.len();
+        if cap == 0 {
             return Vec::new();
         }
-        let mut out = Vec::with_capacity(self.remainder.len());
-        self.core.process_slice(&self.remainder, &mut out);
-        self.remainder.clear();
+        let mut out = Vec::with_capacity(cap);
+        if !self.remainder.is_empty() {
+            self.core.process_slice(&self.remainder, false, &mut out);
+            self.remainder.clear();
+        } else {
+            self.core.flush_pending_tail_constant(&mut out);
+        }
         out
     }
 
@@ -250,6 +286,14 @@ mod tests {
         let n = (sr * ms) / 1000;
         (0..n)
             .map(|i| amp * (TAU * freq_hz * i as f32 / sr as f32).sin())
+            .collect()
+    }
+
+    fn cosine_samples(sr: usize, count: usize, freq_hz: f32, rms_dbfs: f32) -> Vec<f32> {
+        let rms = 10.0_f32.powf(rms_dbfs / 20.0);
+        let amp = rms * std::f32::consts::SQRT_2;
+        (0..count)
+            .map(|i| amp * (TAU * freq_hz * i as f32 / sr as f32).cos())
             .collect()
     }
 
@@ -297,67 +341,66 @@ mod tests {
     fn first_frame_and_partial_tail_below_gate_pass_through_bit_exact() {
         let sr = 24_000usize;
 
-        // Full 20 ms first frame below gate passes through bit-exact at 0 dB.
-        let frame_noise = sine(sr, 20, 180.0, -50.0);
+        // Full 20 ms first frame below gate with non-zero starting phase passes bit-exact at 0 dB.
+        let frame_noise = cosine_samples(sr, (sr * 20) / 1000, 180.0, -50.0);
         let mut lvl_full = BoundedLoudnessLeveler::new(sr);
         let out_full = lvl_full.push(&frame_noise);
         assert_eq!(lvl_full.current_gain_db(), 0.0);
         assert_eq!(lvl_full.estimated_gain_db(), 0.0);
         assert_eq!(out_full, frame_noise);
 
-        // Sub-frame 10 ms first input flushed immediately also passes through bit-exact at 0 dB.
-        let tail_noise = sine(sr, 10, 180.0, -50.0);
+        // Sub-1 ms first input flushed immediately also passes bit-exact at 0 dB.
+        let sub_ms_noise = cosine_samples(sr, 12, 180.0, -50.0); // 0.5 ms at 24 kHz
         let mut lvl_part = BoundedLoudnessLeveler::new(sr);
-        assert!(lvl_part.push(&tail_noise).is_empty());
+        assert!(lvl_part.push(&sub_ms_noise).is_empty());
         let out_part = lvl_part.flush_chunk();
         assert_eq!(lvl_part.current_gain_db(), 0.0);
         assert_eq!(lvl_part.estimated_gain_db(), 0.0);
-        assert_eq!(out_part, tail_noise);
+        assert_eq!(out_part, sub_ms_noise);
     }
 
     #[test]
-    fn warm_positive_gain_immediately_releases_on_below_gate_flush_tail_without_clicks() {
+    fn below_gate_tail_gets_strict_zero_positive_gain_per_sample_with_smooth_transition() {
         let sr = 24_000usize;
         let ms = |n: usize| (sr * n) / 1000;
-
-        // Warm up to ~+6 dB with quiet speech.
-        let mut warm = BoundedLoudnessLeveler::new(sr);
         let quiet_speech = sine(sr, 600, 220.0, -27.0);
-        let _ = warm.push(&quiet_speech);
-        assert!(warm.current_gain_db() > 5.5);
-        assert!(warm.estimated_gain_db() > 5.5);
 
-        // Immediately feed a 10 ms -50 dBFS tail and flush: must release to 0 dB right away,
-        // NOT remain boosted at +5.75 dB.
-        let tail_noise = sine(sr, 10, 180.0, -50.0);
-        assert!(warm.push(&tail_noise).is_empty());
-        let tail_out = warm.flush_chunk();
-        assert_eq!(tail_out.len(), tail_noise.len());
-        assert_eq!(
-            warm.current_gain_db(),
-            0.0,
-            "below-gate flush tail must release positive boost to 0 dB"
-        );
-        assert!(
-            warm.estimated_gain_db() > 5.5,
-            "learned speech estimate must survive below-gate tail"
-        );
-        // After the 1 ms smooth click-free release ramp, the remaining 9 ms is bit-exact unity.
-        assert_eq!(&tail_out[ms(1)..], &tail_noise[ms(1)..]);
-        let whole_tail_db = rms_dbfs(&tail_out);
-        assert!(
-            whole_tail_db < -49.2,
-            "10 ms below-gate tail was excessively boosted: {whole_tail_db:.2} dBFS"
-        );
+        // Test both 10 ms and sub-1 ms (0.5 ms = 12 samples) non-zero-phase cosine noise tails
+        // immediately after +6 dB warm speech.
+        for tail_samples in [ms(10), 12usize, 1usize] {
+            let tail_noise = cosine_samples(sr, tail_samples, 180.0, -50.0);
+            assert!(tail_noise[0].abs() > 0.003, "tail must start at non-zero phase");
 
-        // Subsequent full below-gate frames stay bit-exact at -50 dBFS.
-        let next_noise = sine(sr, 100, 180.0, -50.0);
-        let next_out = warm.push(&next_noise);
-        assert_eq!(warm.current_gain_db(), 0.0);
-        assert_eq!(next_out, next_noise);
+            let mut warm = BoundedLoudnessLeveler::new(sr);
+            let mut out = warm.push(&quiet_speech);
+            assert!(warm.current_gain_db() > 5.5);
+            assert!(warm.estimated_gain_db() > 5.5);
+
+            out.extend(warm.push(&tail_noise));
+            out.extend(warm.flush_chunk());
+            assert_eq!(out.len(), quiet_speech.len() + tail_noise.len());
+            assert_eq!(
+                warm.current_gain_db(),
+                0.0,
+                "below-gate tail ({tail_samples} samples) must release positive boost to 0 dB"
+            );
+            assert!(
+                warm.estimated_gain_db() > 5.5,
+                "learned speech estimate must survive below-gate tail"
+            );
+
+            // Every single sample of the below-gate tail (including sample 0 at non-zero phase)
+            // must receive strictly zero positive gain (bit-exact unity passthrough).
+            let tail_out = &out[quiet_speech.len()..];
+            assert_eq!(
+                tail_out,
+                tail_noise.as_slice(),
+                "sample-level boost leaked into {tail_samples}-sample below-gate tail"
+            );
+        }
 
         // Verify transition continuity (no step click) across a continuous decaying waveform
-        // from -27 dBFS active speech (+6 dB boost) into a -50 dBFS below-gate flush tail.
+        // from -27 dBFS active speech (+6 dB boost) into a -50 dBFS non-zero-phase tail.
         let mut cont = BoundedLoudnessLeveler::new(sr);
         let mut signal = Vec::with_capacity(ms(630));
         let amp_hi = 10.0_f32.powf(-27.0 / 20.0) * std::f32::consts::SQRT_2;
@@ -371,16 +414,18 @@ mod tests {
             } else {
                 amp_lo
             };
-            signal.push(amp * (TAU * 220.0 * i as f32 / sr as f32).sin());
+            signal.push(amp * (TAU * 220.0 * i as f32 / sr as f32).cos());
         }
         let mut leveled = cont.push(&signal);
         leveled.extend(cont.flush_chunk());
         assert_eq!(leveled.len(), signal.len());
         assert_eq!(cont.current_gain_db(), 0.0);
+        // Every sample in the below-gate tail [620..630 ms] is strictly bit-exact unity.
+        assert_eq!(&leveled[ms(620)..], &signal[ms(620)..]);
 
-        // Measure max sample-to-sample step across the active -> below-gate boundary [618..623 ms].
+        // Measure max sample-to-sample step across the release window [618..622 ms].
         let mut max_step = 0.0_f32;
-        for w in leveled[ms(618)..ms(623)].windows(2) {
+        for w in leveled[ms(618)..ms(622)].windows(2) {
             max_step = max_step.max((w[1] - w[0]).abs());
         }
         assert!(
@@ -390,18 +435,22 @@ mod tests {
     }
 
     #[test]
-    fn remainder_buffer_reuses_capacity_across_pushes_and_flushes() {
+    fn internal_buffers_reuse_capacity_across_pushes_and_flushes() {
         let sr = 24_000usize;
         let mut lvl = BoundedLoudnessLeveler::new(sr);
-        let initial_cap = lvl.remainder.capacity();
-        assert!(initial_cap >= lvl.core.frame_len);
+        let rem_cap = lvl.remainder.capacity();
+        let tail_cap = lvl.core.pending_tail.capacity();
+        assert!(rem_cap >= lvl.core.frame_len);
+        assert!(tail_cap >= lvl.core.gate_ramp_len);
 
         let chunk = sine(sr, 25, 240.0, -25.0);
         for _ in 0..8 {
             let _ = lvl.push(&chunk);
-            assert_eq!(lvl.remainder.capacity(), initial_cap);
+            assert_eq!(lvl.remainder.capacity(), rem_cap);
+            assert_eq!(lvl.core.pending_tail.capacity(), tail_cap);
             let _ = lvl.flush_chunk();
-            assert_eq!(lvl.remainder.capacity(), initial_cap);
+            assert_eq!(lvl.remainder.capacity(), rem_cap);
+            assert_eq!(lvl.core.pending_tail.capacity(), tail_cap);
         }
     }
 
@@ -482,7 +531,9 @@ mod tests {
 
         // Zero and extreme sample rates must not panic or OOM.
         let mut lvl_zero = BoundedLoudnessLeveler::new(0);
-        assert_eq!(lvl_zero.push(&[0.1, -0.1, 0.2]).len(), 3);
+        let mut out_zero = lvl_zero.push(&[0.1, -0.1, 0.2]);
+        out_zero.extend(lvl_zero.flush_chunk());
+        assert_eq!(out_zero.len(), 3);
 
         let mut lvl_max = BoundedLoudnessLeveler::new(usize::MAX);
         assert_eq!(lvl_max.core.frame_len, MAX_FRAME_LEN);

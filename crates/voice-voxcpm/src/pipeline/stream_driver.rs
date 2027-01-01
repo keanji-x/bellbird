@@ -8,8 +8,7 @@ use std::time::Instant;
 
 use voice_contract::{CancelToken, ThermalLevel, TtsError, VoiceInfo};
 use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile};
-use voice_models::audio_boundary::LoudnessMode;
-use voice_models::text_frontend::{split_with_ranges_budget, ChunkBudget, Sentence};
+use voice_models::text_frontend::{ChunkBudget, Sentence};
 use voice_models::voice_store::AnchorOrigin;
 use voice_models::INTER_SENTENCE_PAUSE_MS;
 use voice_runtime::accel::{AccelOffloadConfig, ExecutionProfile, PerfHint};
@@ -28,7 +27,9 @@ use super::resident::{
     ensure_prompt_embeds_cached, recover_prepared_resident, BuiltinAnchorGate, EmbedCacheCtx,
     PreparedVox, ResidentRecoveryCtx,
 };
-use super::vocoder_worker::{run_vocoder_worker, VocMsg, VocoderError, VocoderWorkerCtx};
+use super::vocoder_worker::{
+    run_vocoder_worker, VocMsg, VocoderBoundaryConfig, VocoderError, VocoderWorkerCtx,
+};
 use super::{send_item_cancellable, BuiltinAnchorCtx, VoxCpm15Pipeline};
 use crate::profile::{Stage, StageTimer};
 use crate::{VoxCpm15Engine, VoxCpmGenerateConfig, VoxCpmSharedCache, VoxCpmVoicePrompt, VOCODER_JOB_QUEUE_CAPACITY};
@@ -132,17 +133,6 @@ pub(super) fn select_prefill_perf_hint(
     }
 }
 
-/// Plan chunked sentences and select the shared loudness policy for a VoxCPM stream.
-pub(super) fn plan_vox_stream_sentences(
-    text: &str,
-    chunk_budget: ChunkBudget,
-    checking: bool,
-) -> (Vec<Sentence>, LoudnessMode) {
-    let sentences = split_with_ranges_budget(text, chunk_budget);
-    let loudness_mode = LoudnessMode::for_stream_plan(sentences.len(), checking);
-    (sentences, loudness_mode)
-}
-
 impl StreamJob {
     pub(super) fn run(mut self) {
         let _permit = &self.permit;
@@ -205,8 +195,18 @@ impl StreamJob {
                 last_voc_threads = voc_pool.num_threads();
 
                 let chunk_budget = ChunkBudget::for_lm_max_seq(eng.external_lm_max_seq());
-                let (sentences, loudness_mode) = StageTimer::new(Stage::Frontend, "cpu")
-                    .measure(|| plan_vox_stream_sentences(&self.text, chunk_budget, self.checking));
+                let (sentences, boundary_cfg) = StageTimer::new(Stage::Frontend, "cpu").measure(
+                    || {
+                        VocoderBoundaryConfig::from_stream_plan(
+                            eng.dims.sample_rate,
+                            self.output_hz,
+                            self.speech_rate,
+                            &self.text,
+                            chunk_budget,
+                            self.checking,
+                        )
+                    },
+                );
                 diagnostics::log(|| {
                     format!(
                         "stage=vox sentences={} budget={chunk_budget:?} reused={reused} bind_us={bind_us}",
@@ -303,10 +303,7 @@ impl StreamJob {
                         status: &self.status,
                         htp_offloaded,
                         p_frames: eng.dims.patch_size,
-                        native_sr: eng.dims.sample_rate,
-                        output_hz: self.output_hz,
-                        speech_rate: self.speech_rate,
-                        loudness_mode,
+                        boundary: boundary_cfg,
                         started: self.started,
                         trace: &self.trace,
                         audit,

@@ -766,7 +766,7 @@ impl MingPipeline {
                             tx.send(StreamItem::PcmBytes(bytes), &token)
                         };
                         let mut emit_pcm = |samples_44k: &[f32]| -> Result<(), TtsError> {
-                            boundary.push_native(samples_44k, 0.0, &mut obs, &mut emit_bytes)
+                            boundary.push_native(samples_44k, &mut obs, &mut emit_bytes)
                         };
                         let mut on_first_frame = || {
                             trace_worker.update(|s| {
@@ -798,7 +798,6 @@ impl MingPipeline {
                         if let Err(err) = boundary.finish_chunk(
                             piece.break_after,
                             clamped_rate,
-                            0.0,
                             &mut obs,
                             &mut emit_bytes,
                         ) {
