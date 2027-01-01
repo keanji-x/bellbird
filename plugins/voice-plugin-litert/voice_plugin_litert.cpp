@@ -319,24 +319,10 @@ struct LiteRtHandle {
     std::vector<voice_litert::BufferRegState> out_reg_states;
 
     void destroy_compile_state() noexcept {
-        if (compiled != nullptr) {
-            LiteRtDestroyCompiledModel(compiled);
-            compiled = nullptr;
-        }
-        if (model != nullptr) {
-            LiteRtDestroyModel(model);
-            model = nullptr;
-        }
-        if (env != nullptr) {
-            LiteRtDestroyEnvironment(env);
-            env = nullptr;
-        }
-    }
-
-    ~LiteRtHandle() {
-        // Unregister paired pre-registrations, destroy unregistered buffers, destroy
-        // `compiled`, and ONLY THEN destroy any buffer whose unregister failed (strictly
-        // after `LiteRtDestroyCompiledModel` and before `LiteRtDestroyModel`/`Environment`).
+        // Single teardown path shared by cold-cache reload (empty I/O buffer vectors) and
+        // `~LiteRtHandle()`: unregisters paired pre-registrations, destroys non-deferred
+        // buffers, destroys `compiled`, destroys any failed-unregister buffers strictly
+        // after `LiteRtDestroyCompiledModel`, then destroys `model` and `env`.
         voice_litert::teardown_compiled_and_tensor_buffers(
             compiled != nullptr,
             reg_api.unregister_fn != nullptr,
@@ -368,6 +354,10 @@ struct LiteRtHandle {
                     env = nullptr;
                 }
             });
+    }
+
+    ~LiteRtHandle() {
+        destroy_compile_state();
     }
 
     int32_t fail(int32_t code, const std::string& msg) {
