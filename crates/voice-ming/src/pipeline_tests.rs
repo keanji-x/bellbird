@@ -2328,3 +2328,19 @@ fn ming_stream_observation_records_accel_or_cpu_fallback_accurately() {
         assert_eq!(out[35], 1.0);
     }
 }
+
+#[test]
+fn ming_stream_boundary_wires_bypass_for_short_and_self_check_and_leveling_for_multi_chunk() {
+    let (short_pieces, short_boundary) = plan_ming_stream_boundary("你好。", 44_100, 1.0, false);
+    assert_eq!(short_pieces.len(), 1);
+    assert_eq!(short_boundary.loudness_mode(), LoudnessMode::Bypass);
+
+    let (_, check_boundary) =
+        plan_ming_stream_boundary(voice_models::PUBLIC_SELF_CHECK_TEXT, 44_100, 1.0, true);
+    assert_eq!(check_boundary.loudness_mode(), LoudnessMode::Bypass);
+
+    let long_text = "夜风吹过寂静的青石长街，远处灯火在薄雾里微微晃动。他推开半掩的木门，听见院子里落叶沙沙作响。";
+    let (book_pieces, book_boundary) = plan_ming_stream_boundary(long_text, 44_100, 1.0, false);
+    assert!(book_pieces.len() > 1, "expected multi-chunk plan, got {}", book_pieces.len());
+    assert_eq!(book_boundary.loudness_mode(), LoudnessMode::AudiobookBounded);
+}

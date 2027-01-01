@@ -4,13 +4,14 @@
 //! 1. Resample native PCM (`StreamingResampler`) to `output_hz`.
 //! 2. Normalize leading/trailing dead air with zero-crossing cosine fades (`StreamingSilenceTrimmer`).
 //! 3. Optional pitch-preserving time-stretch (`SonicStreamScaler`) when `speech_rate != 1.0`.
-//! 4. Gain-limited PCM16-LE encoding (`f32_to_pcm16_le_with_gain_limit`).
+//! 4. Optional bounded cross-chunk loudness leveling (`BoundedLoudnessLeveler`) for multi-chunk
+//!    audiobook streams, followed by PCM16-LE encoding (`f32_to_pcm16_le`).
 //! 5. Semantic inter-chunk silence scaled nonlinearly by playback rate (`scale_pause_ms`).
 
 use voice_contract::TtsError;
 use voice_dsp::{
-    f32_to_pcm16_le_with_gain_limit, is_low_energy_silence, scale_pause_ms, SonicStreamScaler,
-    StreamingResampler, StreamingSilenceTrimmer,
+    f32_to_pcm16_le, is_low_energy_silence, scale_pause_ms, BoundedLoudnessLeveler,
+    SonicStreamScaler, StreamingResampler, StreamingSilenceTrimmer,
 };
 
 use crate::text_frontend::BreakKind;
@@ -108,11 +109,37 @@ impl TailSilenceTracker {
     }
 }
 
+/// Loudness leveling policy for [`AudioBoundaryAssembler`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoudnessMode {
+    /// Bypass leveling completely: zero gain modification, zero limiter intervention, and zero
+    /// extra frame buffering delay (used for short single-chunk utterances and self-checks).
+    Bypass,
+    /// Streaming bounded audiobook loudness leveling (`-21 dBFS` target, `±6 dB` clamp,
+    /// active-speech gated) to keep multi-chunk / audiobook streams consistent across chunks.
+    AudiobookBounded,
+}
+
+impl LoudnessMode {
+    /// Unified stream-plan policy shared across TTS pipelines:
+    /// - Public self-check probes always bypass leveling so diagnostics inspect raw acoustics.
+    /// - Multi-chunk reading/audiobook streams (`planned_chunks > 1`) enable bounded leveling.
+    /// - Single-chunk short utterances bypass leveling to preserve original PCM bit-for-bit.
+    pub fn for_stream_plan(planned_chunks: usize, is_self_check: bool) -> Self {
+        if !is_self_check && planned_chunks > 1 {
+            Self::AudiobookBounded
+        } else {
+            Self::Bypass
+        }
+    }
+}
+
 pub struct AudioBoundaryAssembler {
     resampler: StreamingResampler,
     trimmer: StreamingSilenceTrimmer,
     scaler: SonicStreamScaler,
     tail_tracker: TailSilenceTracker,
+    leveler: Option<BoundedLoudnessLeveler>,
     output_hz: u32,
     speech_rate: f32,
     use_rate: bool,
@@ -130,9 +157,30 @@ impl AudioBoundaryAssembler {
             trimmer: StreamingSilenceTrimmer::new(output_hz as usize),
             scaler: SonicStreamScaler::new(output_hz as usize),
             tail_tracker: TailSilenceTracker::new(output_hz),
+            leveler: None,
             output_hz,
             speech_rate: rate,
             use_rate: (rate - 1.0).abs() >= 1e-3,
+        }
+    }
+
+    /// Configure streaming loudness leveling according to [`LoudnessMode`].
+    pub fn with_loudness_mode(mut self, mode: LoudnessMode) -> Self {
+        self.leveler = match mode {
+            LoudnessMode::Bypass => None,
+            LoudnessMode::AudiobookBounded => {
+                Some(BoundedLoudnessLeveler::new(self.output_hz as usize))
+            }
+        };
+        self
+    }
+
+    /// Active loudness leveling mode for this assembler.
+    pub fn loudness_mode(&self) -> LoudnessMode {
+        if self.leveler.is_some() {
+            LoudnessMode::AudiobookBounded
+        } else {
+            LoudnessMode::Bypass
         }
     }
 
@@ -143,7 +191,6 @@ impl AudioBoundaryAssembler {
     pub fn push_native(
         &mut self,
         samples: &[f32],
-        gain_db: f32,
         observer: &mut impl BoundaryObserver,
         emit: &mut impl FnMut(Vec<u8>) -> Result<(), TtsError>,
     ) -> Result<(), TtsError> {
@@ -157,24 +204,28 @@ impl AudioBoundaryAssembler {
         } else {
             trimmed
         };
+        // Track tail silence before loudness leveling so silence accounting stays invariant to gain.
         self.tail_tracker.push(&scaled);
-        emit_pcm16(&scaled, gain_db, emit)
+        let leveled = match self.leveler.as_mut() {
+            Some(leveler) => leveler.push(&scaled),
+            None => scaled,
+        };
+        emit_pcm16(&leveled, emit)
     }
 
     /// Flush all per-chunk DSP buffers, emit trailing PCM16, append the rate-scaled semantic
-    /// pause defined by `break_after` (`BreakKind::End` always emits 0 ms), and reset state.
+    /// pause defined by `break_after` (`BreakKind::End` always emits 0 ms), and reset per-chunk
+    /// DSP state.
     pub fn finish_chunk(
         &mut self,
         break_after: BreakKind,
         pause_scale_rate: f32,
-        gain_db: f32,
         observer: &mut impl BoundaryObserver,
         emit: &mut impl FnMut(Vec<u8>) -> Result<(), TtsError>,
     ) -> Result<(), TtsError> {
         self.finish_chunk_with_pause_ms(
             break_after.default_pause_ms(),
             pause_scale_rate,
-            gain_db,
             observer,
             emit,
         )
@@ -187,7 +238,6 @@ impl AudioBoundaryAssembler {
         &mut self,
         pause_ms: u32,
         pause_scale_rate: f32,
-        gain_db: f32,
         observer: &mut impl BoundaryObserver,
         emit: &mut impl FnMut(Vec<u8>) -> Result<(), TtsError>,
     ) -> Result<(), TtsError> {
@@ -203,7 +253,15 @@ impl AudioBoundaryAssembler {
         };
         self.tail_tracker.push(&out_tail);
         let emitted_tail_silence_samples = self.tail_tracker.finish();
-        emit_pcm16(&out_tail, gain_db, emit)?;
+        let leveled_tail = match self.leveler.as_mut() {
+            Some(leveler) => {
+                let mut out = leveler.push(&out_tail);
+                out.extend(leveler.flush_chunk());
+                out
+            }
+            None => out_tail,
+        };
+        emit_pcm16(&leveled_tail, emit)?;
 
         let clamped_ms = pause_ms.min(MAX_PAUSE_MS) as usize;
         let scaled_ms = scale_pause_ms(clamped_ms, pause_scale_rate);
@@ -215,28 +273,36 @@ impl AudioBoundaryAssembler {
             emit(vec![0u8; effective_pause_samples * AUDIO_BYTES_PER_SAMPLE])?;
         }
 
-        self.reset();
+        // Reset per-chunk DSP state while preserving the learned loudness envelope across chunks
+        // of the same stream.
+        self.reset_chunk_dsp();
         Ok(())
     }
 
-    pub fn reset(&mut self) {
+    fn reset_chunk_dsp(&mut self) {
         self.resampler.reset();
         self.trimmer.reset();
         self.scaler.reset();
         self.tail_tracker.reset();
     }
+
+    pub fn reset(&mut self) {
+        self.reset_chunk_dsp();
+        if let Some(leveler) = self.leveler.as_mut() {
+            leveler.reset();
+        }
+    }
 }
 
 fn emit_pcm16(
     samples: &[f32],
-    gain_db: f32,
     emit: &mut impl FnMut(Vec<u8>) -> Result<(), TtsError>,
 ) -> Result<(), TtsError> {
     if samples.is_empty() {
         return Ok(());
     }
     let mut bytes = vec![0u8; samples.len() * AUDIO_BYTES_PER_SAMPLE];
-    let n = f32_to_pcm16_le_with_gain_limit(samples, gain_db, &mut bytes);
+    let n = f32_to_pcm16_le(samples, &mut bytes);
     bytes.truncate(n);
     if !bytes.is_empty() {
         emit(bytes)?;
@@ -252,12 +318,12 @@ mod tests {
         let mut asm = AudioBoundaryAssembler::new(sr, sr, rate);
         let mut out = Vec::new();
         let mut obs = NoopBoundaryObserver;
-        asm.push_native(samples, 0.0, &mut obs, &mut |b| {
+        asm.push_native(samples, &mut obs, &mut |b| {
             out.extend_from_slice(&b);
             Ok(())
         })
         .unwrap();
-        asm.finish_chunk(break_after, rate, 0.0, &mut obs, &mut |b| {
+        asm.finish_chunk(break_after, rate, &mut obs, &mut |b| {
             out.extend_from_slice(&b);
             Ok(())
         })
@@ -313,7 +379,7 @@ mod tests {
         let mut asm = AudioBoundaryAssembler::new(sr, sr, 1.0);
         let mut obs = NoopBoundaryObserver;
         let mut pause_only = Vec::new();
-        asm.finish_chunk(BreakKind::Paragraph, 1.5, 0.0, &mut obs, &mut |b| {
+        asm.finish_chunk(BreakKind::Paragraph, 1.5, &mut obs, &mut |b| {
             pause_only.extend_from_slice(&b);
             Ok(())
         })
@@ -323,32 +389,32 @@ mod tests {
     }
 
     #[test]
-    fn reset_isolates_consecutive_chunks_and_gain_limiter_prevents_wrap() {
+    fn reset_isolates_consecutive_chunks_and_pcm16_clamps_without_wrap() {
         let sr = 24_000u32;
-        let loud = voiced_sine(sr, 120, 300.0, 0.9);
+        let loud = voiced_sine(sr, 120, 300.0, 1.5);
 
         let mut asm = AudioBoundaryAssembler::new(sr, sr, 1.0);
         let mut obs = NoopBoundaryObserver;
         let mut chunk1 = Vec::new();
         let mut chunk2 = Vec::new();
 
-        asm.push_native(&loud, 12.0, &mut obs, &mut |b| {
+        asm.push_native(&loud, &mut obs, &mut |b| {
             chunk1.extend_from_slice(&b);
             Ok(())
         })
         .unwrap();
-        asm.finish_chunk_with_pause_ms(0, 1.0, 12.0, &mut obs, &mut |b| {
+        asm.finish_chunk_with_pause_ms(0, 1.0, &mut obs, &mut |b| {
             chunk1.extend_from_slice(&b);
             Ok(())
         })
         .unwrap();
 
-        asm.push_native(&loud, 12.0, &mut obs, &mut |b| {
+        asm.push_native(&loud, &mut obs, &mut |b| {
             chunk2.extend_from_slice(&b);
             Ok(())
         })
         .unwrap();
-        asm.finish_chunk_with_pause_ms(0, 1.0, 12.0, &mut obs, &mut |b| {
+        asm.finish_chunk_with_pause_ms(0, 1.0, &mut obs, &mut |b| {
             chunk2.extend_from_slice(&b);
             Ok(())
         })
@@ -356,15 +422,14 @@ mod tests {
 
         assert_eq!(chunk1, chunk2);
         assert!(!chunk1.is_empty());
-        // Gain-limited PCM16 must never wrap to i16::MIN on overflow.
+        // Direct PCM16 encoding must never wrap to i16::MIN on overflow.
         let mut peak = 0u16;
         for &[lo, hi] in chunk1.as_chunks::<2>().0 {
             let s = i16::from_le_bytes([lo, hi]);
             assert_ne!(s, i16::MIN);
             peak = peak.max(s.unsigned_abs());
         }
-        // Loud +12dB sine should hit the limiter cleanly near full scale.
-        assert!(peak >= 30_000, "peak={peak}");
+        assert_eq!(peak, i16::MAX as u16, "peak={peak}");
     }
 
     fn pcm16_to_f32(bytes: &[u8]) -> Vec<f32> {
@@ -507,13 +572,13 @@ mod tests {
             };
             // Push in odd streaming slice sizes to exercise TailSilenceTracker remainder carry-over.
             for part in chunk.chunks(193) {
-                asm.push_native(part, 0.0, &mut obs, &mut |b| {
+                asm.push_native(part, &mut obs, &mut |b| {
                     stream.extend_from_slice(&b);
                     Ok(())
                 })
                 .unwrap();
             }
-            asm.finish_chunk(bk, 1.0, 0.0, &mut obs, &mut |b| {
+            asm.finish_chunk(bk, 1.0, &mut obs, &mut |b| {
                 stream.extend_from_slice(&b);
                 Ok(())
             })
@@ -548,6 +613,143 @@ mod tests {
             sentence_len - base_len,
             ms(BreakKind::Sentence.default_pause_ms() as usize),
             "whisper pause was eaten by tail-silence accounting"
+        );
+    }
+
+    #[test]
+    fn loudness_mode_stream_plan_bypasses_single_chunk_and_self_check() {
+        assert_eq!(LoudnessMode::for_stream_plan(0, false), LoudnessMode::Bypass);
+        assert_eq!(LoudnessMode::for_stream_plan(1, false), LoudnessMode::Bypass);
+        assert_eq!(
+            LoudnessMode::for_stream_plan(2, false),
+            LoudnessMode::AudiobookBounded
+        );
+        assert_eq!(LoudnessMode::for_stream_plan(2, true), LoudnessMode::Bypass);
+        assert_eq!(LoudnessMode::for_stream_plan(8, true), LoudnessMode::Bypass);
+
+        let sr = 24_000u32;
+        let sub_frame = voiced_sine(sr, 10, 300.0, 0.25);
+        let mut raw = AudioBoundaryAssembler::new(sr, sr, 1.0);
+        let mut bypass =
+            AudioBoundaryAssembler::new(sr, sr, 1.0).with_loudness_mode(LoudnessMode::Bypass);
+        assert_eq!(bypass.loudness_mode(), LoudnessMode::Bypass);
+
+        let mut obs = NoopBoundaryObserver;
+        let mut raw_bytes = Vec::new();
+        let mut bypass_bytes = Vec::new();
+        raw.push_native(&sub_frame, &mut obs, &mut |b| {
+            raw_bytes.extend_from_slice(&b);
+            Ok(())
+        })
+        .unwrap();
+        bypass
+            .push_native(&sub_frame, &mut obs, &mut |b| {
+                bypass_bytes.extend_from_slice(&b);
+                Ok(())
+            })
+            .unwrap();
+        // Bypass mode introduces zero <20 ms frame buffering and matches raw PCM bit-for-bit.
+        assert_eq!(bypass_bytes, raw_bytes);
+        raw.finish_chunk(BreakKind::End, 1.0, &mut obs, &mut |b| {
+            raw_bytes.extend_from_slice(&b);
+            Ok(())
+        })
+        .unwrap();
+        bypass
+            .finish_chunk(BreakKind::End, 1.0, &mut obs, &mut |b| {
+                bypass_bytes.extend_from_slice(&b);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(bypass_bytes, raw_bytes);
+    }
+
+    #[test]
+    fn audiobook_loudness_leveling_converges_chunks_and_preserves_pauses() {
+        let sr = 24_000u32;
+        let ms = |n: usize| (sr as usize * n) / 1000;
+        let rms_dbfs = |s: &[f32]| -> f32 {
+            let msq = s.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / s.len().max(1) as f64;
+            (10.0 * msq.max(1e-12).log10()) as f32
+        };
+
+        // Quiet (-26 dBFS) vs loud (-16 dBFS) speech chunks with trailing silence.
+        let amp_quiet = 10.0_f32.powf(-26.0 / 20.0) * std::f32::consts::SQRT_2;
+        let amp_loud = 10.0_f32.powf(-16.0 / 20.0) * std::f32::consts::SQRT_2;
+        let mut quiet_chunk = voiced_sine(sr, 900, 260.0, amp_quiet);
+        quiet_chunk.extend(std::iter::repeat_n(0.0f32, ms(100)));
+        let mut loud_chunk = voiced_sine(sr, 900, 310.0, amp_loud);
+        loud_chunk.extend(std::iter::repeat_n(0.0f32, ms(100)));
+
+        let run_stream = |chunk: &[f32], mode: LoudnessMode| -> Vec<u8> {
+            let mut asm = AudioBoundaryAssembler::new(sr, sr, 1.0).with_loudness_mode(mode);
+            let mut obs = NoopBoundaryObserver;
+            let mut out = Vec::new();
+            for part in chunk.chunks(317) {
+                asm.push_native(part, &mut obs, &mut |b| {
+                    out.extend_from_slice(&b);
+                    Ok(())
+                })
+                .unwrap();
+            }
+            asm.finish_chunk(BreakKind::Sentence, 1.0, &mut obs, &mut |b| {
+                out.extend_from_slice(&b);
+                Ok(())
+            })
+            .unwrap();
+            out
+        };
+
+        let quiet_raw = run_stream(&quiet_chunk, LoudnessMode::Bypass);
+        let quiet_lvl = run_stream(&quiet_chunk, LoudnessMode::AudiobookBounded);
+        let loud_lvl = run_stream(&loud_chunk, LoudnessMode::AudiobookBounded);
+
+        // Exact sample count and pause duration must stay invariant when leveling is enabled.
+        assert_eq!(quiet_lvl.len(), quiet_raw.len());
+        assert_eq!(loud_lvl.len(), quiet_raw.len());
+
+        // Compare steady active slice [400 ms .. 850 ms] of both leveled outputs.
+        let q_pcm = pcm16_to_f32(&quiet_lvl);
+        let l_pcm = pcm16_to_f32(&loud_lvl);
+        let q_db = rms_dbfs(&q_pcm[ms(400)..ms(850)]);
+        let l_db = rms_dbfs(&l_pcm[ms(400)..ms(850)]);
+        assert!((q_db - (-21.0)).abs() < 0.6, "quiet leveled={q_db:.2} dBFS");
+        assert!((l_db - (-21.0)).abs() < 0.6, "loud leveled={l_db:.2} dBFS");
+        assert!((q_db - l_db).abs() < 0.6, "spread={:.2} dB", (q_db - l_db).abs());
+
+        // Consecutive chunks inside one stream keep the learned gain; explicit reset() clears it.
+        let mut asm = AudioBoundaryAssembler::new(sr, sr, 1.0)
+            .with_loudness_mode(LoudnessMode::AudiobookBounded);
+        assert_eq!(asm.loudness_mode(), LoudnessMode::AudiobookBounded);
+        let mut obs = NoopBoundaryObserver;
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        let mut after_reset = Vec::new();
+        for (buf, do_reset) in [(&mut first, false), (&mut second, true), (&mut after_reset, false)] {
+            asm.push_native(&quiet_chunk[..ms(600)], &mut obs, &mut |b| {
+                buf.extend_from_slice(&b);
+                Ok(())
+            })
+            .unwrap();
+            asm.finish_chunk(BreakKind::End, 1.0, &mut obs, &mut |b| {
+                buf.extend_from_slice(&b);
+                Ok(())
+            })
+            .unwrap();
+            if do_reset {
+                asm.reset();
+            }
+        }
+        let first_head_db = rms_dbfs(&pcm16_to_f32(&first)[ms(20)..ms(120)]);
+        let second_head_db = rms_dbfs(&pcm16_to_f32(&second)[ms(20)..ms(120)]);
+        let reset_head_db = rms_dbfs(&pcm16_to_f32(&after_reset)[ms(20)..ms(120)]);
+        assert!(
+            second_head_db > first_head_db + 2.0,
+            "second chunk head ({second_head_db:.2} dBFS) should inherit learned boost over cold first ({first_head_db:.2} dBFS)"
+        );
+        assert!(
+            (reset_head_db - first_head_db).abs() < 0.1,
+            "reset() must restore cold start ({reset_head_db:.2} vs {first_head_db:.2} dBFS)"
         );
     }
 }

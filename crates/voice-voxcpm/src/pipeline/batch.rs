@@ -5,7 +5,7 @@ use std::sync::{mpsc, Arc};
 
 use voice_contract::{CancelToken, ThermalLevel, TtsError, AUDIO_BYTES_PER_SAMPLE};
 use voice_dsp::{
-    f32_to_pcm16_le_with_gain_limit, SonicStreamScaler, StreamingResampler, StreamingSilenceTrimmer,
+    f32_to_pcm16_le, SonicStreamScaler, StreamingResampler, StreamingSilenceTrimmer,
 };
 use voice_hal::{ClusterRole, ClusterThreadPool};
 
@@ -386,7 +386,7 @@ impl VoxCpm15Pipeline {
                             let mut bytes =
                                 vec![0u8; samples.len() * AUDIO_BYTES_PER_SAMPLE];
                             if !samples.is_empty() {
-                                let n = f32_to_pcm16_le_with_gain_limit(samples, 0.0, &mut bytes);
+                                let n = f32_to_pcm16_le(samples, &mut bytes);
                                 bytes.truncate(n);
                             }
                             send_batch_cancellable(
