@@ -200,10 +200,20 @@ class BatchStreamSupportTest {
         assertEquals(1.0f, resolveEffectiveSpeechRate(Float.POSITIVE_INFINITY, supportsStyleControl = true), 1e-6f)
         assertEquals(1.0f, resolveEffectiveSpeechRate(Float.NEGATIVE_INFINITY, supportsStyleControl = true), 1e-6f)
 
-        // Non-style-control models (e.g. Qwen3): [0.5, fallbackMaxRate], no deadband snapping.
+        // Non-style-control models (e.g. Ming 3.0): [0.5, fallbackMaxRate] with ±0.03 unity deadband.
+        assertEquals(0.5f, resolveEffectiveSpeechRate(-1.0f, supportsStyleControl = false), 1e-6f)
+        assertEquals(0.5f, resolveEffectiveSpeechRate(0.0f, supportsStyleControl = false), 1e-6f)
         assertEquals(0.5f, resolveEffectiveSpeechRate(0.2f, supportsStyleControl = false), 1e-6f)
         assertEquals(0.5f, resolveEffectiveSpeechRate(0.5f, supportsStyleControl = false), 1e-6f)
-        assertEquals(1.02f, resolveEffectiveSpeechRate(1.02f, supportsStyleControl = false), 1e-6f)
+        assertEquals(0.96f, resolveEffectiveSpeechRate(0.96f, supportsStyleControl = false), 1e-6f)
+        assertEquals(0.969f, resolveEffectiveSpeechRate(0.969f, supportsStyleControl = false), 1e-6f)
+        assertEquals(1.0f, resolveEffectiveSpeechRate(0.97f, supportsStyleControl = false), 1e-6f)
+        assertEquals(1.0f, resolveEffectiveSpeechRate(0.98f, supportsStyleControl = false), 1e-6f)
+        assertEquals(1.0f, resolveEffectiveSpeechRate(1.0f, supportsStyleControl = false), 1e-6f)
+        assertEquals(1.0f, resolveEffectiveSpeechRate(1.02f, supportsStyleControl = false), 1e-6f)
+        assertEquals(1.0f, resolveEffectiveSpeechRate(1.03f, supportsStyleControl = false), 1e-6f)
+        assertEquals(1.031f, resolveEffectiveSpeechRate(1.031f, supportsStyleControl = false), 1e-6f)
+        assertEquals(1.04f, resolveEffectiveSpeechRate(1.04f, supportsStyleControl = false), 1e-6f)
         assertEquals(1.5f, resolveEffectiveSpeechRate(1.5f, supportsStyleControl = false), 1e-6f)
         assertEquals(2.0f, resolveEffectiveSpeechRate(2.0f, supportsStyleControl = false), 1e-6f)
         assertEquals(2.5f, resolveEffectiveSpeechRate(2.5f, supportsStyleControl = false), 1e-6f)
@@ -214,6 +224,8 @@ class BatchStreamSupportTest {
             1e-6f,
         )
         assertEquals(1.0f, resolveEffectiveSpeechRate(Float.NaN, supportsStyleControl = false), 1e-6f)
+        assertEquals(1.0f, resolveEffectiveSpeechRate(Float.POSITIVE_INFINITY, supportsStyleControl = false), 1e-6f)
+        assertEquals(1.0f, resolveEffectiveSpeechRate(Float.NEGATIVE_INFINITY, supportsStyleControl = false), 1e-6f)
     }
 
     // -------------------------------------------------------------------------
