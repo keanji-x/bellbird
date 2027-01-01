@@ -252,6 +252,7 @@ fn resident_tracks_active_leased_scratch_bytes_and_growth() {
 #[derive(Default)]
 struct RecordedCalls {
     prefill_ids: Vec<String>,
+    prefill0_past: Vec<Vec<f32>>,
     dec_calls: Vec<(String, usize)>,
 }
 
@@ -286,7 +287,13 @@ impl CompiledSubgraph for RecordingSubgraph {
         _params: &AccelRunParams,
     ) -> Result<(), String> {
         if self.id.starts_with("ming.prefill") {
-            self.calls.lock().unwrap().prefill_ids.push(self.id.clone());
+            let mut calls = self.calls.lock().unwrap();
+            calls.prefill_ids.push(self.id.clone());
+            if self.id == "ming.prefill0" {
+                if let Some(past) = inputs.iter().find(|t| t.name.to_str() == Ok("past")) {
+                    calls.prefill0_past.push(past.data.to_vec());
+                }
+            }
             outputs[0].data.fill(0.0);
             outputs[1].data.fill(0.0);
         } else if self.id.starts_with("ming.dec") {
@@ -1207,6 +1214,28 @@ impl AccelBackend for TaggedMockBackend {
 /// Build a sparse 24-layer `ming_dense` `.qtts` container that passes full `WeightPackage::open`
 /// and `Backbone::load` validation while keeping zero-filled weight bodies as filesystem holes.
 fn write_sparse_ming_qtts(qtts_path: &Path, sample_rate: u32, voices: serde_json::Value) {
+    write_sparse_ming_qtts_with_config(
+        qtts_path,
+        sample_rate,
+        voices,
+        serde_json::json!({
+            "prefix": [0],
+            "suffix": [0],
+            "speaker_pad": 0
+        }),
+        &[],
+        false,
+    );
+}
+
+fn write_sparse_ming_qtts_with_config(
+    qtts_path: &Path,
+    sample_rate: u32,
+    voices: serde_json::Value,
+    model_config: serde_json::Value,
+    extra_tensors: &[(&str, u16, &[u64], &[u8])],
+    nonzero_layer0_qkv: bool,
+) {
     use std::io::{Seek, SeekFrom, Write};
 
     const WIDTH: u64 = 896;
@@ -1219,11 +1248,7 @@ fn write_sparse_ming_qtts(qtts_path: &Path, sample_rate: u32, voices: serde_json
         "preset": "ming_dense",
         "sample_rate": sample_rate,
         "frame_rate_hz": 12.5,
-        "model_config": {
-            "prefix": [0],
-            "suffix": [0],
-            "speaker_pad": 0
-        },
+        "model_config": model_config,
         "voices": voices,
     });
     let meta_bytes = meta.to_string().into_bytes();
@@ -1287,6 +1312,19 @@ fn write_sparse_ming_qtts(qtts_path: &Path, sample_rate: u32, voices: serde_json
         specs.push(spec(format!("layers.{i}.gate_up"), 5, 2, FF * 2, WIDTH, (FF * 2) as usize * (WIDTH as usize + 4), Some((FF * 2) as usize)));
         specs.push(spec(format!("layers.{i}.down"), 5, 2, WIDTH, FF, WIDTH as usize * (FF as usize + 4), Some(WIDTH as usize)));
     }
+    let mut raw_writes: Vec<(usize, Vec<u8>)> = Vec::new();
+    for &(name, dtype, shape, bytes) in extra_tensors {
+        assert!((1..=2).contains(&shape.len()));
+        specs.push(spec(
+            name.into(),
+            dtype,
+            shape.len() as u16,
+            shape[0],
+            shape.get(1).copied().unwrap_or(0),
+            bytes.len(),
+            None,
+        ));
+    }
 
     let meta_off = 128usize;
     let vocab_off = align(meta_off + meta_bytes.len());
@@ -1296,11 +1334,29 @@ fn write_sparse_ming_qtts(qtts_path: &Path, sample_rate: u32, voices: serde_json
 
     let mut tidx_buf = Vec::with_capacity(tidx_len);
     let mut scale_writes: Vec<(usize, usize)> = Vec::new();
-    for s in &specs {
+    let extra_start = specs.len() - extra_tensors.len();
+    for (idx, s) in specs.iter().enumerate() {
         let off = align(payload_cur);
         payload_cur = off + s.byte_len;
         if let Some(rows) = s.q8_rows {
             scale_writes.push((off, rows));
+            if nonzero_layer0_qkv && s.name == "layers.0.qkv" {
+                let mut q_body = vec![1u8; rows * WIDTH as usize];
+                for (k, b) in q_body.iter_mut().enumerate() {
+                    *b = if k % 2 == 0 { 1u8 } else { 2u8 };
+                }
+                raw_writes.push((off + rows * 4, q_body));
+            }
+        }
+        if nonzero_layer0_qkv && s.name == "layers.0.input_layernorm.weight" {
+            let mut norm_ones = Vec::with_capacity(WIDTH as usize * 4);
+            for _ in 0..WIDTH {
+                norm_ones.extend_from_slice(&1.0_f32.to_le_bytes());
+            }
+            raw_writes.push((off, norm_ones));
+        }
+        if idx >= extra_start {
+            raw_writes.push((off, extra_tensors[idx - extra_start].3.to_vec()));
         }
         tidx_buf.extend_from_slice(&(s.name.len() as u32).to_le_bytes());
         tidx_buf.extend_from_slice(s.name.as_bytes());
@@ -1355,7 +1411,276 @@ fn write_sparse_ming_qtts(qtts_path: &Path, sample_rate: u32, voices: serde_json
         file.seek(SeekFrom::Start(off as u64)).unwrap();
         file.write_all(&ones[..rows * 4]).unwrap();
     }
+    for (off, bytes) in raw_writes {
+        file.seek(SeekFrom::Start(off as u64)).unwrap();
+        file.write_all(&bytes).unwrap();
+    }
     file.flush().unwrap();
+}
+
+#[test]
+fn backbone_load_resolves_and_validates_optional_speaker_embed_tensors() {
+    let base = std::env::temp_dir().join(format!("ming-spk-embed-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let f32_bytes = |vals: &[f32]| -> Vec<u8> {
+        let mut b = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b
+    };
+
+    let spk_vec: Vec<f32> = (0..896).map(|i| (i as f32 - 448.0) * 0.001).collect();
+    let spk_bytes = f32_bytes(&spk_vec);
+    let voices = serde_json::json!([
+        { "voice_id": "v_ip", "display_name": "IP", "language_tag": "zh-CN", "preview_text": "p" },
+        { "voice_id": "v_spk", "display_name": "SPK", "language_tag": "zh-CN", "preview_text": "p" }
+    ]);
+    let cfg = serde_json::json!({
+        "seed": 1234,
+        "prompts": {
+            "v_ip": { "prefix": [1, 2], "suffix": [3], "speaker_pad": 1 },
+            "v_spk": {
+                "prefix": [1, 2],
+                "suffix": [3],
+                "speaker_pad": 1,
+                "speaker_embed": "voices.v_spk.spk_embed"
+            }
+        }
+    });
+
+    // 1. Valid multi-voice package with mixed IP + speaker_embed voice loads and injects accurately.
+    let ok_path = base.join("ok.qtts");
+    write_sparse_ming_qtts_with_config(
+        &ok_path,
+        44100,
+        voices.clone(),
+        cfg.clone(),
+        &[("voices.v_spk.spk_embed", 0, &[896], &spk_bytes)],
+        false,
+    );
+    let pkg = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+        ok_path.to_str().unwrap().into(),
+    ))
+    .unwrap();
+    let lm = Backbone::load(&pkg).unwrap();
+    let seq_ip = lm.prompt_for("v_ip", "a").unwrap();
+    let seq_spk = lm.prompt_for("v_spk", "a").unwrap();
+    assert_eq!(seq_ip[1], [0.0f32; 896]);
+    assert_eq!(&seq_spk[1][..], &spk_vec[..]);
+    assert_eq!(seq_spk[0], [0.0f32; 896]);
+
+    // 2. Missing referenced speaker_embed tensor fails closed.
+    let missing_path = base.join("missing.qtts");
+    write_sparse_ming_qtts_with_config(&missing_path, 44100, voices.clone(), cfg.clone(), &[], false);
+    let pkg_missing = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+        missing_path.to_str().unwrap().into(),
+    ))
+    .unwrap();
+    assert!(matches!(
+        Backbone::load(&pkg_missing),
+        Err(TtsError::InvalidModel(_))
+    ));
+
+    // 3. Non-finite speaker_embed fails closed.
+    let mut nan_vec = spk_vec.clone();
+    nan_vec[42] = f32::NAN;
+    let nan_bytes = f32_bytes(&nan_vec);
+    let nan_path = base.join("nan.qtts");
+    write_sparse_ming_qtts_with_config(
+        &nan_path,
+        44100,
+        voices.clone(),
+        cfg.clone(),
+        &[("voices.v_spk.spk_embed", 0, &[896], &nan_bytes)],
+        false,
+    );
+    let pkg_nan = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+        nan_path.to_str().unwrap().into(),
+    ))
+    .unwrap();
+    assert!(matches!(
+        Backbone::load(&pkg_nan),
+        Err(TtsError::InvalidModel(_))
+    ));
+
+    // 4. Wrong-dimension speaker_embed fails closed.
+    let short_bytes = f32_bytes(&vec![1.0f32; 128]);
+    let short_path = base.join("short.qtts");
+    write_sparse_ming_qtts_with_config(
+        &short_path,
+        44100,
+        voices.clone(),
+        cfg.clone(),
+        &[("voices.v_spk.spk_embed", 0, &[128], &short_bytes)],
+        false,
+    );
+    let pkg_short = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+        short_path.to_str().unwrap().into(),
+    ))
+    .unwrap();
+    assert!(matches!(
+        Backbone::load(&pkg_short),
+        Err(TtsError::InvalidModel(_))
+    ));
+
+    // 5. Wrong rank/shape [2, 448] (same 896 element count) fails closed.
+    let bad_shape_path = base.join("bad_shape.qtts");
+    write_sparse_ming_qtts_with_config(
+        &bad_shape_path,
+        44100,
+        voices.clone(),
+        cfg.clone(),
+        &[("voices.v_spk.spk_embed", 0, &[2, 448], &spk_bytes)],
+        false,
+    );
+    let pkg_bad_shape = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+        bad_shape_path.to_str().unwrap().into(),
+    ))
+    .unwrap();
+    assert!(matches!(
+        Backbone::load(&pkg_bad_shape),
+        Err(TtsError::InvalidModel(_))
+    ));
+
+    // 6. All-zero speaker_embed fails closed.
+    let zero_bytes = f32_bytes(&vec![0.0f32; 896]);
+    let zero_path = base.join("zero.qtts");
+    write_sparse_ming_qtts_with_config(
+        &zero_path,
+        44100,
+        voices.clone(),
+        cfg.clone(),
+        &[("voices.v_spk.spk_embed", 0, &[896], &zero_bytes)],
+        false,
+    );
+    let pkg_zero = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+        zero_path.to_str().unwrap().into(),
+    ))
+    .unwrap();
+    assert!(matches!(
+        Backbone::load(&pkg_zero),
+        Err(TtsError::InvalidModel(_))
+    ));
+
+    // 7. Non-F32 speaker_embed (F16=1 and BF16=2) fails closed instead of silently decoding.
+    let half_nonzero = vec![0x3Cu8; 896 * 2];
+    for (label, dtype) in [("f16", 1u16), ("bf16", 2u16)] {
+        let p = base.join(format!("bad_{label}.qtts"));
+        write_sparse_ming_qtts_with_config(
+            &p,
+            44100,
+            voices.clone(),
+            cfg.clone(),
+            &[("voices.v_spk.spk_embed", dtype, &[896], &half_nonzero)],
+            false,
+        );
+        let pkg_bad_dtype = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+            p.to_str().unwrap().into(),
+        ))
+        .unwrap();
+        assert!(
+            matches!(Backbone::load(&pkg_bad_dtype), Err(TtsError::InvalidModel(_))),
+            "expected InvalidModel for {label} speaker_embed"
+        );
+    }
+
+    // 8. Real Prefill::run per-voice prefix cache isolation (A -> B -> A -> B):
+    // identical 40-token prefix IDs with distinct speaker_embeds produce distinct cached K/V
+    // prefixes and warm re-entry returns bit-exact per-voice cached prefixes without pollution.
+    let spk_a: Vec<f32> = (0..896).map(|i| 0.05 + (i % 7) as f32 * 0.01).collect();
+    let spk_b: Vec<f32> = (0..896).map(|i| -0.08 - (i % 5) as f32 * 0.01).collect();
+    let spk_a_bytes = f32_bytes(&spk_a);
+    let spk_b_bytes = f32_bytes(&spk_b);
+    let prefix40 = vec![0usize; prefill::PREFIX_LEN];
+    let iso_voices = serde_json::json!([
+        { "voice_id": "voice_a", "display_name": "A", "language_tag": "zh-CN", "preview_text": "p" },
+        { "voice_id": "voice_b", "display_name": "B", "language_tag": "zh-CN", "preview_text": "p" }
+    ]);
+    let iso_cfg = serde_json::json!({
+        "seed": 1234,
+        "prompts": {
+            "voice_a": {
+                "prefix": prefix40,
+                "suffix": [0],
+                "speaker_pad": 34,
+                "speaker_embed": "voices.voice_a.spk_embed"
+            },
+            "voice_b": {
+                "prefix": prefix40,
+                "suffix": [0],
+                "speaker_pad": 34,
+                "speaker_embed": "voices.voice_b.spk_embed"
+            }
+        }
+    });
+    let iso_dir = base.join("prefill_iso");
+    std::fs::create_dir_all(&iso_dir).unwrap();
+    write_full_ming_manifest(&iso_dir);
+    let iso_qtts = iso_dir.join("iso.qtts");
+    write_sparse_ming_qtts_with_config(
+        &iso_qtts,
+        44100,
+        iso_voices,
+        iso_cfg,
+        &[
+            ("voices.voice_a.spk_embed", 0, &[896], &spk_a_bytes),
+            ("voices.voice_b.spk_embed", 0, &[896], &spk_b_bytes),
+        ],
+        true,
+    );
+    let iso_pkg = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+        iso_qtts.to_str().unwrap().into(),
+    ))
+    .unwrap();
+    let iso_lm = Backbone::load(&iso_pkg).unwrap();
+    let calls = Arc::new(Mutex::new(RecordedCalls::default()));
+    let rec_backend = RecordingBackend {
+        health: Arc::new(AccelBackendHealth::new()),
+        calls: calls.clone(),
+    };
+    let prefill =
+        prefill::Prefill::open(&rec_backend, &iso_dir, [0; 16], PerfHint::Balanced).unwrap();
+    let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0]);
+    let cpu = PoolCpuBackend::new(&pool);
+    let mut state = State::default();
+    let cancel = CancelToken::new();
+
+    assert!(!prefill.has_cached_prefix("voice_a"));
+    assert!(!prefill.has_cached_prefix("voice_b"));
+    let prompt_a = iso_lm.prompt_for("voice_a", "a").unwrap();
+    let prompt_b = iso_lm.prompt_for("voice_b", "a").unwrap();
+
+    // A (cold) -> B (cold) -> A (warm) -> B (warm)
+    prefill
+        .run("voice_a", &prompt_a, &iso_lm, &cpu, &mut state, PerfHint::Balanced, &cancel)
+        .unwrap();
+    assert!(prefill.has_cached_prefix("voice_a"));
+    assert!(!prefill.has_cached_prefix("voice_b"));
+
+    prefill
+        .run("voice_b", &prompt_b, &iso_lm, &cpu, &mut state, PerfHint::Balanced, &cancel)
+        .unwrap();
+    assert!(prefill.has_cached_prefix("voice_b"));
+
+    prefill
+        .run("voice_a", &prompt_a, &iso_lm, &cpu, &mut state, PerfHint::Balanced, &cancel)
+        .unwrap();
+    prefill
+        .run("voice_b", &prompt_b, &iso_lm, &cpu, &mut state, PerfHint::Balanced, &cancel)
+        .unwrap();
+
+    let runs = &calls.lock().unwrap().prefill0_past;
+    assert_eq!(runs.len(), 4);
+    assert!(runs[0].iter().any(|&v| v != 0.0));
+    assert!(runs[1].iter().any(|&v| v != 0.0));
+    assert_ne!(runs[0], runs[1], "voice_a and voice_b must not share prefix KV");
+    assert_eq!(runs[2], runs[0], "warm voice_a must hit bit-exact voice_a prefix KV");
+    assert_eq!(runs[3], runs[1], "warm voice_b must hit bit-exact voice_b prefix KV");
+
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]

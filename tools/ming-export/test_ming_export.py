@@ -83,6 +83,179 @@ def test_build_ip_prompt_and_multi_voice_config():
             pack_mod.build_model_config(_FakeTokenizer(), (v1,), seed=bad_seed)
 
 
+def test_build_basic_prompt_and_voice_manifest(tmp_path: Path):
+    tok = _FakeTokenizer()
+    emb_npy = tmp_path / "lingduoer.npy"
+    emb_bin = tmp_path / "us_emma.f32"
+    vec_cn = np.linspace(-0.5, 0.5, pack_mod.SPEAKER_EMBED_DIM, dtype=np.float32)
+    vec_en = np.linspace(0.5, -0.5, pack_mod.SPEAKER_EMBED_DIM, dtype=np.float32)
+    np.save(emb_npy, vec_cn)
+    emb_bin.write_bytes(vec_en.astype("<f4").tobytes())
+
+    np.testing.assert_allclose(pack_mod.load_speaker_embed(emb_npy), vec_cn)
+    np.testing.assert_allclose(pack_mod.load_speaker_embed(emb_bin), vec_en)
+
+    # Reject wrong dim, NaN, zero vector, and non-floating dtype.
+    bad_dim = tmp_path / "bad_dim.npy"
+    np.save(bad_dim, np.ones(128, dtype=np.float32))
+    with pytest.raises(ValueError, match="shape"):
+        pack_mod.load_speaker_embed(bad_dim)
+
+    bad_nan = tmp_path / "bad_nan.npy"
+    nan_vec = vec_cn.copy()
+    nan_vec[7] = np.nan
+    np.save(bad_nan, nan_vec)
+    with pytest.raises(ValueError, match="non-finite"):
+        pack_mod.load_speaker_embed(bad_nan)
+
+    bad_zero = tmp_path / "bad_zero.f32"
+    bad_zero.write_bytes(np.zeros(pack_mod.SPEAKER_EMBED_DIM, dtype="<f4").tobytes())
+    with pytest.raises(ValueError, match="non-zero"):
+        pack_mod.load_speaker_embed(bad_zero)
+
+    bad_int = tmp_path / "bad_int.npy"
+    np.save(bad_int, np.ones(pack_mod.SPEAKER_EMBED_DIM, dtype=np.int32))
+    with pytest.raises(ValueError, match="floating dtype"):
+        pack_mod.load_speaker_embed(bad_int)
+
+    # Reject wrong raw byte size and unsupported file suffixes before reading.
+    bad_raw_short = tmp_path / "short.bin"
+    bad_raw_short.write_bytes(b"\x00" * 16)
+    with pytest.raises(ValueError, match="must be 3584 bytes"):
+        pack_mod.load_speaker_embed(bad_raw_short)
+
+    bad_raw_long = tmp_path / "long.f32"
+    bad_raw_long.write_bytes(b"\x00" * 4000)
+    with pytest.raises(ValueError, match="must be 3584 bytes"):
+        pack_mod.load_speaker_embed(bad_raw_long)
+
+    bad_suffix = tmp_path / "embed.txt"
+    bad_suffix.write_bytes(vec_cn.astype("<f4").tobytes())
+    with pytest.raises(ValueError, match="unsupported speaker_embed suffix"):
+        pack_mod.load_speaker_embed(bad_suffix)
+
+    # Subnormal / tiny non-zero f32 must still be accepted (aligned with Rust != 0.0).
+    tiny_vec = np.zeros(pack_mod.SPEAKER_EMBED_DIM, dtype="<f4")
+    tiny_vec[0] = np.float32(1e-30)
+    tiny_path = tmp_path / "tiny.bin"
+    tiny_path.write_bytes(tiny_vec.tobytes())
+    np.testing.assert_array_equal(pack_mod.load_speaker_embed(tiny_path), tiny_vec)
+
+    # Fail-fast against OOD IP + BASIC combinations.
+    with pytest.raises(ValueError, match="OOD"):
+        pack_mod.VoiceSpec(
+            voice_id="bad_mix",
+            display_name="坏",
+            ip_name="灵朵儿",
+            speaker_embed=emb_npy,
+        )
+    with pytest.raises(ValueError, match="OOD"):
+        pack_mod.VoiceSpec(
+            voice_id="bad_ip_basic",
+            display_name="坏",
+            ip_name="灵朵儿",
+            speed="中速",
+        )
+
+    manifest_path = tmp_path / "voices.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "seed": 777,
+                "voices": [
+                    {
+                        "voice_id": "lingduoer",
+                        "display_name": "灵朵儿",
+                        "language_tag": "zh-CN",
+                        "preview_text": "你好。",
+                        "speaker_embed": "lingduoer.npy",
+                    },
+                    {
+                        "voice_id": "us_emma",
+                        "display_name": "Emma",
+                        "language_tag": "en-US",
+                        "preview_text": "Good evening.",
+                        "speaker_embed": "us_emma.f32",
+                        "speed": "中速",
+                        "pitch": "中",
+                        "volume": "中",
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    specs, manifest_seed = pack_mod.load_voice_manifest(manifest_path)
+    assert manifest_seed == 777
+    assert [s.voice_id for s in specs] == ["lingduoer", "us_emma"]
+    assert specs[0].resolved_language() == "Chinese"
+    assert specs[1].resolved_language() == "English"
+
+    cfg = pack_mod.build_model_config(tok, specs, seed=manifest_seed)
+    assert cfg["seed"] == 777
+    assert cfg["prompts"]["lingduoer"]["speaker_embed"] == "voices.lingduoer.spk_embed"
+    assert cfg["prompts"]["us_emma"]["speaker_embed"] == "voices.us_emma.spk_embed"
+    assert cfg["prompts"]["lingduoer"]["prefix"] != cfg["prompts"]["us_emma"]["prefix"]
+
+    # Verify assistant JSON sets IP=null and locks BASIC speed/pitch/volume.
+    assistant_payloads = [
+        json.loads(t.removeprefix("assistant\n"))
+        for t in tok.encoded_texts
+        if t.startswith("assistant\n")
+    ]
+    assert len(assistant_payloads) == 2
+    for payload in assistant_payloads:
+        item = payload["audio_sequence"][0]
+        assert item["IP"] is None
+        assert item["语速"] == "中速"
+        assert item["基频"] == "中"
+        assert item["音量"] == "中"
+
+    # Unknown manifest keys fail closed.
+    bad_manifest = tmp_path / "bad_voices.json"
+    bad_manifest.write_text(json.dumps({"voices": [], "bogus": 1}), encoding="utf-8")
+    with pytest.raises(ValueError, match="unknown top-level"):
+        pack_mod.load_voice_manifest(bad_manifest)
+
+    # Non-string preview_text / language_tag / null seed / duplicate JSON keys fail closed.
+    for payload_str, err_match in [
+        (
+            json.dumps({"voices": [{"voice_id": "v1", "display_name": "V1", "preview_text": 123}]}),
+            "preview_text must be a string",
+        ),
+        (
+            json.dumps({"voices": [{"voice_id": "v1", "display_name": "V1", "language_tag": None}]}),
+            "language_tag must be a string",
+        ),
+        (
+            json.dumps({"seed": None, "voices": [{"voice_id": "v1", "display_name": "V1"}]}),
+            "seed must fit in u64",
+        ),
+        (
+            json.dumps({"seed": True, "voices": [{"voice_id": "v1", "display_name": "V1"}]}),
+            "seed must fit in u64",
+        ),
+        (
+            '{"voices": [{"voice_id": "v1", "display_name": "V1", "display_name": "V2"}]}',
+            "Duplicate JSON key in voice manifest",
+        ),
+        (
+            json.dumps({"voices": [{"voice_id": "v1", "display_name": "V1", "speaker_embed": None}]}),
+            "speaker_embed must be a non-empty path string",
+        ),
+    ]:
+        p = tmp_path / "bad_case.json"
+        p.write_text(payload_str, encoding="utf-8")
+        with pytest.raises(ValueError, match=err_match):
+            pack_mod.load_voice_manifest(p)
+
+    # Explicit build_model_config(..., language="English") remains honored for default VoiceSpec.
+    tok_en = _FakeTokenizer()
+    pack_mod.build_model_config(tok_en, (pack_mod.VoiceSpec("v_en", "EN", "EN"),), language="English")
+    assert any("Target language: English." in t for t in tok_en.encoded_texts)
+
+
 def test_frame_export_adds_rank1_time_squeeze(tmp_path: Path):
     onnx = pytest.importorskip("onnx")
     from onnx import TensorProto, helper
