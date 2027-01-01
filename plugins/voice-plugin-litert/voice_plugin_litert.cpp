@@ -235,6 +235,36 @@ std::string compute_litert_cache_key_tag(const std::string& lib_litert_path, con
     return ver_tag.empty() ? ("lib_" + fp16) : (ver_tag + "_" + fp16.substr(0, 12u));
 }
 
+using RegisterTensorBufferFn = LiteRtStatus (*)(LiteRtCompiledModel, LiteRtTensorBuffer);
+using UnregisterTensorBufferFn = LiteRtStatus (*)(LiteRtCompiledModel, LiteRtTensorBuffer);
+
+struct TensorBufferRegApi {
+    RegisterTensorBufferFn   register_fn = nullptr;
+    UnregisterTensorBufferFn unregister_fn = nullptr;
+    bool available() const noexcept {
+        return register_fn != nullptr && unregister_fn != nullptr;
+    }
+};
+
+// Resolve paired optional NPU tensor-buffer pre-registration symbols dynamically so older
+// or heterogeneous `libLiteRt.so` runtimes lacking either symbol still `dlopen` cleanly
+// and gracefully fall back to bind-time registration.
+TensorBufferRegApi resolve_tensor_buffer_reg_api(const std::string& lib_litert_path) noexcept {
+    void* handle = ::dlopen(lib_litert_path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+    void* reg_sym = handle ? ::dlsym(handle, "LiteRtCompiledModelRegisterTensorBuffer")
+                           : ::dlsym(RTLD_DEFAULT, "LiteRtCompiledModelRegisterTensorBuffer");
+    void* unreg_sym = handle ? ::dlsym(handle, "LiteRtCompiledModelUnregisterTensorBuffer")
+                             : ::dlsym(RTLD_DEFAULT, "LiteRtCompiledModelUnregisterTensorBuffer");
+    if (handle != nullptr) ::dlclose(handle);
+    if (reg_sym == nullptr || unreg_sym == nullptr) {
+        return TensorBufferRegApi{};
+    }
+    return TensorBufferRegApi{
+        reinterpret_cast<RegisterTensorBufferFn>(reg_sym),
+        reinterpret_cast<UnregisterTensorBufferFn>(unreg_sym),
+    };
+}
+
 struct LiteRtHandle {
     std::mutex mutex;
     std::string last_error;
@@ -263,8 +293,9 @@ struct LiteRtHandle {
     std::vector<size_t> out_packed_bytes;
     std::vector<voice_litert::SparseInputState> in_sparse;
     std::vector<void*> out_mapped;
-    std::vector<uint8_t> in_registered;
-    std::vector<uint8_t> out_registered;
+    TensorBufferRegApi reg_api;
+    std::vector<voice_litert::BufferRegState> in_reg_states;
+    std::vector<voice_litert::BufferRegState> out_reg_states;
 
     void destroy_compile_state() noexcept {
         if (compiled != nullptr) {
@@ -282,24 +313,28 @@ struct LiteRtHandle {
     }
 
     ~LiteRtHandle() {
-        if (compiled != nullptr) {
-            for (size_t i = 0; i < in_buffers.size(); ++i) {
-                if (i < in_registered.size() && in_registered[i] != 0u && in_buffers[i] != nullptr) {
-                    (void)LiteRtCompiledModelUnregisterTensorBuffer(compiled, in_buffers[i]);
+        // Unregister paired pre-registrations, destroy unregistered buffers, destroy
+        // `compiled`, and ONLY THEN destroy any buffer whose unregister failed (strictly
+        // after `LiteRtDestroyCompiledModel` and before `LiteRtDestroyModel`/`Environment`).
+        voice_litert::teardown_compiled_and_tensor_buffers(
+            compiled != nullptr,
+            reg_api.unregister_fn != nullptr,
+            in_buffers,
+            in_reg_states,
+            out_buffers,
+            out_reg_states,
+            [&](LiteRtTensorBuffer b) noexcept {
+                return reg_api.unregister_fn(compiled, b) == kLiteRtStatusOk;
+            },
+            [](LiteRtTensorBuffer b) noexcept {
+                LiteRtDestroyTensorBuffer(b);
+            },
+            [&]() noexcept {
+                if (compiled != nullptr) {
+                    LiteRtDestroyCompiledModel(compiled);
+                    compiled = nullptr;
                 }
-            }
-            for (size_t i = 0; i < out_buffers.size(); ++i) {
-                if (i < out_registered.size() && out_registered[i] != 0u && out_buffers[i] != nullptr) {
-                    (void)LiteRtCompiledModelUnregisterTensorBuffer(compiled, out_buffers[i]);
-                }
-            }
-        }
-        for (auto b : in_buffers) {
-            if (b != nullptr) LiteRtDestroyTensorBuffer(b);
-        }
-        for (auto b : out_buffers) {
-            if (b != nullptr) LiteRtDestroyTensorBuffer(b);
-        }
+            });
         destroy_compile_state();
     }
 
@@ -941,7 +976,6 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         h->in_buffers.resize(n_in, nullptr);
         h->in_packed_bytes.resize(n_in, 0u);
         h->in_sparse.resize(n_in);
-        h->in_registered.resize(n_in, 0u);
         for (size_t i = 0; i < n_in; ++i) {
             LiteRtTensorBufferRequirements reqs = nullptr;
             st = LiteRtGetCompiledModelInputBufferRequirements(
@@ -981,13 +1015,9 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
                     static_cast<uint32_t>(kLiteRtTensorBufferTypeHostMemory),
                     static_cast<uint32_t>(kLiteRtTensorBufferTypeAhwb));
             }
-            if (LiteRtCompiledModelRegisterTensorBuffer(h->compiled, h->in_buffers[i]) == kLiteRtStatusOk) {
-                h->in_registered[i] = 1u;
-            }
         }
         h->out_buffers.resize(n_out, nullptr);
         h->out_packed_bytes.resize(n_out, 0u);
-        h->out_registered.resize(n_out, 0u);
         for (size_t i = 0; i < n_out; ++i) {
             LiteRtTensorBufferRequirements reqs = nullptr;
             st = LiteRtGetCompiledModelOutputBufferRequirements(
@@ -1009,10 +1039,21 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
                     "open_v3: output buffer size insufficient for '" + h->plan.outputs[i].name + "'");
             }
             h->out_packed_bytes[i] = packed_bytes;
-            if (LiteRtCompiledModelRegisterTensorBuffer(h->compiled, h->out_buffers[i]) == kLiteRtStatusOk) {
-                h->out_registered[i] = 1u;
-            }
         }
+
+        h->reg_api = resolve_tensor_buffer_reg_api(lib_litert_path);
+        (void)voice_litert::register_tensor_buffers_paired(
+            h->reg_api.available(),
+            h->in_buffers,
+            h->in_reg_states,
+            h->out_buffers,
+            h->out_reg_states,
+            [&](LiteRtTensorBuffer b) noexcept {
+                return h->reg_api.register_fn(h->compiled, b) == kLiteRtStatusOk;
+            },
+            [&](LiteRtTensorBuffer b) noexcept {
+                return h->reg_api.unregister_fn(h->compiled, b) == kLiteRtStatusOk;
+            });
 
         h->in_slot_map.resize(n_in, 0u);
         h->out_slot_map.resize(n_out, 0u);

@@ -5,6 +5,7 @@
 
 #include "../common/cache_identity.h"
 #include "voice_accel_plugin.h"
+#include "voice_f32_finite.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -205,80 +206,8 @@ inline bool is_safe_subgraph_id(const std::string& id) {
     return true;
 }
 
-inline bool all_finite_f32_bytes(const void* data, size_t count) noexcept {
-    if (count == 0u) return true;
-    if (data == nullptr) return false;
-    const auto* bytes = static_cast<const uint8_t*>(data);
-    size_t i = 0u;
-#if defined(__aarch64__) && defined(__ARM_NEON)
-    const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
-    uint32x4_t acc = vdupq_n_u32(0u);
-    for (; i + 16u <= count; i += 16u) {
-        const size_t off = i * sizeof(uint32_t);
-        const uint32x4_t r0 = vreinterpretq_u32_u8(vld1q_u8(bytes + off));
-        const uint32x4_t r1 = vreinterpretq_u32_u8(vld1q_u8(bytes + off + 16u));
-        const uint32x4_t r2 = vreinterpretq_u32_u8(vld1q_u8(bytes + off + 32u));
-        const uint32x4_t r3 = vreinterpretq_u32_u8(vld1q_u8(bytes + off + 48u));
-        const uint32x4_t v0 = vceqq_u32(vandq_u32(r0, exp_mask), exp_mask);
-        const uint32x4_t v1 = vceqq_u32(vandq_u32(r1, exp_mask), exp_mask);
-        const uint32x4_t v2 = vceqq_u32(vandq_u32(r2, exp_mask), exp_mask);
-        const uint32x4_t v3 = vceqq_u32(vandq_u32(r3, exp_mask), exp_mask);
-        acc = vorrq_u32(acc, vorrq_u32(vorrq_u32(v0, v1), vorrq_u32(v2, v3)));
-    }
-    if (vmaxvq_u32(acc) != 0u) return false;
-#endif
-    uint32_t bad = 0u;
-    for (; i < count; ++i) {
-        uint32_t bits = 0u;
-        std::memcpy(&bits, bytes + i * sizeof(uint32_t), sizeof(bits));
-        bad |= ((bits & 0x7F800000u) == 0x7F800000u) ? 1u : 0u;
-    }
-    return bad == 0u;
-}
-
-inline bool all_finite_f32(const float* data, size_t count) noexcept {
-    return all_finite_f32_bytes(data, count);
-}
-
-// Single-pass copy + IEEE-754 finiteness check (for plugin-owned input buffers).
-// Returns false iff any float is NaN/Inf (or a required pointer is NULL).
-inline bool copy_and_check_finite_f32(void* dst, const float* src, size_t count) noexcept {
-    if (count == 0u) return true;
-    if (dst == nullptr || src == nullptr) return false;
-    auto* dst_u8 = static_cast<uint8_t*>(dst);
-    const auto* src_u8 = reinterpret_cast<const uint8_t*>(src);
-    size_t i = 0u;
-#if defined(__aarch64__) && defined(__ARM_NEON)
-    const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
-    uint32x4_t acc = vdupq_n_u32(0u);
-    for (; i + 16u <= count; i += 16u) {
-        const size_t off = i * sizeof(uint32_t);
-        const uint32x4_t r0 = vreinterpretq_u32_u8(vld1q_u8(src_u8 + off));
-        const uint32x4_t r1 = vreinterpretq_u32_u8(vld1q_u8(src_u8 + off + 16u));
-        const uint32x4_t r2 = vreinterpretq_u32_u8(vld1q_u8(src_u8 + off + 32u));
-        const uint32x4_t r3 = vreinterpretq_u32_u8(vld1q_u8(src_u8 + off + 48u));
-        const uint32x4_t v0 = vceqq_u32(vandq_u32(r0, exp_mask), exp_mask);
-        const uint32x4_t v1 = vceqq_u32(vandq_u32(r1, exp_mask), exp_mask);
-        const uint32x4_t v2 = vceqq_u32(vandq_u32(r2, exp_mask), exp_mask);
-        const uint32x4_t v3 = vceqq_u32(vandq_u32(r3, exp_mask), exp_mask);
-        acc = vorrq_u32(acc, vorrq_u32(vorrq_u32(v0, v1), vorrq_u32(v2, v3)));
-        vst1q_u8(dst_u8 + off, vreinterpretq_u8_u32(r0));
-        vst1q_u8(dst_u8 + off + 16u, vreinterpretq_u8_u32(r1));
-        vst1q_u8(dst_u8 + off + 32u, vreinterpretq_u8_u32(r2));
-        vst1q_u8(dst_u8 + off + 48u, vreinterpretq_u8_u32(r3));
-    }
-    if (vmaxvq_u32(acc) != 0u) return false;
-#endif
-    uint32_t bad = 0u;
-    for (; i < count; ++i) {
-        uint32_t bits = 0u;
-        const size_t off = i * sizeof(uint32_t);
-        std::memcpy(&bits, src_u8 + off, sizeof(bits));
-        bad |= ((bits & 0x7F800000u) == 0x7F800000u) ? 1u : 0u;
-        std::memcpy(dst_u8 + off, &bits, sizeof(bits));
-    }
-    return bad == 0u;
-}
+using voice_f32::all_finite_f32_bytes;
+using voice_f32::copy_and_check_finite_f32;
 
 // Auto-adaptive sparse differential input sync for large, persistent, unstrided input
 // buffers (e.g. autoregressive KV caches where >99% of bytes are unchanged across steps).
@@ -391,7 +320,7 @@ inline InputSyncOutcome sync_input_buffer(
     void* mapped = nullptr;
     uint8_t* mapped_u8 = nullptr;
     bool locked = false;
-    size_t changed_elems = 0u;
+    size_t changed_chunks = 0u;
 
     auto ensure_locked = [&]() -> bool {
         if (locked) return true;
@@ -413,7 +342,7 @@ inline InputSyncOutcome sync_input_buffer(
 
     size_t i = 0u;
 #if defined(__aarch64__) && defined(__ARM_NEON)
-    const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
+    const uint32x4_t exp_mask = vdupq_n_u32(voice_f32::kF32ExpMask);
     for (; i + 16u <= total_elems; i += 16u) {
         const size_t off = i * sizeof(uint32_t);
         const uint32x4_t s0 = vreinterpretq_u32_u8(vld1q_u8(src_u8 + off));
@@ -430,11 +359,7 @@ inline InputSyncOutcome sync_input_buffer(
         if (vmaxvq_u32(diff) == 0u) {
             continue;
         }
-        const uint32x4_t v0 = vceqq_u32(vandq_u32(s0, exp_mask), exp_mask);
-        const uint32x4_t v1 = vceqq_u32(vandq_u32(s1, exp_mask), exp_mask);
-        const uint32x4_t v2 = vceqq_u32(vandq_u32(s2, exp_mask), exp_mask);
-        const uint32x4_t v3 = vceqq_u32(vandq_u32(s3, exp_mask), exp_mask);
-        if (vmaxvq_u32(vorrq_u32(vorrq_u32(v0, v1), vorrq_u32(v2, v3))) != 0u) {
+        if (!voice_f32::block16_f32_finite_neon(s0, s1, s2, s3, exp_mask)) {
             return abort_with(InputSyncOutcome::NonFinite);
         }
         if (!ensure_locked()) {
@@ -448,7 +373,7 @@ inline InputSyncOutcome sync_input_buffer(
         vst1q_u32(shadow + i + 4u, s1);
         vst1q_u32(shadow + i + 8u, s2);
         vst1q_u32(shadow + i + 12u, s3);
-        changed_elems += 16u;
+        ++changed_chunks;
     }
 #else
     // Match ARM64 NEON's 16-float (64-byte cache-line) diff & churn granularity on host
@@ -464,11 +389,7 @@ inline InputSyncOutcome sync_input_buffer(
         if (diff == 0u) {
             continue;
         }
-        uint32_t bad = 0u;
-        for (size_t k = 0u; k < 16u; ++k) {
-            bad |= ((blk[k] & 0x7F800000u) == 0x7F800000u) ? 1u : 0u;
-        }
-        if (bad != 0u) {
+        if (!voice_f32::block16_f32_bits_finite(blk)) {
             return abort_with(InputSyncOutcome::NonFinite);
         }
         if (!ensure_locked()) {
@@ -476,9 +397,10 @@ inline InputSyncOutcome sync_input_buffer(
         }
         std::memcpy(mapped_u8 + off, blk, sizeof(blk));
         std::memcpy(shadow + i, blk, sizeof(blk));
-        changed_elems += 16u;
+        ++changed_chunks;
     }
 #endif
+    bool tail_changed = false;
     for (; i < total_elems; ++i) {
         uint32_t sbits = 0u;
         const size_t off = i * sizeof(uint32_t);
@@ -486,7 +408,7 @@ inline InputSyncOutcome sync_input_buffer(
         if (sbits == shadow[i]) {
             continue;
         }
-        if ((sbits & 0x7F800000u) == 0x7F800000u) {
+        if (!voice_f32::is_f32_bits_finite(sbits)) {
             return abort_with(InputSyncOutcome::NonFinite);
         }
         if (!ensure_locked()) {
@@ -494,7 +416,10 @@ inline InputSyncOutcome sync_input_buffer(
         }
         std::memcpy(mapped_u8 + off, &sbits, sizeof(sbits));
         shadow[i] = sbits;
-        ++changed_elems;
+        tail_changed = true;
+    }
+    if (tail_changed) {
+        ++changed_chunks;
     }
 
     if (locked && !unlock_fn()) {
@@ -502,7 +427,8 @@ inline InputSyncOutcome sync_input_buffer(
         return InputSyncOutcome::UnlockError;
     }
 
-    if (changed_elems > total_elems / 2u) {
+    const size_t total_chunks = ((total_elems - 1u) / 16u) + 1u;
+    if (changed_chunks > total_chunks / 2u) {
         if (++state.high_churn_streak >= kSparseInputHighChurnLimit) {
             state.disable();
         }
@@ -510,6 +436,123 @@ inline InputSyncOutcome sync_input_buffer(
         state.high_churn_streak = 0u;
     }
     return InputSyncOutcome::Ok;
+}
+
+// Optional TensorBuffer pre-registration lifecycle helpers:
+//   - Requires BOTH `Register` and `Unregister` symbols to be resolved; missing either
+//     symbol gracefully skips pre-registration (zero hard link dependency on newer LiteRT
+//     APIs).
+//   - Partial registration failure atomically rolls back all previously registered buffers;
+//     any buffer whose unregister fails is marked `UnregisterFailedDeferDestroy`.
+//   - Teardown unregisters `Registered` buffers, destroys non-deferred buffers, destroys
+//     the compiled model, and ONLY THEN destroys `UnregisterFailedDeferDestroy` buffers
+//     (strictly after `DestroyCompiledModel` and before `DestroyModel`/`DestroyEnvironment`,
+//     eliminating UAF when unregister fails).
+enum class BufferRegState : uint8_t {
+    NotRegistered = 0u,
+    Registered = 1u,
+    UnregisterFailedDeferDestroy = 2u,
+};
+
+template <typename BufferHandle, typename RegisterFn, typename UnregisterFn>
+inline bool register_tensor_buffers_paired(
+    bool                             has_paired_api,
+    const std::vector<BufferHandle>& in_buffers,
+    std::vector<BufferRegState>&     in_states,
+    const std::vector<BufferHandle>& out_buffers,
+    std::vector<BufferRegState>&     out_states,
+    RegisterFn&&                     register_fn,
+    UnregisterFn&&                   unregister_fn
+) {
+    in_states.assign(in_buffers.size(), BufferRegState::NotRegistered);
+    out_states.assign(out_buffers.size(), BufferRegState::NotRegistered);
+    if (!has_paired_api) {
+        return false;
+    }
+
+    auto rollback_registered = [&]() {
+        for (size_t i = in_buffers.size(); i-- > 0u;) {
+            if (in_states[i] == BufferRegState::Registered && in_buffers[i] != nullptr) {
+                in_states[i] = unregister_fn(in_buffers[i])
+                    ? BufferRegState::NotRegistered
+                    : BufferRegState::UnregisterFailedDeferDestroy;
+            }
+        }
+        for (size_t i = out_buffers.size(); i-- > 0u;) {
+            if (out_states[i] == BufferRegState::Registered && out_buffers[i] != nullptr) {
+                out_states[i] = unregister_fn(out_buffers[i])
+                    ? BufferRegState::NotRegistered
+                    : BufferRegState::UnregisterFailedDeferDestroy;
+            }
+        }
+    };
+
+    for (size_t i = 0u; i < in_buffers.size(); ++i) {
+        if (in_buffers[i] == nullptr) continue;
+        if (!register_fn(in_buffers[i])) {
+            rollback_registered();
+            return false;
+        }
+        in_states[i] = BufferRegState::Registered;
+    }
+    for (size_t i = 0u; i < out_buffers.size(); ++i) {
+        if (out_buffers[i] == nullptr) continue;
+        if (!register_fn(out_buffers[i])) {
+            rollback_registered();
+            return false;
+        }
+        out_states[i] = BufferRegState::Registered;
+    }
+    return true;
+}
+
+template <typename BufferHandle, typename UnregisterFn, typename DestroyBufFn, typename DestroyCompiledFn>
+inline void teardown_compiled_and_tensor_buffers(
+    bool                         has_compiled,
+    bool                         has_unregister_api,
+    std::vector<BufferHandle>&   in_buffers,
+    std::vector<BufferRegState>& in_states,
+    std::vector<BufferHandle>&   out_buffers,
+    std::vector<BufferRegState>& out_states,
+    UnregisterFn&&               unregister_fn,
+    DestroyBufFn&&               destroy_buf_fn,
+    DestroyCompiledFn&&          destroy_compiled_fn
+) noexcept {
+    auto unregister_vec = [&](std::vector<BufferHandle>& bufs, std::vector<BufferRegState>& states) {
+        for (size_t i = 0u; i < bufs.size(); ++i) {
+            if (bufs[i] == nullptr || i >= states.size()) continue;
+            if (states[i] == BufferRegState::Registered) {
+                if (has_compiled && has_unregister_api && unregister_fn(bufs[i])) {
+                    states[i] = BufferRegState::NotRegistered;
+                } else if (has_compiled) {
+                    states[i] = BufferRegState::UnregisterFailedDeferDestroy;
+                } else {
+                    states[i] = BufferRegState::NotRegistered;
+                }
+            }
+        }
+    };
+    auto destroy_matching = [&](std::vector<BufferHandle>& bufs,
+                                std::vector<BufferRegState>& states,
+                                bool deferred_only) {
+        for (size_t i = 0u; i < bufs.size(); ++i) {
+            if (bufs[i] == nullptr) continue;
+            const bool is_deferred =
+                (i < states.size() && states[i] == BufferRegState::UnregisterFailedDeferDestroy);
+            if (is_deferred == deferred_only) {
+                destroy_buf_fn(bufs[i]);
+                bufs[i] = nullptr;
+            }
+        }
+    };
+
+    unregister_vec(in_buffers, in_states);
+    unregister_vec(out_buffers, out_states);
+    destroy_matching(in_buffers, in_states, /*deferred_only=*/false);
+    destroy_matching(out_buffers, out_states, /*deferred_only=*/false);
+    destroy_compiled_fn();
+    destroy_matching(in_buffers, in_states, /*deferred_only=*/true);
+    destroy_matching(out_buffers, out_states, /*deferred_only=*/true);
 }
 
 enum class OutputCommitOutcome {

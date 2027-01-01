@@ -75,20 +75,21 @@ voice_litert::detail::VendorReconcileOps fault_ops() {
     };
 }
 
-// 10. Vectorized/branchless finiteness, fused copy+check, sparse input sync, and
-//     transactional zero-double-copy output commit helpers (kept out of main() so
-//     ASan stack frame instrumentation remains bounded).
-void test_io_neon_sparse_and_transactional_commit() {
-    auto make_out = [](const char* name, float* buf, std::initializer_list<uint32_t> dims) {
-        VoiceTensorOut t{};
-        t.name = name;
-        t.data = buf;
-        t.rank = static_cast<uint32_t>(dims.size());
-        size_t i = 0;
-        for (uint32_t d : dims) t.dims[i++] = d;
-        return t;
-    };
+VoiceTensorOut make_out(const char* name, float* buf, std::initializer_list<uint32_t> dims) {
+    VoiceTensorOut t{};
+    t.name = name;
+    t.data = buf;
+    t.rank = static_cast<uint32_t>(dims.size());
+    size_t i = 0;
+    for (uint32_t d : dims) t.dims[i++] = d;
+    return t;
+}
 
+// 10. Vectorized/branchless finiteness, fused copy+check, sparse input sync,
+//     optional paired TensorBuffer registration/teardown, and transactional
+//     zero-double-copy output commit helpers (kept out of main() so ASan
+//     stack frame instrumentation remains bounded).
+void test_io_neon_sparse_and_transactional_commit() {
     // 10a. all_finite_f32_bytes & copy_and_check_finite_f32 across aligned, unaligned,
     //      sub-16, exact-16, and >16 lengths, including -0.0f, subnormals, NaN, and +/-Inf.
     for (size_t len : {size_t{0}, size_t{1}, size_t{3}, size_t{15}, size_t{16},
@@ -101,7 +102,7 @@ void test_io_neon_sparse_and_transactional_commit() {
             else if (i % 5u == 3u) src[i] = std::numeric_limits<float>::max();
             else src[i] = static_cast<float>(i) * 0.25f - 3.5f;
         }
-        assert(voice_litert::all_finite_f32(src.data(), len));
+        assert(voice_litert::all_finite_f32_bytes(src.data(), len));
 
         // Unaligned (+1 byte) byte buffer read & write check (zero alignment UB).
         std::vector<uint8_t> unaligned_dst(len * sizeof(float) + 3u, 0xAAu);
@@ -122,7 +123,7 @@ void test_io_neon_sparse_and_transactional_commit() {
                                   -std::numeric_limits<float>::infinity()}) {
                     std::vector<float> bad_src = src;
                     bad_src[pos] = bad;
-                    assert(!voice_litert::all_finite_f32(bad_src.data(), len));
+                    assert(!voice_litert::all_finite_f32_bytes(bad_src.data(), len));
                     std::vector<uint8_t> bad_unaligned(len * sizeof(float) + 2u, 0u);
                     std::memcpy(bad_unaligned.data() + 1u, bad_src.data(), len * sizeof(float));
                     assert(!voice_litert::all_finite_f32_bytes(bad_unaligned.data() + 1u, len));
@@ -305,23 +306,25 @@ void test_io_neon_sparse_and_transactional_commit() {
                voice_litert::InputSyncOutcome::Ok);
         assert(!st.valid && dev[100u] == 0.0f && dev[kElems - 1u] == 0.0f);
 
-        // Re-seed and verify exact 50% vs >50% 64-byte block churn threshold parity between
-        // ARM64 NEON and host scalar (1 dirty float per 16-float block marks the full block).
+        // Re-seed and verify exact 50% vs >50% dirty-chunk threshold including the tail chunk:
+        // kElems = 16387 => total_chunks = (16387 + 15) / 16 = 1025, half = 512.
         assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
                voice_litert::InputSyncOutcome::Ok);
         assert(st.valid && !st.disabled && st.high_churn_streak == 0u);
-        // 512 blocks * 16 = 8192 <= kElems / 2 (8193) -> NOT high churn.
+        // 512 full chunks changed (512 <= 512) -> NOT high churn.
         for (size_t b = 0u; b < 512u; ++b) src[b * 16u] += 0.25f;
         assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
                voice_litert::InputSyncOutcome::Ok);
         assert(st.valid && !st.disabled && st.high_churn_streak == 0u);
-        // 513 blocks * 16 = 8208 > kElems / 2 (8193) via 1 float per 16-float block -> streak=1.
-        for (size_t b = 0u; b < 513u; ++b) src[b * 16u] += 0.25f;
+        // 512 full chunks + 1 tail float changed = 513/1025 chunks (> 512) -> streak=1.
+        for (size_t b = 0u; b < 512u; ++b) src[b * 16u] += 0.25f;
+        src[kElems - 1u] += 0.25f;
         assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
                voice_litert::InputSyncOutcome::Ok);
         assert(st.valid && !st.disabled && st.high_churn_streak == 1u);
-        // Second consecutive >50% block-churn step permanently disables sparse sync & frees shadow.
-        for (size_t b = 0u; b < 513u; ++b) src[b * 16u] += 0.25f;
+        // Second consecutive 512 full chunks + 1 tail float step permanently disables & frees shadow.
+        for (size_t b = 0u; b < 512u; ++b) src[b * 16u] += 0.25f;
+        src[kElems - 1u] += 0.25f;
         assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
                voice_litert::InputSyncOutcome::Ok);
         assert(st.disabled && !st.valid && st.shadow.empty() && st.shadow.capacity() == 0u);
@@ -331,6 +334,113 @@ void test_io_neon_sparse_and_transactional_commit() {
         assert(voice_litert::sync_input_buffer(st, src.data(), kElems, kElems, lock_fn, unlock_fn) ==
                voice_litert::InputSyncOutcome::Ok);
         assert(locks == prev_locks + 1 && unlocks == locks && st.shadow.empty());
+    }
+
+    // 10f. Optional paired TensorBuffer registration & UAF-safe teardown:
+    //      (1) missing optional symbol gracefully skips pre-registration;
+    //      (2) partial registration failure rolls back previously registered buffers;
+    //      (3) unregister failure defers buffer destruction strictly AFTER DestroyCompiledModel.
+    {
+        // (1) Missing either symbol -> graceful no-op skip, normal teardown order.
+        {
+            std::vector<void*> in_bufs = {reinterpret_cast<void*>(0x1001), reinterpret_cast<void*>(0x1002)};
+            std::vector<void*> out_bufs = {reinterpret_cast<void*>(0x2001)};
+            std::vector<voice_litert::BufferRegState> in_st, out_st;
+            int reg_calls = 0, unreg_calls = 0;
+            assert(!voice_litert::register_tensor_buffers_paired(
+                /*has_paired_api=*/false, in_bufs, in_st, out_bufs, out_st,
+                [&](void*) { ++reg_calls; return true; },
+                [&](void*) { ++unreg_calls; return true; }));
+            assert(reg_calls == 0 && unreg_calls == 0);
+            for (auto s : in_st) assert(s == voice_litert::BufferRegState::NotRegistered);
+            for (auto s : out_st) assert(s == voice_litert::BufferRegState::NotRegistered);
+
+            std::vector<std::string> events;
+            voice_litert::teardown_compiled_and_tensor_buffers(
+                /*has_compiled=*/true, /*has_unregister_api=*/false,
+                in_bufs, in_st, out_bufs, out_st,
+                [&](void*) { events.push_back("unreg"); return true; },
+                [&](void* b) { events.push_back("destroy_buf:" + std::to_string(reinterpret_cast<uintptr_t>(b))); },
+                [&]() { events.push_back("destroy_compiled"); });
+            assert(events.size() == 4u);
+            assert(events[0] == "destroy_buf:4097");
+            assert(events[1] == "destroy_buf:4098");
+            assert(events[2] == "destroy_buf:8193");
+            assert(events[3] == "destroy_compiled");
+        }
+
+        // (2) Partial registration failure rolls back already-registered buffers cleanly.
+        {
+            void* b0 = reinterpret_cast<void*>(0x10);
+            void* b1 = reinterpret_cast<void*>(0x20);
+            void* b2 = reinterpret_cast<void*>(0x30);
+            std::vector<void*> in_bufs = {b0, b1};
+            std::vector<void*> out_bufs = {b2};
+            std::vector<voice_litert::BufferRegState> in_st, out_st;
+            std::vector<void*> reg_log, unreg_log;
+            assert(!voice_litert::register_tensor_buffers_paired(
+                /*has_paired_api=*/true, in_bufs, in_st, out_bufs, out_st,
+                [&](void* b) {
+                    reg_log.push_back(b);
+                    return b != b2;  // fail on 3rd buffer (output 0)
+                },
+                [&](void* b) {
+                    unreg_log.push_back(b);
+                    return true;
+                }));
+            assert((reg_log == std::vector<void*>{b0, b1, b2}));
+            assert((unreg_log == std::vector<void*>{b1, b0}));
+            assert(in_st[0] == voice_litert::BufferRegState::NotRegistered);
+            assert(in_st[1] == voice_litert::BufferRegState::NotRegistered);
+            assert(out_st[0] == voice_litert::BufferRegState::NotRegistered);
+        }
+
+        // (3) Unregister failure during teardown MUST defer destroying the failed buffer
+        //     strictly AFTER `DestroyCompiledModel` completes (preventing UAF).
+        {
+            void* b0 = reinterpret_cast<void*>(0x100);
+            void* b1 = reinterpret_cast<void*>(0x200);
+            void* b2 = reinterpret_cast<void*>(0x300);
+            std::vector<void*> in_bufs = {b0, b1};
+            std::vector<void*> out_bufs = {b2};
+            std::vector<voice_litert::BufferRegState> in_st, out_st;
+            assert(voice_litert::register_tensor_buffers_paired(
+                /*has_paired_api=*/true, in_bufs, in_st, out_bufs, out_st,
+                [](void*) { return true; },
+                [](void*) { return true; }));
+            assert(in_st[0] == voice_litert::BufferRegState::Registered);
+            assert(in_st[1] == voice_litert::BufferRegState::Registered);
+            assert(out_st[0] == voice_litert::BufferRegState::Registered);
+
+            std::vector<std::string> events;
+            voice_litert::teardown_compiled_and_tensor_buffers(
+                /*has_compiled=*/true, /*has_unregister_api=*/true,
+                in_bufs, in_st, out_bufs, out_st,
+                [&](void* b) {
+                    events.push_back("unreg:" + std::to_string(reinterpret_cast<uintptr_t>(b)));
+                    return b != b1;  // b1 fails unregister!
+                },
+                [&](void* b) {
+                    events.push_back("destroy_buf:" + std::to_string(reinterpret_cast<uintptr_t>(b)));
+                },
+                [&]() {
+                    events.push_back("destroy_compiled");
+                });
+            // Expected exact sequence:
+            //   unreg b0 (ok), unreg b1 (fail -> defer), unreg b2 (ok),
+            //   destroy b0, destroy b2, destroy_compiled, THEN destroy b1!
+            const std::vector<std::string> expected = {
+                "unreg:256",
+                "unreg:512",
+                "unreg:768",
+                "destroy_buf:256",
+                "destroy_buf:768",
+                "destroy_compiled",
+                "destroy_buf:512",
+            };
+            assert(events == expected);
+            assert(in_bufs[0] == nullptr && in_bufs[1] == nullptr && out_bufs[0] == nullptr);
+        }
     }
 
     // 10e. commit_outputs_transactional: happy path, NaN transactionality, lock/null/size/unlock errors.
@@ -537,11 +647,11 @@ int main() {
         const float ok[3] = {0.0f, -1.5f, 42.25f};
         const float nan_v[2] = {1.0f, std::numeric_limits<float>::quiet_NaN()};
         const float inf_v[2] = {std::numeric_limits<float>::infinity(), 0.0f};
-        assert(voice_litert::all_finite_f32(ok, 3));
-        assert(voice_litert::all_finite_f32(nullptr, 0));
-        assert(!voice_litert::all_finite_f32(nullptr, 1));
-        assert(!voice_litert::all_finite_f32(nan_v, 2));
-        assert(!voice_litert::all_finite_f32(inf_v, 2));
+        assert(voice_litert::all_finite_f32_bytes(ok, 3));
+        assert(voice_litert::all_finite_f32_bytes(nullptr, 0));
+        assert(!voice_litert::all_finite_f32_bytes(nullptr, 1));
+        assert(!voice_litert::all_finite_f32_bytes(nan_v, 2));
+        assert(!voice_litert::all_finite_f32_bytes(inf_v, 2));
     }
 
     // 3. Subgraph ID safety
@@ -572,15 +682,6 @@ int main() {
     };
     auto make_in = [](const char* name, float* buf, std::initializer_list<uint32_t> dims) {
         VoiceTensorIn t{};
-        t.name = name;
-        t.data = buf;
-        t.rank = static_cast<uint32_t>(dims.size());
-        size_t i = 0;
-        for (uint32_t d : dims) t.dims[i++] = d;
-        return t;
-    };
-    auto make_out = [](const char* name, float* buf, std::initializer_list<uint32_t> dims) {
-        VoiceTensorOut t{};
         t.name = name;
         t.data = buf;
         t.rank = static_cast<uint32_t>(dims.size());
