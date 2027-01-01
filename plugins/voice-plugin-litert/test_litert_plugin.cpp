@@ -748,33 +748,45 @@ int main() {
                    voice_litert::TargetKind::Unsupported, kNpu, kGpu, kCpu) == 0u);
     }
 
-    // 1c. MediaTek opaque option disables NeuronCompilation_getSupportedOperations on MediaTek NPU
+    // 1c. MediaTek opaque options configure Neuron compiler flags safely on MediaTek NPU
     {
         assert(std::string(voice_litert::kMediatekOpaqueOptionsId) == "mediatek");
-        assert(std::string(voice_litert::kMediatekDisableGetSupportedOpsToml) ==
-               "use_get_supported_operations = false\n");
+        const std::string expected_base =
+            "use_get_supported_operations = false\n"
+            "performance_mode = 1\n"
+            "optimization_hint = 3\n";
+        const std::string expected_with_l1 =
+            "use_get_supported_operations = false\n"
+            "performance_mode = 1\n"
+            "optimization_hint = 3\n"
+            "l1_cache_optimizations = true\n";
+        assert(std::string(voice_litert::kMediatekCompileOptionsBaseToml) == expected_base);
+        assert(std::string(voice_litert::kMediatekCompileOptionsWithL1Toml) == expected_with_l1);
 
-        const char* expected_toml = "use_get_supported_operations = false\n";
         assert(std::string(voice_litert::mediatek_compile_options_toml(
-                   voice_litert::TargetKind::Npu, true)) == expected_toml);
-        assert(voice_litert::mediatek_compile_options_toml(
-                   voice_litert::TargetKind::Npu, false) == nullptr);
-        assert(voice_litert::mediatek_compile_options_toml(
-                   voice_litert::TargetKind::Gpu, true) == nullptr);
-        assert(voice_litert::mediatek_compile_options_toml(
-                   voice_litert::TargetKind::Gpu, false) == nullptr);
-        assert(voice_litert::mediatek_compile_options_toml(
-                   voice_litert::TargetKind::Cpu, true) == nullptr);
-        assert(voice_litert::mediatek_compile_options_toml(
-                   voice_litert::TargetKind::Cpu, false) == nullptr);
-        assert(voice_litert::mediatek_compile_options_toml(
-                   voice_litert::TargetKind::AutoSelfProbe, true) == nullptr);
-        assert(voice_litert::mediatek_compile_options_toml(
-                   voice_litert::TargetKind::AutoSelfProbe, false) == nullptr);
-        assert(voice_litert::mediatek_compile_options_toml(
-                   voice_litert::TargetKind::Unsupported, true) == nullptr);
-        assert(voice_litert::mediatek_compile_options_toml(
-                   voice_litert::TargetKind::Unsupported, false) == nullptr);
+                   voice_litert::TargetKind::Npu, true, false)) == expected_base);
+        assert(std::string(voice_litert::mediatek_compile_options_toml(
+                   voice_litert::TargetKind::Npu, true, true)) == expected_with_l1);
+        for (bool l1 : {false, true}) {
+            assert(voice_litert::mediatek_compile_options_toml(
+                       voice_litert::TargetKind::Npu, false, l1) == nullptr);
+            assert(voice_litert::mediatek_compile_options_toml(
+                       voice_litert::TargetKind::Gpu, true, l1) == nullptr);
+            assert(voice_litert::mediatek_compile_options_toml(
+                       voice_litert::TargetKind::Gpu, false, l1) == nullptr);
+            assert(voice_litert::mediatek_compile_options_toml(
+                       voice_litert::TargetKind::Cpu, true, l1) == nullptr);
+            assert(voice_litert::mediatek_compile_options_toml(
+                       voice_litert::TargetKind::Cpu, false, l1) == nullptr);
+            assert(voice_litert::mediatek_compile_options_toml(
+                       voice_litert::TargetKind::AutoSelfProbe, true, l1) == nullptr);
+            assert(voice_litert::mediatek_compile_options_toml(
+                       voice_litert::TargetKind::AutoSelfProbe, false, l1) == nullptr);
+            assert(voice_litert::mediatek_compile_options_toml(
+                       voice_litert::TargetKind::Unsupported, true, l1) == nullptr);
+            assert(voice_litert::mediatek_compile_options_toml(
+                       voice_litert::TargetKind::Unsupported, false, l1) == nullptr);
+        }
     }
 
     // 2. Finiteness checks
@@ -981,6 +993,265 @@ int main() {
                "/some/bundle/dir",
                "lib_0123456789abcdef",
                "ming.dit").empty());
+
+    // 6b. Compile-options cache key fingerprinting isolates distinct MediaTek TOML payloads
+    {
+        const std::string gen_dir =
+            "/data/user/0/io.bellbird.tts/cache/accel/litert/gen_0123456789abcdef";
+        const std::string base_tag = "2.5.0_0123456789ab";
+        assert(voice_litert::make_compile_cache_key_tag(base_tag, nullptr) == base_tag);
+        assert(voice_litert::make_compile_cache_key_tag(base_tag, "") == base_tag);
+        assert(voice_litert::make_compile_cache_key_tag("", voice_litert::kMediatekCompileOptionsBaseToml).empty());
+        assert(voice_litert::make_compile_cache_key_tag("../evil", voice_litert::kMediatekCompileOptionsBaseToml).empty());
+
+        const std::string tag_legacy =
+            voice_litert::make_compile_cache_key_tag(base_tag, "use_get_supported_operations = false\n");
+        const std::string tag_base =
+            voice_litert::make_compile_cache_key_tag(base_tag, voice_litert::kMediatekCompileOptionsBaseToml);
+        const std::string tag_l1 =
+            voice_litert::make_compile_cache_key_tag(base_tag, voice_litert::kMediatekCompileOptionsWithL1Toml);
+        assert(!tag_legacy.empty() && !tag_base.empty() && !tag_l1.empty());
+        assert(tag_base.size() <= 48u && tag_l1.size() <= 48u);
+        assert(tag_base != base_tag);
+        assert(tag_l1 != base_tag);
+        assert(tag_base != tag_legacy);
+        assert(tag_l1 != tag_legacy);
+        assert(tag_base != tag_l1);
+
+        const std::string dir_unkeyed =
+            voice_litert::resolve_litert_compile_cache_dir(gen_dir, base_tag, "ming.dit");
+        const std::string dir_base =
+            voice_litert::resolve_litert_compile_cache_dir(gen_dir, tag_base, "ming.dit");
+        const std::string dir_l1 =
+            voice_litert::resolve_litert_compile_cache_dir(gen_dir, tag_l1, "ming.dit");
+        assert(!dir_base.empty() && !dir_l1.empty());
+        assert(dir_base != dir_unkeyed && dir_l1 != dir_unkeyed && dir_base != dir_l1);
+
+        // Exact 36 / 37 / 48 / 49 / 129 char base_tag boundaries + fail-closed checks.
+        const std::string tag36(36u, 'a');
+        const std::string tag37(37u, 'b');
+        const std::string tag48(48u, 'c');
+        const std::string tag49(49u, 'd');
+        const std::string tag129(129u, 'e');
+        const std::string k36 =
+            voice_litert::make_compile_cache_key_tag(tag36, voice_litert::kMediatekCompileOptionsBaseToml);
+        const std::string k37a =
+            voice_litert::make_compile_cache_key_tag(tag37, voice_litert::kMediatekCompileOptionsBaseToml);
+        const std::string k37b =
+            voice_litert::make_compile_cache_key_tag(tag37, voice_litert::kMediatekCompileOptionsWithL1Toml);
+        const std::string k48 =
+            voice_litert::make_compile_cache_key_tag(tag48, voice_litert::kMediatekCompileOptionsBaseToml);
+        const std::string k49a =
+            voice_litert::make_compile_cache_key_tag(tag49, voice_litert::kMediatekCompileOptionsBaseToml);
+        const std::string k49b =
+            voice_litert::make_compile_cache_key_tag(tag49, voice_litert::kMediatekCompileOptionsWithL1Toml);
+        assert(k36.size() == 48u && k36.compare(0u, 36u, tag36) == 0);
+        assert(k37a.size() == 30u && k37b.size() == 30u && k37a != k37b);
+        assert(k48.size() == 30u);
+        assert(k49a.size() == 30u && k49b.size() == 30u && k49a != k49b && k49a != k48);
+        assert(voice_litert::make_compile_cache_key_tag(tag129, voice_litert::kMediatekCompileOptionsBaseToml).empty());
+        assert(voice_litert::make_compile_cache_key_tag(".leadingdot", voice_litert::kMediatekCompileOptionsBaseToml).empty());
+        for (const std::string& k : {k36, k37a, k37b, k48, k49a, k49b}) {
+            assert(!voice_litert::resolve_litert_compile_cache_dir(gen_dir, k, "ming.dit").empty());
+        }
+
+        // 6c. Multi-adapter MediaTek Neuron L1 capability aggregation & same-DSO ownership matrix.
+        struct FakeAdapter {
+            bool        present = false;
+            bool        has_get_l1 = false;
+            bool        has_set_l1 = false;
+            const void* adapter_fbase = nullptr;
+            const void* get_l1_fbase = nullptr;
+            const void* set_l1_fbase = nullptr;
+        };
+        const void* kDepFbase = reinterpret_cast<const void*>(0x900000);
+        auto make_adapter = [](bool present,
+                               bool has_get,
+                               bool has_set,
+                               uintptr_t own_base_id,
+                               const void* override_adapter_fbase = reinterpret_cast<const void*>(1u),
+                               const void* override_get_fbase = reinterpret_cast<const void*>(1u),
+                               const void* override_set_fbase = reinterpret_cast<const void*>(1u)) {
+            const void* own = reinterpret_cast<const void*>(0x100000u + own_base_id * 0x1000u);
+            const void* sentinel = reinterpret_cast<const void*>(1u);
+            FakeAdapter fa{};
+            fa.present = present;
+            fa.has_get_l1 = has_get;
+            fa.has_set_l1 = has_set;
+            fa.adapter_fbase = (override_adapter_fbase == sentinel) ? own : override_adapter_fbase;
+            fa.get_l1_fbase = (override_get_fbase == sentinel) ? own : override_get_fbase;
+            fa.set_l1_fbase = (override_set_fbase == sentinel) ? own : override_set_fbase;
+            return fa;
+        };
+        auto run_probe = [](bool probe_l1,
+                            const std::vector<FakeAdapter>& table,
+                            int* out_opens,
+                            int* out_closes,
+                            int* out_syms) {
+            constexpr size_t kN =
+                sizeof(voice_litert::kMtkNeuronAdapterCandidates) /
+                sizeof(voice_litert::kMtkNeuronAdapterCandidates[0]);
+            assert(table.size() == kN);
+            int opens = 0, closes = 0, syms = 0;
+            // Encode (idx, is_set_sym) into synthetic non-null symbol addresses for sym_fbase_fn.
+            auto caps = voice_litert::probe_mtk_neuron_adapter_caps(
+                probe_l1,
+                [&](const char* name) -> void* {
+                    for (size_t i = 0u; i < kN; ++i) {
+                        if (std::strcmp(name, voice_litert::kMtkNeuronAdapterCandidates[i]) == 0) {
+                            if (!table[i].present) return nullptr;
+                            ++opens;
+                            return reinterpret_cast<void*>(static_cast<uintptr_t>(i + 1u));
+                        }
+                    }
+                    return nullptr;
+                },
+                [&](void* h) -> const void* {
+                    assert(opens == closes + 1);
+                    const size_t idx = static_cast<size_t>(reinterpret_cast<uintptr_t>(h)) - 1u;
+                    return table[idx].adapter_fbase;
+                },
+                [&](void* h, const char* sym) -> void* {
+                    assert(opens == closes + 1);
+                    ++syms;
+                    const size_t idx = static_cast<size_t>(reinterpret_cast<uintptr_t>(h)) - 1u;
+                    if (std::strcmp(sym, "Neuron_getL1MemorySizeKb") == 0) {
+                        return table[idx].has_get_l1
+                            ? reinterpret_cast<void*>(static_cast<uintptr_t>(0x100u + idx * 2u))
+                            : nullptr;
+                    }
+                    if (std::strcmp(sym, "NeuronCompilation_setL1MemorySizeKb") == 0) {
+                        return table[idx].has_set_l1
+                            ? reinterpret_cast<void*>(static_cast<uintptr_t>(0x100u + idx * 2u + 1u))
+                            : nullptr;
+                    }
+                    return nullptr;
+                },
+                [&](const void* sym) -> const void* {
+                    assert(opens == closes + 1);
+                    const uintptr_t raw = reinterpret_cast<uintptr_t>(sym) - 0x100u;
+                    const size_t idx = static_cast<size_t>(raw / 2u);
+                    const bool is_set = (raw % 2u) != 0u;
+                    return is_set ? table[idx].set_l1_fbase : table[idx].get_l1_fbase;
+                },
+                [&](void*) { ++closes; });
+            if (out_opens) *out_opens = opens;
+            if (out_closes) *out_closes = closes;
+            if (out_syms) *out_syms = syms;
+            return caps;
+        };
+
+        constexpr size_t kCandN =
+            sizeof(voice_litert::kMtkNeuronAdapterCandidates) /
+            sizeof(voice_litert::kMtkNeuronAdapterCandidates[0]);
+        int opens = 0, closes = 0, syms = 0;
+
+        // None loadable -> ready=false, has_l1=false.
+        {
+            std::vector<FakeAdapter> tbl(kCandN);
+            auto c = run_probe(true, tbl, &opens, &closes, &syms);
+            assert(!c.ready && !c.has_l1_cache_api && opens == 0 && closes == 0 && syms == 0);
+        }
+        // Single adapter missing Neuron_getL1MemorySizeKb only -> ready=true, has_l1=false.
+        {
+            std::vector<FakeAdapter> tbl(kCandN);
+            tbl[0] = make_adapter(true, false, true, 0u);
+            auto c = run_probe(true, tbl, &opens, &closes, &syms);
+            assert(c.ready && !c.has_l1_cache_api && opens == 1 && closes == 1);
+        }
+        // Single adapter missing NeuronCompilation_setL1MemorySizeKb only -> ready=true, has_l1=false.
+        {
+            std::vector<FakeAdapter> tbl(kCandN);
+            tbl[0] = make_adapter(true, true, false, 0u);
+            auto c = run_probe(true, tbl, &opens, &closes, &syms);
+            assert(c.ready && !c.has_l1_cache_api && opens == 1 && closes == 1);
+        }
+        // Single adapter exporting BOTH symbols in its own DSO -> ready=true, has_l1=true.
+        {
+            std::vector<FakeAdapter> tbl(kCandN);
+            tbl[2] = make_adapter(true, true, true, 2u);
+            auto c = run_probe(true, tbl, &opens, &closes, &syms);
+            assert(c.ready && c.has_l1_cache_api && opens == 1 && closes == 1);
+        }
+        // Negative (same-DSO): get_l1 in adapter DSO, set_l1 resolved from DT_NEEDED dep -> fail closed.
+        {
+            std::vector<FakeAdapter> tbl(kCandN);
+            tbl[0] = make_adapter(true, true, true, 0u,
+                                  reinterpret_cast<const void*>(1u),
+                                  reinterpret_cast<const void*>(1u),
+                                  kDepFbase);
+            auto c = run_probe(true, tbl, &opens, &closes, &syms);
+            assert(c.ready && !c.has_l1_cache_api && opens == 1 && closes == 1);
+        }
+        // Negative (same-DSO): set_l1 in adapter DSO, get_l1 resolved from DT_NEEDED dep -> fail closed.
+        {
+            std::vector<FakeAdapter> tbl(kCandN);
+            tbl[0] = make_adapter(true, true, true, 0u,
+                                  reinterpret_cast<const void*>(1u),
+                                  kDepFbase,
+                                  reinterpret_cast<const void*>(1u));
+            auto c = run_probe(true, tbl, &opens, &closes, &syms);
+            assert(c.ready && !c.has_l1_cache_api && opens == 1 && closes == 1);
+        }
+        // Negative (dependency-only): BOTH symbols share same DSO, but it is a DT_NEEDED dep != adapter -> fail closed.
+        {
+            std::vector<FakeAdapter> tbl(kCandN);
+            tbl[0] = make_adapter(true, true, true, 0u,
+                                  reinterpret_cast<const void*>(1u),
+                                  kDepFbase,
+                                  kDepFbase);
+            auto c = run_probe(true, tbl, &opens, &closes, &syms);
+            assert(c.ready && !c.has_l1_cache_api && opens == 1 && closes == 1);
+        }
+        // Negative (dladdr/base lookup failure): adapter_fbase is nullptr -> fail closed.
+        {
+            std::vector<FakeAdapter> tbl(kCandN);
+            tbl[0] = make_adapter(true, true, true, 0u, nullptr);
+            auto c = run_probe(true, tbl, &opens, &closes, &syms);
+            assert(c.ready && !c.has_l1_cache_api && opens == 1 && closes == 1);
+        }
+        // Negative (dladdr failure on symbol): sym_fbase_fn returns nullptr -> fail closed.
+        {
+            std::vector<FakeAdapter> tbl(kCandN);
+            tbl[0] = make_adapter(true, true, true, 0u,
+                                  reinterpret_cast<const void*>(1u),
+                                  nullptr,
+                                  reinterpret_cast<const void*>(1u));
+            auto c = run_probe(true, tbl, &opens, &closes, &syms);
+            assert(c.ready && !c.has_l1_cache_api && opens == 1 && closes == 1);
+        }
+        // Mixed capabilities across multiple adapters (both candidate orders) -> conservative has_l1=false.
+        {
+            std::vector<FakeAdapter> tbl(kCandN);
+            tbl[0] = make_adapter(true, true, true, 0u);
+            tbl[5] = make_adapter(true, false, false, 5u);
+            auto c = run_probe(true, tbl, &opens, &closes, &syms);
+            assert(c.ready && !c.has_l1_cache_api && opens == 2 && closes == 2);
+        }
+        {
+            std::vector<FakeAdapter> tbl(kCandN);
+            tbl[0] = make_adapter(true, true, false, 0u);
+            tbl[5] = make_adapter(true, true, true, 5u);
+            auto c = run_probe(true, tbl, &opens, &closes, &syms);
+            assert(c.ready && !c.has_l1_cache_api && opens == 2 && closes == 2);
+        }
+        // Multiple adapters ALL exporting both symbols in their own DSO -> ready=true, has_l1=true.
+        {
+            std::vector<FakeAdapter> tbl(kCandN);
+            tbl[0] = make_adapter(true, true, true, 0u);
+            tbl[1] = make_adapter(true, true, true, 1u);
+            auto c = run_probe(true, tbl, &opens, &closes, &syms);
+            assert(c.ready && c.has_l1_cache_api && opens == 2 && closes == 2);
+        }
+        // Fast probe_v3 path (`probe_l1=false`) stops on first loadable adapter with 0 dlsym calls.
+        {
+            std::vector<FakeAdapter> tbl(kCandN);
+            tbl[0] = make_adapter(true, true, true, 0u);
+            tbl[1] = make_adapter(true, true, true, 1u);
+            auto c = run_probe(false, tbl, &opens, &closes, &syms);
+            assert(c.ready && !c.has_l1_cache_api && opens == 1 && closes == 1 && syms == 0);
+        }
+    }
 
     const uint8_t fp[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     const std::string fp_hex = voice_qnn::hex_fingerprint16(fp);

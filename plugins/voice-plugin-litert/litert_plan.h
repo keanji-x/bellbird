@@ -40,8 +40,26 @@ inline constexpr char kTargetNpu[] = "litert:npu";
 inline constexpr char kTargetGpu[] = "litert:gpu";
 inline constexpr char kTargetCpu[] = "litert:cpu";
 inline constexpr char kMediatekOpaqueOptionsId[] = "mediatek";
-inline constexpr char kMediatekDisableGetSupportedOpsToml[] =
-    "use_get_supported_operations = false\n";
+// MediaTek Neuron compilation options (TOML keys and integer enum values verified against
+// LiteRT 2.5.0 `litert_mediatek_options.h` and `LrtCreateMediatekOptionsFromToml`):
+//   - `use_get_supported_operations = false`: avoids NULL-deref SIGSEGV observed on
+//     Dimensity 9400 / Android 16 (LiteRT 2.5.0).
+//   - `performance_mode = 1`: `NeuronPreferFastSingleAnswer` (universal across Neuron
+//     versions; minimizes per-call APU latency for short sequential TTS subgraphs).
+//   - `optimization_hint = 3`: `LowLatency (1<<0) | DeepFusion (1<<1)` (multi-core APU
+//     parallelism + operator fusion to minimize DRAM traffic).
+//   - `l1_cache_optimizations = true`: emitted ONLY when the active Neuron adapter exports
+//     both `Neuron_getL1MemorySizeKb` and `NeuronCompilation_setL1MemorySizeKb` (LiteRT
+//     2.5.0 invokes them without a NULL check when enabled).
+inline constexpr char kMediatekCompileOptionsBaseToml[] =
+    "use_get_supported_operations = false\n"
+    "performance_mode = 1\n"
+    "optimization_hint = 3\n";
+inline constexpr char kMediatekCompileOptionsWithL1Toml[] =
+    "use_get_supported_operations = false\n"
+    "performance_mode = 1\n"
+    "optimization_hint = 3\n"
+    "l1_cache_optimizations = true\n";
 
 inline constexpr const char* kMtkNeuronAdapterCandidates[] = {
     "libneuronusdk_adapter.mtk.so",
@@ -52,6 +70,130 @@ inline constexpr const char* kMtkNeuronAdapterCandidates[] = {
     "libneuron_adapter.so",
     "libneuronusdk_adapter.so",
 };
+
+// Same-DSO paired optional symbol validation helpers:
+//   - `resolve_paired_symbols_on_open_dso`: looks up two symbols on an already-open DSO
+//     handle and verifies via `sym_fbase_fn` that BOTH resolve inside `expected_fbase`
+//     (rejecting missing symbols, `dladdr` failures, or symbols from `DT_NEEDED` deps).
+//   - `resolve_paired_symbols_same_dso`: opens the DSO backing a strongly bound anchor
+//     symbol (`anchor_fname` + `anchor_fbase`), delegates to `resolve_paired_symbols_on_open_dso`,
+//     and closes the DSO handle (zero `RTLD_DEFAULT` fallback).
+struct PairedOptionalSymbols {
+    void* register_sym = nullptr;
+    void* unregister_sym = nullptr;
+    bool available() const noexcept {
+        return register_sym != nullptr && unregister_sym != nullptr;
+    }
+};
+
+template <typename LookupSymFn, typename SymFbaseFn>
+inline PairedOptionalSymbols resolve_paired_symbols_on_open_dso(
+    void*         dso,
+    const void*   expected_fbase,
+    const char*   first_sym_name,
+    const char*   second_sym_name,
+    LookupSymFn&& lookup_sym_fn,
+    SymFbaseFn&&  sym_fbase_fn
+) noexcept {
+    if (dso == nullptr || expected_fbase == nullptr ||
+        first_sym_name == nullptr || second_sym_name == nullptr) {
+        return PairedOptionalSymbols{};
+    }
+    void* first_sym = lookup_sym_fn(dso, first_sym_name);
+    void* second_sym = lookup_sym_fn(dso, second_sym_name);
+    if (first_sym == nullptr || second_sym == nullptr) {
+        return PairedOptionalSymbols{};
+    }
+    const void* first_base = sym_fbase_fn(first_sym);
+    const void* second_base = sym_fbase_fn(second_sym);
+    if (first_base == nullptr || second_base == nullptr ||
+        first_base != expected_fbase || second_base != expected_fbase) {
+        return PairedOptionalSymbols{};
+    }
+    return PairedOptionalSymbols{first_sym, second_sym};
+}
+
+template <typename OpenDsoFn, typename LookupSymFn, typename SymFbaseFn, typename CloseDsoFn>
+inline PairedOptionalSymbols resolve_paired_symbols_same_dso(
+    const char*   anchor_fname,
+    const void*   anchor_fbase,
+    const char*   register_sym_name,
+    const char*   unregister_sym_name,
+    OpenDsoFn&&   open_dso_fn,
+    LookupSymFn&& lookup_sym_fn,
+    SymFbaseFn&&  sym_fbase_fn,
+    CloseDsoFn&&  close_dso_fn
+) noexcept {
+    if (anchor_fname == nullptr || anchor_fname[0] == '\0' || anchor_fbase == nullptr ||
+        register_sym_name == nullptr || unregister_sym_name == nullptr) {
+        return PairedOptionalSymbols{};
+    }
+    void* dso = open_dso_fn(anchor_fname);
+    if (dso == nullptr) {
+        return PairedOptionalSymbols{};
+    }
+    const PairedOptionalSymbols resolved = resolve_paired_symbols_on_open_dso(
+        dso,
+        anchor_fbase,
+        register_sym_name,
+        unregister_sym_name,
+        lookup_sym_fn,
+        sym_fbase_fn);
+    close_dso_fn(dso);
+    return resolved;
+}
+
+struct MtkNeuronCaps {
+    bool ready = false;
+    bool has_l1_cache_api = false;
+};
+
+// Probe MediaTek Neuron adapter candidates via injectable dlopen/dlsym/dladdr/dlclose hooks.
+//   - When `probe_l1_symbols == false` (`probe_v3` fast path), stops at the first loadable
+//     adapter and leaves `has_l1_cache_api = false`.
+//   - When `probe_l1_symbols == true` (`open_v3` path), inspects EVERY loadable candidate
+//     and sets `has_l1_cache_api = true` ONLY when >= 1 adapter loaded AND EVERY loadable
+//     adapter exports BOTH `Neuron_getL1MemorySizeKb` and `NeuronCompilation_setL1MemorySizeKb`
+//     inside that candidate adapter's OWN DSO (`dli_fbase == adapter_fbase`, verified before
+//     `dlclose` via `resolve_paired_symbols_on_open_dso`).
+template <typename OpenFn, typename HandleFbaseFn, typename SymFn, typename SymFbaseFn, typename CloseFn>
+inline MtkNeuronCaps probe_mtk_neuron_adapter_caps(
+    bool            probe_l1_symbols,
+    OpenFn&&        open_fn,
+    HandleFbaseFn&& handle_fbase_fn,
+    SymFn&&         sym_fn,
+    SymFbaseFn&&    sym_fbase_fn,
+    CloseFn&&       close_fn
+) noexcept {
+    MtkNeuronCaps caps{};
+    bool all_loaded_have_l1 = true;
+    for (const char* adapter : kMtkNeuronAdapterCandidates) {
+        void* h = open_fn(adapter);
+        if (h == nullptr) {
+            continue;
+        }
+        caps.ready = true;
+        if (probe_l1_symbols) {
+            const void* adapter_fbase = handle_fbase_fn(h);
+            const PairedOptionalSymbols syms = resolve_paired_symbols_on_open_dso(
+                h,
+                adapter_fbase,
+                "Neuron_getL1MemorySizeKb",
+                "NeuronCompilation_setL1MemorySizeKb",
+                sym_fn,
+                sym_fbase_fn);
+            if (!syms.available()) {
+                all_loaded_have_l1 = false;
+            }
+        }
+        close_fn(h);
+        if (!probe_l1_symbols) {
+            return caps;
+        }
+    }
+    caps.has_l1_cache_api = probe_l1_symbols && caps.ready && all_loaded_have_l1;
+    return caps;
+}
 
 inline constexpr const char* kGoogleTensorLibCandidates[] = {
     "libedgetpu.so",
@@ -179,14 +321,17 @@ inline constexpr uint32_t auto_register_accelerators_mask(
     return 0u;
 }
 
-// Disable MediaTek `NeuronCompilation_getSupportedOperations` to avoid a
-// NULL-dereference SIGSEGV observed on Dimensity 9400 / Android 16 (LiteRT 2.5.0).
+// Select MediaTek Neuron compile-time TOML opaque options for `litert:npu`.
+// `mtk_l1_cache_supported` MUST only be true when the loaded Neuron adapter exports both
+// `Neuron_getL1MemorySizeKb` and `NeuronCompilation_setL1MemorySizeKb`.
 inline const char* mediatek_compile_options_toml(
     TargetKind kind,
-    bool       mtk_npu_ready
+    bool       mtk_npu_ready,
+    bool       mtk_l1_cache_supported
 ) noexcept {
     if (kind == TargetKind::Npu && mtk_npu_ready) {
-        return kMediatekDisableGetSupportedOpsToml;
+        return mtk_l1_cache_supported ? kMediatekCompileOptionsWithL1Toml
+                                      : kMediatekCompileOptionsBaseToml;
     }
     return nullptr;
 }
@@ -395,49 +540,6 @@ inline InputSyncOutcome sync_input_buffer(
         state.high_churn_streak = 0u;
     }
     return InputSyncOutcome::Ok;
-}
-
-// Same-DSO paired optional symbol validation helper: resolves BOTH optional symbols from
-// the exact DSO backing a strongly bound anchor symbol (`anchor_fname` + `anchor_fbase`),
-// verifies that each resolved symbol's `dli_fbase` equals `anchor_fbase`, and fails closed
-// (never falls back to `RTLD_DEFAULT`) on any missing symbol or DSO base mismatch.
-struct PairedOptionalSymbols {
-    void* register_sym = nullptr;
-    void* unregister_sym = nullptr;
-    bool available() const noexcept {
-        return register_sym != nullptr && unregister_sym != nullptr;
-    }
-};
-
-template <typename OpenDsoFn, typename LookupSymFn, typename SymFbaseFn, typename CloseDsoFn>
-inline PairedOptionalSymbols resolve_paired_symbols_same_dso(
-    const char*   anchor_fname,
-    const void*   anchor_fbase,
-    const char*   register_sym_name,
-    const char*   unregister_sym_name,
-    OpenDsoFn&&   open_dso_fn,
-    LookupSymFn&& lookup_sym_fn,
-    SymFbaseFn&&  sym_fbase_fn,
-    CloseDsoFn&&  close_dso_fn
-) noexcept {
-    if (anchor_fname == nullptr || anchor_fname[0] == '\0' || anchor_fbase == nullptr ||
-        register_sym_name == nullptr || unregister_sym_name == nullptr) {
-        return PairedOptionalSymbols{};
-    }
-    void* dso = open_dso_fn(anchor_fname);
-    if (dso == nullptr) {
-        return PairedOptionalSymbols{};
-    }
-    void* reg_sym = lookup_sym_fn(dso, register_sym_name);
-    void* unreg_sym = lookup_sym_fn(dso, unregister_sym_name);
-    close_dso_fn(dso);
-    if (reg_sym == nullptr || unreg_sym == nullptr) {
-        return PairedOptionalSymbols{};
-    }
-    if (sym_fbase_fn(reg_sym) != anchor_fbase || sym_fbase_fn(unreg_sym) != anchor_fbase) {
-        return PairedOptionalSymbols{};
-    }
-    return PairedOptionalSymbols{reg_sym, unreg_sym};
 }
 
 // Optional TensorBuffer pre-registration lifecycle helpers:
@@ -1081,8 +1183,8 @@ inline bool check_litert_version_compat(
     return true;
 }
 
-inline std::string sanitize_version_tag(const std::string& raw) {
-    if (raw.empty() || raw.size() > 48u || raw.find("..") != std::string::npos ||
+inline std::string sanitize_version_tag_bounded(const std::string& raw, size_t max_len) {
+    if (raw.empty() || raw.size() > max_len || raw.find("..") != std::string::npos ||
         raw.find('/') != std::string::npos || raw.find('\\') != std::string::npos) {
         return std::string();
     }
@@ -1095,6 +1197,10 @@ inline std::string sanitize_version_tag(const std::string& raw) {
     }
     if (out.empty() || out[0] == '.') return std::string();
     return out;
+}
+
+inline std::string sanitize_version_tag(const std::string& raw) {
+    return sanitize_version_tag_bounded(raw, 48u);
 }
 
 namespace detail {
@@ -1157,6 +1263,35 @@ inline bool resolve_app_cache_root_and_gen_from_cache_dir(
     return true;
 }
 
+inline std::string sha256_bytes_hex(const uint8_t* data, size_t len);
+
+// Fold an optional compile-options payload (e.g. MediaTek TOML) into the LiteRT compile
+// cache key tag so any change in compiler flags lands in a distinct cache directory
+// without ever reusing stale compiled artifacts. Preserves `sanitize_version_tag`'s
+// 48-char bound even for long prerelease `base_cache_key_tag` values (37..128 chars).
+inline std::string make_compile_cache_key_tag(
+    const std::string& base_cache_key_tag,
+    const char*        compile_options_toml
+) {
+    if (compile_options_toml == nullptr || compile_options_toml[0] == '\0') {
+        return sanitize_version_tag(base_cache_key_tag);
+    }
+    const std::string base = sanitize_version_tag_bounded(base_cache_key_tag, 128u);
+    if (base.empty()) {
+        return std::string();
+    }
+    const size_t toml_len = std::strlen(compile_options_toml);
+    const std::string opt_hash8 = sha256_bytes_hex(
+        reinterpret_cast<const uint8_t*>(compile_options_toml), toml_len).substr(0, 8u);
+    if (base.size() + 12u <= 48u) {
+        return base + "_opt" + opt_hash8;
+    }
+    const std::string combined = base + "\n" + std::string(compile_options_toml, toml_len);
+    const std::string combined_hash16 = sha256_bytes_hex(
+        reinterpret_cast<const uint8_t*>(combined.data()), combined.size()).substr(0, 16u);
+    return "k_" + combined_hash16 + "_opt" + opt_hash8;
+}
+
 inline std::string resolve_litert_compile_cache_dir(
     const std::string& cache_dir,
     const std::string& litert_version_tag,
@@ -1175,8 +1310,6 @@ inline std::string resolve_litert_compile_cache_dir(
             ver_tag + "_" + gen_name),
         subgraph_id);
 }
-
-inline std::string sha256_bytes_hex(const uint8_t* data, size_t len);
 
 // Resolve `<app_cache_dir>/litert_vendor_dispatch/<ver_tag>_<vendor_slug>_<rdir_hash16>`
 // (sibling to `litert_compile_cache`, never inside `accel/` or `litert_compile_cache/`) so

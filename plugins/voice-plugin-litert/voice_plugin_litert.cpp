@@ -25,6 +25,7 @@
 #include "litert/c/litert_tensor_buffer_requirements.h"
 
 #include <dlfcn.h>
+#include <link.h>
 #if defined(__ANDROID__)
 #include <malloc.h>
 #endif
@@ -119,18 +120,136 @@ bool try_dlopen_symbol(const char* so_name) {
     return false;
 }
 
-bool check_mtk_npu_ready(const std::string& runtime_dir) {
+const void* lookup_sym_fbase(const void* sym) noexcept {
+    Dl_info sym_info{};
+    if (sym == nullptr || ::dladdr(sym, &sym_info) == 0) {
+        return nullptr;
+    }
+    return sym_info.dli_fbase;
+}
+
+// Determine the exact `dladdr().dli_fbase` of an open `dlopen` handle via a two-phase
+// `dl_iterate_phdr` snapshot followed by `dlopen(..., RTLD_NOLOAD) == target_handle`
+// (never calls `dlopen`/`dlclose`/`dladdr` inside the `dl_iterate_phdr` callback, avoiding
+// Bionic linker mutex deadlocks; Pass 1 matches exact `dlpi_name`, Pass 2 falls back to
+// unique basenames for Android `sphal` linker namespaces; fails closed on OOM or ambiguity).
+const void* resolve_open_dso_fbase(void* target_handle) noexcept {
+    if (target_handle == nullptr) {
+        return nullptr;
+    }
+    try {
+        struct LoadedDso {
+            std::string name;
+            const void* seg_addr = nullptr;
+        };
+        std::vector<LoadedDso> loaded;
+        const int rc = ::dl_iterate_phdr(
+            [](struct dl_phdr_info* info, size_t /*size*/, void* data) -> int {
+                auto* out = static_cast<std::vector<LoadedDso>*>(data);
+                if (info == nullptr || info->dlpi_name == nullptr || info->dlpi_name[0] == '\0' ||
+                    info->dlpi_phdr == nullptr) {
+                    return 0;
+                }
+                uintptr_t min_vaddr = 0u;
+                bool has_load = false;
+                for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
+                    if (info->dlpi_phdr[i].p_type == PT_LOAD && info->dlpi_phdr[i].p_memsz > 0) {
+                        const uintptr_t vaddr = static_cast<uintptr_t>(info->dlpi_phdr[i].p_vaddr);
+                        if (!has_load || vaddr < min_vaddr) {
+                            min_vaddr = vaddr;
+                            has_load = true;
+                        }
+                    }
+                }
+                if (!has_load) {
+                    return 0;
+                }
+                const void* seg_addr = reinterpret_cast<const void*>(
+                    static_cast<uintptr_t>(info->dlpi_addr) + min_vaddr);
+                try {
+                    out->push_back(LoadedDso{std::string(info->dlpi_name), seg_addr});
+                } catch (...) {
+                    return 1;
+                }
+                return 0;
+            },
+            &loaded);
+        if (rc != 0) {
+            return nullptr;
+        }
+        auto matches_target = [target_handle](const char* name) noexcept -> bool {
+            void* probe = ::dlopen(name, RTLD_LAZY | RTLD_NOLOAD);
+            if (probe == nullptr) {
+                return false;
+            }
+            const bool match = (probe == target_handle);
+            (void)::dlclose(probe);
+            return match;
+        };
+        // Pass 1: exact `dlpi_name` lookup (unambiguous across directories).
+        for (const auto& entry : loaded) {
+            if (matches_target(entry.name.c_str())) {
+                return lookup_sym_fbase(entry.seg_addr);
+            }
+        }
+        // Pass 2: unique basename fallback for Android `sphal` linker namespaces where
+        // full `/vendor/lib64/...` paths are rejected by `classloader-namespace` allowlists.
+        auto dso_basename = [](const std::string& path) noexcept -> const char* {
+            const size_t slash = path.find_last_of('/');
+            return (slash == std::string::npos) ? path.c_str() : (path.c_str() + slash + 1u);
+        };
+        for (size_t i = 0; i < loaded.size(); ++i) {
+            const char* base = dso_basename(loaded[i].name);
+            if (base[0] == '\0' || base == loaded[i].name.c_str()) {
+                continue;
+            }
+            bool unique = true;
+            for (size_t j = 0; j < loaded.size(); ++j) {
+                if (i != j && std::strcmp(base, dso_basename(loaded[j].name)) == 0) {
+                    unique = false;
+                    break;
+                }
+            }
+            if (unique && matches_target(base)) {
+                return lookup_sym_fbase(loaded[i].seg_addr);
+            }
+        }
+    } catch (...) {
+        return nullptr;
+    }
+    return nullptr;
+}
+
+voice_litert::MtkNeuronCaps probe_mtk_npu_caps(
+    const std::string& runtime_dir,
+    bool               probe_l1_symbols
+) {
     const std::string dispatch_path =
         voice_qnn::join_path_simple(runtime_dir, voice_litert::kMtkDispatchLib);
     if (!voice_qnn::file_readable_regular(dispatch_path)) {
-        return false;
+        return voice_litert::MtkNeuronCaps{};
     }
-    for (const char* adapter : voice_litert::kMtkNeuronAdapterCandidates) {
-        if (try_dlopen_symbol(adapter)) {
-            return true;
-        }
-    }
-    return false;
+    int flags = RTLD_LAZY | RTLD_LOCAL;
+#ifdef RTLD_NODELETE
+    flags |= RTLD_NODELETE;
+#endif
+    return voice_litert::probe_mtk_neuron_adapter_caps(
+        probe_l1_symbols,
+        [flags](const char* adapter) noexcept -> void* {
+            return ::dlopen(adapter, flags);
+        },
+        [](void* h) noexcept -> const void* {
+            return resolve_open_dso_fbase(h);
+        },
+        [](void* h, const char* sym) noexcept -> void* {
+            return ::dlsym(h, sym);
+        },
+        [](const void* sym) noexcept -> const void* {
+            return lookup_sym_fbase(sym);
+        },
+        [](void* h) noexcept {
+            (void)::dlclose(h);
+        });
 }
 
 bool check_google_tensor_npu_ready(const std::string& runtime_dir) {
@@ -147,8 +266,19 @@ bool check_google_tensor_npu_ready(const std::string& runtime_dir) {
     return false;
 }
 
-voice_litert::NpuVendor detect_active_npu_vendor(const std::string& runtime_dir) {
-    if (check_mtk_npu_ready(runtime_dir)) {
+voice_litert::NpuVendor detect_active_npu_vendor(
+    const std::string&          runtime_dir,
+    voice_litert::MtkNeuronCaps* out_mtk_caps = nullptr
+) {
+    if (out_mtk_caps != nullptr) {
+        *out_mtk_caps = voice_litert::MtkNeuronCaps{};
+    }
+    const voice_litert::MtkNeuronCaps mtk_caps =
+        probe_mtk_npu_caps(runtime_dir, out_mtk_caps != nullptr);
+    if (mtk_caps.ready) {
+        if (out_mtk_caps != nullptr) {
+            *out_mtk_caps = mtk_caps;
+        }
         return voice_litert::NpuVendor::MediaTek;
     }
     if (check_google_tensor_npu_ready(runtime_dir)) {
@@ -268,11 +398,7 @@ TensorBufferRegApi resolve_tensor_buffer_reg_api() noexcept {
             return ::dlsym(dso, name);
         },
         [](const void* sym) noexcept -> const void* {
-            Dl_info sym_info{};
-            if (sym == nullptr || ::dladdr(sym, &sym_info) == 0) {
-                return nullptr;
-            }
-            return sym_info.dli_fbase;
+            return lookup_sym_fbase(sym);
         },
         [](void* dso) noexcept {
             (void)::dlclose(dso);
@@ -482,9 +608,9 @@ struct CompileContext {
     std::string cache_dir;
     std::string cache_key_tag;
     std::string subgraph_id;
+    const char* mediatek_compile_toml = nullptr;
     voice_litert::VerifiedCompileCacheDir verified_cache;
     voice_litert::TargetKind kind = voice_litert::TargetKind::Unsupported;
-    voice_litert::NpuVendor active_vendor = voice_litert::NpuVendor::None;
 };
 
 struct SignatureReflection {
@@ -636,17 +762,15 @@ int32_t create_env_model_and_compile(
             litert_err("LiteRtSetOptionsHardwareAccelerators", st));
     }
 
-    const char* mtk_toml = voice_litert::mediatek_compile_options_toml(
-        ctx.kind, ctx.active_vendor == voice_litert::NpuVendor::MediaTek);
-    if (mtk_toml != nullptr) {
-        const size_t len = std::strlen(mtk_toml) + 1u;
+    if (ctx.mediatek_compile_toml != nullptr) {
+        const size_t len = std::strlen(ctx.mediatek_compile_toml) + 1u;
         void* payload = std::malloc(len);
         if (payload == nullptr) {
             return h->fail(
                 VOICE_ACCEL_ERR_RUNTIME,
                 "open_v3: failed to allocate MediaTek opaque options payload");
         }
-        std::memcpy(payload, mtk_toml, len);
+        std::memcpy(payload, ctx.mediatek_compile_toml, len);
         LiteRtOpaqueOptions opaque = nullptr;
         st = LiteRtCreateOpaqueOptions(
             voice_litert::kMediatekOpaqueOptionsId, payload, &free_opaque_payload, &opaque);
@@ -907,10 +1031,11 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         //    `<app_cache_dir>/litert_vendor_dispatch/<ver>_<vendor>_<rdir_hash16>` via exact
         //    symlinks so LiteRT 2.5.0 cannot lock onto the wrong vendor singleton.
         voice_litert::NpuVendor active_vendor = voice_litert::NpuVendor::None;
+        voice_litert::MtkNeuronCaps mtk_caps{};
         std::string dispatch_dir = rdir;
         std::string compiler_dir = rdir;
         if (kind == voice_litert::TargetKind::Npu) {
-            active_vendor = detect_active_npu_vendor(rdir);
+            active_vendor = detect_active_npu_vendor(rdir, &mtk_caps);
             if (active_vendor == voice_litert::NpuVendor::None) {
                 return h->fail(
                     VOICE_ACCEL_ERR_UNSUP,
@@ -950,15 +1075,21 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
             }
         }
 
+        const char* mtk_compile_toml = voice_litert::mediatek_compile_options_toml(
+            kind,
+            active_vendor == voice_litert::NpuVendor::MediaTek,
+            mtk_caps.has_l1_cache_api);
+
         CompileContext compile_ctx;
         compile_ctx.dispatch_dir = std::move(dispatch_dir);
         compile_ctx.compiler_dir = std::move(compiler_dir);
         compile_ctx.runtime_dir = rdir;
         compile_ctx.cache_dir = cdir;
-        compile_ctx.cache_key_tag = cache_key_tag;
+        compile_ctx.cache_key_tag =
+            voice_litert::make_compile_cache_key_tag(cache_key_tag, mtk_compile_toml);
         compile_ctx.subgraph_id = sg;
+        compile_ctx.mediatek_compile_toml = mtk_compile_toml;
         compile_ctx.kind = kind;
-        compile_ctx.active_vendor = active_vendor;
         (void)voice_litert::ensure_litert_compile_cache_dir(
             compile_ctx.cache_dir,
             compile_ctx.cache_key_tag,
