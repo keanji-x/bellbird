@@ -3,7 +3,7 @@
 use super::{decode::DecodeScratch, Hidden};
 use std::collections::HashMap;
 use voice_contract::{CancelToken, TtsError};
-use voice_hal::{ops, row_q8::RowQ8};
+use voice_hal::{ops, row_q8::RowQ8, QuantDType};
 use voice_nn::{gqa_attend_single, ComputeBackend, EmbeddingTable, KvCache, PoolCpuBackend, RopeTable};
 use voice_runtime::package::WeightPackage;
 use voice_tokenizer::ByteLevelBpeTokenizer;
@@ -45,13 +45,20 @@ fn default_rng_seed() -> u64 {
     DEFAULT_RNG_SEED
 }
 
+fn deserialize_non_null_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <String as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Prompt {
     prefix: Vec<usize>,
     suffix: Vec<usize>,
     speaker_pad: usize,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_string")]
     speaker_embed: Option<String>,
 }
 
@@ -129,6 +136,12 @@ fn resolve_prompt(
             let (entry, _) = pkg
                 .tensor_bytes(name)
                 .ok_or_else(|| TtsError::InvalidModel(format!("missing tensor: {name}")))?;
+            if entry.dtype != QuantDType::F32 {
+                return Err(TtsError::InvalidModel(format!(
+                    "Ming speaker_embed {name} must have dtype F32, got {:?}",
+                    entry.dtype
+                )));
+            }
             if entry.ndim != 1 || entry.shape[0] != WIDTH as u64 {
                 return Err(TtsError::InvalidModel(format!(
                     "Ming speaker_embed {name} must have shape [{WIDTH}], got ndim={} shape={:?}",
@@ -1025,6 +1038,15 @@ pub(super) mod tests {
             }),
             serde_json::json!({
                 "prompts": { "a": { "prefix": [1], "suffix": [2], "speaker_pad": 0, "extra": 1 } }
+            }),
+            serde_json::json!({
+                "prefix": [1, 2],
+                "suffix": [3],
+                "speaker_pad": 0,
+                "speaker_embed": null
+            }),
+            serde_json::json!({
+                "prompts": { "a": { "prefix": [1], "suffix": [2], "speaker_pad": 0, "speaker_embed": null } }
             }),
         ] {
             assert!(

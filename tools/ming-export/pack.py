@@ -4,11 +4,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from qtts_packer.format import (
+
+_TOOLS_DIR = str(Path(__file__).resolve().parents[1])
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from bellbird_tools.fs_safe import make_no_dup_object_pairs_hook  # noqa: E402
+from qtts_packer.format import (  # noqa: E402
     QuantDType,
     TensorBlob,
     TensorModule,
@@ -45,15 +52,6 @@ def _require_str(value: object, field_name: str, *, allow_empty: bool = False) -
     if not allow_empty and not value.strip():
         raise ValueError(f"{field_name} must be non-empty")
     return value
-
-
-def _no_duplicate_keys_object_pairs_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    out: dict[str, object] = {}
-    for k, v in pairs:
-        if k in out:
-            raise ValueError(f"duplicate JSON key in voice manifest: {k!r}")
-        out[k] = v
-    return out
 
 
 def default_prompt_language(language_tag: str) -> str:
@@ -123,31 +121,41 @@ DEFAULT_VOICES = (VoiceSpec("lingxiaorou", "灵小柔", "灵小柔"),)
 
 
 def load_speaker_embed(path: Path) -> np.ndarray:
-    """Load and validate an 896-d float32 speaker embedding from `.npy` or raw LE `.bin`/`.f32`."""
+    """Load and validate an 896-d float32 speaker embedding from `.npy` or raw LE `.f32`/`.bin`."""
     if not path.is_file():
         raise ValueError(f"speaker_embed file not found: {path}")
-    if path.suffix.lower() == ".npy":
+    suffix = path.suffix.lower()
+    if suffix == ".npy":
         arr = np.load(path, allow_pickle=False)
         if not np.issubdtype(arr.dtype, np.floating):
             raise ValueError(
                 f"speaker_embed {path} must have floating dtype, got {arr.dtype}"
             )
         arr = np.asarray(arr, dtype="<f4")
-    else:
-        raw = path.read_bytes()
+    elif suffix in (".f32", ".bin"):
         expected_bytes = SPEAKER_EMBED_DIM * 4
+        file_size = path.stat().st_size
+        if file_size != expected_bytes:
+            raise ValueError(
+                f"raw speaker_embed {path} must be {expected_bytes} bytes ({SPEAKER_EMBED_DIM} f32), got {file_size}"
+            )
+        raw = path.read_bytes()
         if len(raw) != expected_bytes:
             raise ValueError(
                 f"raw speaker_embed {path} must be {expected_bytes} bytes ({SPEAKER_EMBED_DIM} f32), got {len(raw)}"
             )
         arr = np.frombuffer(raw, dtype="<f4").copy()
+    else:
+        raise ValueError(
+            f"unsupported speaker_embed suffix {path.suffix!r} for {path}; expected .npy, .f32, or .bin"
+        )
     if arr.shape != (SPEAKER_EMBED_DIM,):
         raise ValueError(
             f"speaker_embed {path} must have shape ({SPEAKER_EMBED_DIM},), got {arr.shape}"
         )
     if not np.all(np.isfinite(arr)):
         raise ValueError(f"speaker_embed {path} contains non-finite values")
-    if float(np.linalg.norm(arr)) <= 0.0:
+    if not np.any(arr != 0):
         raise ValueError(f"speaker_embed {path} must be non-zero")
     return arr
 
@@ -168,7 +176,7 @@ def load_voice_manifest(path: Path) -> tuple[tuple[VoiceSpec, ...], int | None]:
     """Load declarative multi-voice config JSON (list of voice dicts or `{seed?, voices: [...]}`)."""
     raw = json.loads(
         path.read_text(encoding="utf-8"),
-        object_pairs_hook=_no_duplicate_keys_object_pairs_hook,
+        object_pairs_hook=make_no_dup_object_pairs_hook(context="voice manifest"),
     )
     seed_override: int | None = None
     if isinstance(raw, dict):
@@ -208,9 +216,9 @@ def load_voice_manifest(path: Path) -> tuple[tuple[VoiceSpec, ...], int | None]:
             raise ValueError(f"unknown voice manifest keys: {sorted(extra)}")
         if "voice_id" not in entry or "display_name" not in entry:
             raise ValueError("voice manifest entry requires 'voice_id' and 'display_name'")
-        spk_raw = entry.get("speaker_embed")
         spk_path: Path | None = None
-        if spk_raw is not None:
+        if "speaker_embed" in entry:
+            spk_raw = entry["speaker_embed"]
             if not isinstance(spk_raw, str) or not spk_raw.strip():
                 raise ValueError("speaker_embed must be a non-empty path string")
             p = Path(spk_raw)

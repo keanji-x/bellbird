@@ -118,6 +118,29 @@ def test_build_basic_prompt_and_voice_manifest(tmp_path: Path):
     with pytest.raises(ValueError, match="floating dtype"):
         pack_mod.load_speaker_embed(bad_int)
 
+    # Reject wrong raw byte size and unsupported file suffixes before reading.
+    bad_raw_short = tmp_path / "short.bin"
+    bad_raw_short.write_bytes(b"\x00" * 16)
+    with pytest.raises(ValueError, match="must be 3584 bytes"):
+        pack_mod.load_speaker_embed(bad_raw_short)
+
+    bad_raw_long = tmp_path / "long.f32"
+    bad_raw_long.write_bytes(b"\x00" * 4000)
+    with pytest.raises(ValueError, match="must be 3584 bytes"):
+        pack_mod.load_speaker_embed(bad_raw_long)
+
+    bad_suffix = tmp_path / "embed.txt"
+    bad_suffix.write_bytes(vec_cn.astype("<f4").tobytes())
+    with pytest.raises(ValueError, match="unsupported speaker_embed suffix"):
+        pack_mod.load_speaker_embed(bad_suffix)
+
+    # Subnormal / tiny non-zero f32 must still be accepted (aligned with Rust != 0.0).
+    tiny_vec = np.zeros(pack_mod.SPEAKER_EMBED_DIM, dtype="<f4")
+    tiny_vec[0] = np.float32(1e-30)
+    tiny_path = tmp_path / "tiny.bin"
+    tiny_path.write_bytes(tiny_vec.tobytes())
+    np.testing.assert_array_equal(pack_mod.load_speaker_embed(tiny_path), tiny_vec)
+
     # Fail-fast against OOD IP + BASIC combinations.
     with pytest.raises(ValueError, match="OOD"):
         pack_mod.VoiceSpec(
@@ -215,7 +238,11 @@ def test_build_basic_prompt_and_voice_manifest(tmp_path: Path):
         ),
         (
             '{"voices": [{"voice_id": "v1", "display_name": "V1", "display_name": "V2"}]}',
-            "duplicate JSON key",
+            "Duplicate JSON key in voice manifest",
+        ),
+        (
+            json.dumps({"voices": [{"voice_id": "v1", "display_name": "V1", "speaker_embed": None}]}),
+            "speaker_embed must be a non-empty path string",
         ),
     ]:
         p = tmp_path / "bad_case.json"
