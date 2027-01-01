@@ -5,6 +5,7 @@
 
 #include "../common/cache_identity.h"
 #include "voice_accel_plugin.h"
+#include "voice_f32_finite.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -202,12 +203,457 @@ inline bool is_safe_subgraph_id(const std::string& id) {
     return true;
 }
 
-inline bool all_finite_f32(const float* data, size_t count) {
-    if (count > 0 && data == nullptr) return false;
-    for (size_t i = 0; i < count; ++i) {
-        if (!std::isfinite(data[i])) return false;
+using voice_f32::all_finite_f32_bytes;
+using voice_f32::copy_and_check_finite_f32;
+
+// Auto-adaptive sparse differential input sync for large, persistent, unstrided input
+// buffers (e.g. autoregressive KV caches where >99% of bytes are unchanged across steps).
+// Restricted to HostMemory and AHWB (whose LiteRT 2.5.0 `AhwbBuffer::Lock(Write)` caches
+// the persistent mapping and preserves unmodified bytes across runs).
+inline constexpr size_t kSparseInputMinBytes = 64u * 1024u;
+inline constexpr uint8_t kSparseInputHighChurnLimit = 2u;
+
+inline bool is_sparse_input_buffer_eligible(
+    size_t   total_bytes,
+    size_t   packed_bytes,
+    size_t   hw_bytes,
+    int      num_strides,
+    uint32_t buf_type,
+    uint32_t host_mem_type,
+    uint32_t ahwb_type
+) noexcept {
+    if (total_bytes < kSparseInputMinBytes) return false;
+    if (num_strides != 0) return false;
+    if (packed_bytes < total_bytes || hw_bytes != packed_bytes) return false;
+    return buf_type == host_mem_type || buf_type == ahwb_type;
+}
+
+struct SparseInputState {
+    bool eligible = false;
+    bool disabled = false;
+    bool valid = false;
+    uint8_t high_churn_streak = 0u;
+    // Raw IEEE-754 float32 bit patterns of the last successfully committed input buffer.
+    // Invariant: whenever `valid == true`, every element in `shadow` is finite and
+    // bit-identical to the underlying device input tensor buffer.
+    std::vector<uint32_t> shadow;
+
+    void invalidate() noexcept {
+        valid = false;
+    }
+
+    void disable() noexcept {
+        valid = false;
+        disabled = true;
+        high_churn_streak = 0u;
+        std::vector<uint32_t>().swap(shadow);
+    }
+};
+
+enum class InputSyncOutcome {
+    Ok,
+    NonFinite,
+    InvalidArg,
+    LockError,
+    UnlockError,
+};
+
+// Synchronize one float32 input tensor into a lockable device buffer:
+//   - Direct single-pass NEON copy+check for small, strided, partial-batch, or high-churn slots.
+//   - Sparse NEON XOR-diff against `state.shadow` for persistent large unstrided slots:
+//       * skips Lock/Unlock completely when 0 bytes changed;
+//       * validates and writes only differing 64-byte blocks (minimizing dirty DMA-BUF cache lines);
+//       * permanently frees `shadow` after `kSparseInputHighChurnLimit` consecutive >50% churn steps;
+//       * invalidates `state` on any non-finite input or lock/unlock failure so the next call reseeds.
+template <typename LockFn, typename UnlockFn>
+inline InputSyncOutcome sync_input_buffer(
+    SparseInputState& state,
+    const float*      src,
+    size_t            copy_elems,
+    size_t            total_elems,
+    LockFn&&          lock_fn,
+    UnlockFn&&        unlock_fn
+) {
+    if (copy_elems > total_elems || (copy_elems > 0u && src == nullptr)) {
+        state.invalidate();
+        return InputSyncOutcome::InvalidArg;
+    }
+
+    const bool use_sparse =
+        state.eligible && !state.disabled && copy_elems == total_elems && total_elems > 0u;
+
+    // Path A: direct 1-pass fused copy + check (small, strided, partial-batch, disabled, or cold seed).
+    if (!use_sparse || !state.valid || state.shadow.size() != total_elems) {
+        state.invalidate();
+        void* mapped = nullptr;
+        if (!lock_fn(&mapped) || mapped == nullptr) {
+            return InputSyncOutcome::LockError;
+        }
+        const bool finite = copy_and_check_finite_f32(mapped, src, copy_elems);
+        if (finite && copy_elems < total_elems) {
+            const size_t copy_bytes = copy_elems * sizeof(float);
+            const size_t total_bytes = total_elems * sizeof(float);
+            std::memset(static_cast<uint8_t*>(mapped) + copy_bytes, 0, total_bytes - copy_bytes);
+        }
+        const bool unlocked = unlock_fn();
+        if (!unlocked) {
+            return InputSyncOutcome::UnlockError;
+        }
+        if (!finite) {
+            return InputSyncOutcome::NonFinite;
+        }
+        if (use_sparse) {
+            state.shadow.resize(total_elems);
+            std::memcpy(state.shadow.data(), src, total_elems * sizeof(uint32_t));
+            state.valid = true;
+            state.high_churn_streak = 0u;
+        }
+        return InputSyncOutcome::Ok;
+    }
+
+    // Path B: hot sparse differential update (state.valid == true && shadow.size() == total_elems).
+    const auto* src_u8 = reinterpret_cast<const uint8_t*>(src);
+    uint32_t* shadow = state.shadow.data();
+    void* mapped = nullptr;
+    uint8_t* mapped_u8 = nullptr;
+    bool locked = false;
+    size_t changed_chunks = 0u;
+
+    auto ensure_locked = [&]() -> bool {
+        if (locked) return true;
+        if (!lock_fn(&mapped) || mapped == nullptr) {
+            return false;
+        }
+        mapped_u8 = static_cast<uint8_t*>(mapped);
+        locked = true;
+        return true;
+    };
+
+    auto abort_with = [&](InputSyncOutcome reason) -> InputSyncOutcome {
+        state.invalidate();
+        if (locked && !unlock_fn()) {
+            return InputSyncOutcome::UnlockError;
+        }
+        return reason;
+    };
+
+    size_t i = 0u;
+    for (; i + 16u <= total_elems; i += 16u) {
+        const size_t off = i * sizeof(uint32_t);
+        const auto res = voice_f32::sync_sparse_block16_f32(
+            src_u8 + off,
+            shadow + i,
+            [&](uint8_t** out_mapped_blk) noexcept -> bool {
+                if (!ensure_locked()) return false;
+                *out_mapped_blk = mapped_u8 + off;
+                return true;
+            });
+        if (res == voice_f32::SparseBlock16Result::Unchanged) {
+            continue;
+        }
+        if (res == voice_f32::SparseBlock16Result::NonFinite) {
+            return abort_with(InputSyncOutcome::NonFinite);
+        }
+        if (res == voice_f32::SparseBlock16Result::LockFailed) {
+            return abort_with(InputSyncOutcome::LockError);
+        }
+        ++changed_chunks;
+    }
+    bool tail_changed = false;
+    for (; i < total_elems; ++i) {
+        uint32_t sbits = 0u;
+        const size_t off = i * sizeof(uint32_t);
+        std::memcpy(&sbits, src_u8 + off, sizeof(sbits));
+        if (sbits == shadow[i]) {
+            continue;
+        }
+        if (!voice_f32::is_f32_bits_finite(sbits)) {
+            return abort_with(InputSyncOutcome::NonFinite);
+        }
+        if (!ensure_locked()) {
+            return abort_with(InputSyncOutcome::LockError);
+        }
+        std::memcpy(mapped_u8 + off, &sbits, sizeof(sbits));
+        shadow[i] = sbits;
+        tail_changed = true;
+    }
+    if (tail_changed) {
+        ++changed_chunks;
+    }
+
+    if (locked && !unlock_fn()) {
+        state.invalidate();
+        return InputSyncOutcome::UnlockError;
+    }
+
+    const size_t total_chunks = ((total_elems - 1u) / 16u) + 1u;
+    if (changed_chunks > total_chunks / 2u) {
+        if (++state.high_churn_streak >= kSparseInputHighChurnLimit) {
+            state.disable();
+        }
+    } else {
+        state.high_churn_streak = 0u;
+    }
+    return InputSyncOutcome::Ok;
+}
+
+// Same-DSO paired optional symbol validation helper: resolves BOTH optional symbols from
+// the exact DSO backing a strongly bound anchor symbol (`anchor_fname` + `anchor_fbase`),
+// verifies that each resolved symbol's `dli_fbase` equals `anchor_fbase`, and fails closed
+// (never falls back to `RTLD_DEFAULT`) on any missing symbol or DSO base mismatch.
+struct PairedOptionalSymbols {
+    void* register_sym = nullptr;
+    void* unregister_sym = nullptr;
+    bool available() const noexcept {
+        return register_sym != nullptr && unregister_sym != nullptr;
+    }
+};
+
+template <typename OpenDsoFn, typename LookupSymFn, typename SymFbaseFn, typename CloseDsoFn>
+inline PairedOptionalSymbols resolve_paired_symbols_same_dso(
+    const char*   anchor_fname,
+    const void*   anchor_fbase,
+    const char*   register_sym_name,
+    const char*   unregister_sym_name,
+    OpenDsoFn&&   open_dso_fn,
+    LookupSymFn&& lookup_sym_fn,
+    SymFbaseFn&&  sym_fbase_fn,
+    CloseDsoFn&&  close_dso_fn
+) noexcept {
+    if (anchor_fname == nullptr || anchor_fname[0] == '\0' || anchor_fbase == nullptr ||
+        register_sym_name == nullptr || unregister_sym_name == nullptr) {
+        return PairedOptionalSymbols{};
+    }
+    void* dso = open_dso_fn(anchor_fname);
+    if (dso == nullptr) {
+        return PairedOptionalSymbols{};
+    }
+    void* reg_sym = lookup_sym_fn(dso, register_sym_name);
+    void* unreg_sym = lookup_sym_fn(dso, unregister_sym_name);
+    close_dso_fn(dso);
+    if (reg_sym == nullptr || unreg_sym == nullptr) {
+        return PairedOptionalSymbols{};
+    }
+    if (sym_fbase_fn(reg_sym) != anchor_fbase || sym_fbase_fn(unreg_sym) != anchor_fbase) {
+        return PairedOptionalSymbols{};
+    }
+    return PairedOptionalSymbols{reg_sym, unreg_sym};
+}
+
+// Optional TensorBuffer pre-registration lifecycle helpers:
+//   - Requires BOTH `Register` and `Unregister` symbols to be resolved; missing either
+//     symbol gracefully skips pre-registration (zero hard link dependency on newer LiteRT
+//     APIs).
+//   - Partial registration failure atomically rolls back all previously registered buffers;
+//     any buffer whose unregister fails is marked `UnregisterFailedDeferDestroy`.
+//   - Teardown unregisters `Registered` buffers, destroys non-deferred buffers, destroys
+//     the compiled model, and ONLY THEN destroys `UnregisterFailedDeferDestroy` buffers
+//     (strictly after `DestroyCompiledModel` and before `DestroyModel`/`DestroyEnvironment`,
+//     eliminating UAF when unregister fails).
+enum class BufferRegState : uint8_t {
+    NotRegistered = 0u,
+    Registered = 1u,
+    UnregisterFailedDeferDestroy = 2u,
+};
+
+template <typename BufferHandle, typename RegisterFn, typename UnregisterFn>
+inline bool register_tensor_buffers_paired(
+    bool                             has_paired_api,
+    const std::vector<BufferHandle>& in_buffers,
+    std::vector<BufferRegState>&     in_states,
+    const std::vector<BufferHandle>& out_buffers,
+    std::vector<BufferRegState>&     out_states,
+    RegisterFn&&                     register_fn,
+    UnregisterFn&&                   unregister_fn
+) {
+    in_states.assign(in_buffers.size(), BufferRegState::NotRegistered);
+    out_states.assign(out_buffers.size(), BufferRegState::NotRegistered);
+    if (!has_paired_api) {
+        return false;
+    }
+
+    auto rollback_registered = [&]() {
+        for (size_t i = in_buffers.size(); i-- > 0u;) {
+            if (in_states[i] == BufferRegState::Registered && in_buffers[i] != nullptr) {
+                in_states[i] = unregister_fn(in_buffers[i])
+                    ? BufferRegState::NotRegistered
+                    : BufferRegState::UnregisterFailedDeferDestroy;
+            }
+        }
+        for (size_t i = out_buffers.size(); i-- > 0u;) {
+            if (out_states[i] == BufferRegState::Registered && out_buffers[i] != nullptr) {
+                out_states[i] = unregister_fn(out_buffers[i])
+                    ? BufferRegState::NotRegistered
+                    : BufferRegState::UnregisterFailedDeferDestroy;
+            }
+        }
+    };
+
+    for (size_t i = 0u; i < in_buffers.size(); ++i) {
+        if (in_buffers[i] == nullptr) continue;
+        if (!register_fn(in_buffers[i])) {
+            rollback_registered();
+            return false;
+        }
+        in_states[i] = BufferRegState::Registered;
+    }
+    for (size_t i = 0u; i < out_buffers.size(); ++i) {
+        if (out_buffers[i] == nullptr) continue;
+        if (!register_fn(out_buffers[i])) {
+            rollback_registered();
+            return false;
+        }
+        out_states[i] = BufferRegState::Registered;
     }
     return true;
+}
+
+template <
+    typename BufferHandle,
+    typename UnregisterFn,
+    typename DestroyBufFn,
+    typename DestroyCompiledFn,
+    typename DestroyModelFn,
+    typename DestroyEnvFn>
+inline void teardown_compiled_and_tensor_buffers(
+    bool                         has_compiled,
+    bool                         has_unregister_api,
+    std::vector<BufferHandle>&   in_buffers,
+    std::vector<BufferRegState>& in_states,
+    std::vector<BufferHandle>&   out_buffers,
+    std::vector<BufferRegState>& out_states,
+    UnregisterFn&&               unregister_fn,
+    DestroyBufFn&&               destroy_buf_fn,
+    DestroyCompiledFn&&          destroy_compiled_fn,
+    DestroyModelFn&&             destroy_model_fn,
+    DestroyEnvFn&&               destroy_env_fn
+) noexcept {
+    auto unregister_vec = [&](std::vector<BufferHandle>& bufs, std::vector<BufferRegState>& states) {
+        for (size_t i = 0u; i < bufs.size(); ++i) {
+            if (bufs[i] == nullptr || i >= states.size()) continue;
+            if (states[i] == BufferRegState::Registered) {
+                if (has_compiled && has_unregister_api && unregister_fn(bufs[i])) {
+                    states[i] = BufferRegState::NotRegistered;
+                } else if (has_compiled) {
+                    states[i] = BufferRegState::UnregisterFailedDeferDestroy;
+                } else {
+                    states[i] = BufferRegState::NotRegistered;
+                }
+            }
+        }
+    };
+    auto destroy_matching = [&](std::vector<BufferHandle>& bufs,
+                                std::vector<BufferRegState>& states,
+                                bool deferred_only) {
+        for (size_t i = 0u; i < bufs.size(); ++i) {
+            if (bufs[i] == nullptr) continue;
+            const bool is_deferred =
+                (i < states.size() && states[i] == BufferRegState::UnregisterFailedDeferDestroy);
+            if (is_deferred == deferred_only) {
+                destroy_buf_fn(bufs[i]);
+                bufs[i] = nullptr;
+            }
+        }
+    };
+
+    unregister_vec(in_buffers, in_states);
+    unregister_vec(out_buffers, out_states);
+    destroy_matching(in_buffers, in_states, /*deferred_only=*/false);
+    destroy_matching(out_buffers, out_states, /*deferred_only=*/false);
+    destroy_compiled_fn();
+    destroy_matching(in_buffers, in_states, /*deferred_only=*/true);
+    destroy_matching(out_buffers, out_states, /*deferred_only=*/true);
+    destroy_model_fn();
+    destroy_env_fn();
+}
+
+enum class OutputCommitOutcome {
+    Ok,
+    SizeInsufficient,
+    LockError,
+    NullMapped,
+    NonFinite,
+    UnlockError,
+};
+
+// Zero-double-copy transactional output commit:
+//   Pass 1 (pre-commit): verify capacity, lock all outputs (Read), and validate finiteness
+//           of EVERY output BEFORE mutating any caller output buffer. Any failure here
+//           (SizeInsufficient, LockError, NullMapped, NonFinite) leaves ALL caller output
+//           buffers untouched and unlocks every buffer locked so far.
+//   Pass 2 (commit + unlock): copy directly from locked buffers into caller output buffers,
+//           then unlock every locked buffer (never leaking locks even if an earlier unlock
+//           fails). A post-commit UnlockError means caller buffers received finite outputs
+//           prior to the unlock failure; the plugin still returns VOICE_ACCEL_ERR_RUNTIME
+//           so the caller discards the failed step.
+template <typename LockFn, typename UnlockFn>
+inline OutputCommitOutcome commit_outputs_transactional(
+    size_t                n_out_slots,
+    const VoiceTensorOut* outputs,
+    const uint32_t*       out_slot_map,
+    const size_t*         out_copy_elems,
+    const size_t*         out_packed_bytes,
+    void**                out_mapped,
+    LockFn&&              lock_fn,
+    UnlockFn&&            unlock_fn,
+    size_t*               out_failed_slot
+) {
+    if (out_failed_slot != nullptr) {
+        *out_failed_slot = 0u;
+    }
+    size_t locked_count = 0u;
+    struct UnlockGuard {
+        std::remove_reference_t<UnlockFn>* fn;
+        size_t* count;
+        ~UnlockGuard() noexcept {
+            for (size_t i = 0u; i < *count; ++i) {
+                (void)(*fn)(i);
+            }
+        }
+    } guard{&unlock_fn, &locked_count};
+
+    for (size_t s = 0u; s < n_out_slots; ++s) {
+        const size_t copy_elems = out_copy_elems[s];
+        if (copy_elems > (std::numeric_limits<size_t>::max() / sizeof(float)) ||
+            out_packed_bytes[s] < copy_elems * sizeof(float)) {
+            if (out_failed_slot != nullptr) *out_failed_slot = s;
+            return OutputCommitOutcome::SizeInsufficient;
+        }
+        void* mapped = nullptr;
+        if (!lock_fn(s, &mapped)) {
+            if (out_failed_slot != nullptr) *out_failed_slot = s;
+            return OutputCommitOutcome::LockError;
+        }
+        locked_count = s + 1u;
+        if (mapped == nullptr) {
+            if (out_failed_slot != nullptr) *out_failed_slot = s;
+            return OutputCommitOutcome::NullMapped;
+        }
+        if (!all_finite_f32_bytes(mapped, copy_elems)) {
+            if (out_failed_slot != nullptr) *out_failed_slot = s;
+            return OutputCommitOutcome::NonFinite;
+        }
+        out_mapped[s] = mapped;
+    }
+
+    for (size_t s = 0u; s < n_out_slots; ++s) {
+        const size_t copy_elems = out_copy_elems[s];
+        if (copy_elems > 0u) {
+            auto& dst = outputs[out_slot_map[s]];
+            std::memcpy(dst.data, out_mapped[s], copy_elems * sizeof(float));
+        }
+    }
+
+    const size_t to_unlock = locked_count;
+    locked_count = 0u;
+    bool had_unlock_err = false;
+    for (size_t s = 0u; s < to_unlock; ++s) {
+        if (!unlock_fn(s) && !had_unlock_err) {
+            had_unlock_err = true;
+            if (out_failed_slot != nullptr) *out_failed_slot = s;
+        }
+    }
+    return had_unlock_err ? OutputCommitOutcome::UnlockError : OutputCommitOutcome::Ok;
 }
 
 struct TensorDesc {

@@ -10,6 +10,7 @@
 
 #include "../common/cache_identity.h"
 #include "voice_accel_plugin.h"
+#include "voice_f32_finite.h"
 
 #include <algorithm>
 #include <cctype>
@@ -818,28 +819,7 @@ inline bool checked_shape_bytes(
 }
 
 inline bool all_f32_finite(const float* data, size_t n) noexcept {
-    if (n > 0u && data == nullptr) return false;
-    // IEEE-754 float32: exponent bits 23..30 all-ones iff NaN or Inf.
-    size_t i = 0u;
-#if defined(__aarch64__) && defined(__ARM_NEON)
-    const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
-    uint32x4_t acc = vdupq_n_u32(0u);
-    for (; i + 16u <= n; i += 16u) {
-        const uint32x4_t v0 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(vld1q_f32(data + i)), exp_mask), exp_mask);
-        const uint32x4_t v1 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(vld1q_f32(data + i + 4u)), exp_mask), exp_mask);
-        const uint32x4_t v2 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(vld1q_f32(data + i + 8u)), exp_mask), exp_mask);
-        const uint32x4_t v3 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(vld1q_f32(data + i + 12u)), exp_mask), exp_mask);
-        acc = vorrq_u32(acc, vorrq_u32(vorrq_u32(v0, v1), vorrq_u32(v2, v3)));
-    }
-    if (vmaxvq_u32(acc) != 0u) return false;
-#endif
-    uint32_t bad = 0u;
-    for (; i < n; ++i) {
-        uint32_t bits = 0u;
-        std::memcpy(&bits, data + i, sizeof(bits));
-        bad |= ((bits & 0x7F800000u) == 0x7F800000u) ? 1u : 0u;
-    }
-    return bad == 0u;
+    return voice_f32::all_finite_f32_bytes(data, n);
 }
 
 // Validate finiteness of ALL KvStateful outputs (x_out + every layer's k_out/v_out)

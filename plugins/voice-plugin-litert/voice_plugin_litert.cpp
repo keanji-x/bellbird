@@ -235,6 +235,57 @@ std::string compute_litert_cache_key_tag(const std::string& lib_litert_path, con
     return ver_tag.empty() ? ("lib_" + fp16) : (ver_tag + "_" + fp16.substr(0, 12u));
 }
 
+using RegisterTensorBufferFn = LiteRtStatus (*)(LiteRtCompiledModel, LiteRtTensorBuffer);
+using UnregisterTensorBufferFn = LiteRtStatus (*)(LiteRtCompiledModel, LiteRtTensorBuffer);
+
+struct TensorBufferRegApi {
+    RegisterTensorBufferFn   register_fn = nullptr;
+    UnregisterTensorBufferFn unregister_fn = nullptr;
+    bool available() const noexcept {
+        return register_fn != nullptr && unregister_fn != nullptr;
+    }
+};
+
+// Resolve paired optional NPU tensor-buffer pre-registration symbols strictly from the
+// exact `libLiteRt.so` DSO backing the strongly bound `LiteRtDestroyCompiledModel` symbol
+// (verified via `dladdr().dli_fbase`, zero `RTLD_DEFAULT` fallback). Missing either symbol
+// or any DSO mismatch gracefully skips pre-registration.
+TensorBufferRegApi resolve_tensor_buffer_reg_api() noexcept {
+    Dl_info anchor_info{};
+    if (::dladdr(reinterpret_cast<const void*>(&LiteRtDestroyCompiledModel), &anchor_info) == 0 ||
+        anchor_info.dli_fname == nullptr || anchor_info.dli_fbase == nullptr) {
+        return TensorBufferRegApi{};
+    }
+    const auto resolved = voice_litert::resolve_paired_symbols_same_dso(
+        anchor_info.dli_fname,
+        anchor_info.dli_fbase,
+        "LiteRtCompiledModelRegisterTensorBuffer",
+        "LiteRtCompiledModelUnregisterTensorBuffer",
+        [](const char* fname) noexcept -> void* {
+            return ::dlopen(fname, RTLD_NOW | RTLD_NOLOAD);
+        },
+        [](void* dso, const char* name) noexcept -> void* {
+            return ::dlsym(dso, name);
+        },
+        [](const void* sym) noexcept -> const void* {
+            Dl_info sym_info{};
+            if (sym == nullptr || ::dladdr(sym, &sym_info) == 0) {
+                return nullptr;
+            }
+            return sym_info.dli_fbase;
+        },
+        [](void* dso) noexcept {
+            (void)::dlclose(dso);
+        });
+    if (!resolved.available()) {
+        return TensorBufferRegApi{};
+    }
+    return TensorBufferRegApi{
+        reinterpret_cast<RegisterTensorBufferFn>(resolved.register_sym),
+        reinterpret_cast<UnregisterTensorBufferFn>(resolved.unregister_sym),
+    };
+}
+
 struct LiteRtHandle {
     std::mutex mutex;
     std::string last_error;
@@ -259,32 +310,53 @@ struct LiteRtHandle {
     std::vector<uint32_t> out_slot_map;
     std::vector<size_t> in_copy_elems;
     std::vector<size_t> out_copy_elems;
-    // Reusable per-output staging buffers for transactional NaN/error checks before
-    // writing to any caller-provided output buffer (sized once in open_v3).
-    std::vector<std::vector<float>> out_staging;
+    std::vector<size_t> in_packed_bytes;
+    std::vector<size_t> out_packed_bytes;
+    std::vector<voice_litert::SparseInputState> in_sparse;
+    std::vector<void*> out_mapped;
+    TensorBufferRegApi reg_api;
+    std::vector<voice_litert::BufferRegState> in_reg_states;
+    std::vector<voice_litert::BufferRegState> out_reg_states;
 
     void destroy_compile_state() noexcept {
-        if (compiled != nullptr) {
-            LiteRtDestroyCompiledModel(compiled);
-            compiled = nullptr;
-        }
-        if (model != nullptr) {
-            LiteRtDestroyModel(model);
-            model = nullptr;
-        }
-        if (env != nullptr) {
-            LiteRtDestroyEnvironment(env);
-            env = nullptr;
-        }
+        // Single teardown path shared by cold-cache reload (empty I/O buffer vectors) and
+        // `~LiteRtHandle()`: unregisters paired pre-registrations, destroys non-deferred
+        // buffers, destroys `compiled`, destroys any failed-unregister buffers strictly
+        // after `LiteRtDestroyCompiledModel`, then destroys `model` and `env`.
+        voice_litert::teardown_compiled_and_tensor_buffers(
+            compiled != nullptr,
+            reg_api.unregister_fn != nullptr,
+            in_buffers,
+            in_reg_states,
+            out_buffers,
+            out_reg_states,
+            [&](LiteRtTensorBuffer b) noexcept {
+                return reg_api.unregister_fn(compiled, b) == kLiteRtStatusOk;
+            },
+            [](LiteRtTensorBuffer b) noexcept {
+                LiteRtDestroyTensorBuffer(b);
+            },
+            [&]() noexcept {
+                if (compiled != nullptr) {
+                    LiteRtDestroyCompiledModel(compiled);
+                    compiled = nullptr;
+                }
+            },
+            [&]() noexcept {
+                if (model != nullptr) {
+                    LiteRtDestroyModel(model);
+                    model = nullptr;
+                }
+            },
+            [&]() noexcept {
+                if (env != nullptr) {
+                    LiteRtDestroyEnvironment(env);
+                    env = nullptr;
+                }
+            });
     }
 
     ~LiteRtHandle() {
-        for (auto b : in_buffers) {
-            if (b != nullptr) LiteRtDestroyTensorBuffer(b);
-        }
-        for (auto b : out_buffers) {
-            if (b != nullptr) LiteRtDestroyTensorBuffer(b);
-        }
         destroy_compile_state();
     }
 
@@ -918,11 +990,14 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         }
 
         // 7. Allocate managed I/O tensor buffers matching compiled model requirements using the
-        //    value-copied ranked tensor types captured prior to compilation.
+        //    value-copied ranked tensor types captured prior to compilation, cache their packed
+        //    byte capacities, determine sparse-input eligibility, and pre-register with the NPU.
         const size_t n_in = sig_refl.in_rtypes.size();
         const size_t n_out = sig_refl.out_rtypes.size();
         LiteRtStatus st = kLiteRtStatusOk;
         h->in_buffers.resize(n_in, nullptr);
+        h->in_packed_bytes.resize(n_in, 0u);
+        h->in_sparse.resize(n_in);
         for (size_t i = 0; i < n_in; ++i) {
             LiteRtTensorBufferRequirements reqs = nullptr;
             st = LiteRtGetCompiledModelInputBufferRequirements(
@@ -933,8 +1008,38 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
                     VOICE_ACCEL_ERR_RUNTIME,
                     err.empty() ? litert_err("LiteRtGetCompiledModelInputBufferRequirements", st) : err);
             }
+            size_t packed_bytes = 0u;
+            st = LiteRtGetTensorBufferPackedSize(h->in_buffers[i], &packed_bytes);
+            const size_t total_elems = h->plan.inputs[i].numel;
+            if (st != kLiteRtStatusOk ||
+                total_elems > (std::numeric_limits<size_t>::max() / sizeof(float)) ||
+                packed_bytes < total_elems * sizeof(float)) {
+                return h->fail(
+                    VOICE_ACCEL_ERR_RUNTIME,
+                    "open_v3: input buffer size insufficient for '" + h->plan.inputs[i].name + "'");
+            }
+            const size_t total_bytes = total_elems * sizeof(float);
+            h->in_packed_bytes[i] = packed_bytes;
+
+            size_t hw_bytes = 0u;
+            LiteRtTensorBufferType buf_type = kLiteRtTensorBufferTypeUnknown;
+            int num_strides = -1;
+            const uint32_t* strides = nullptr;
+            if (LiteRtGetTensorBufferSize(h->in_buffers[i], &hw_bytes) == kLiteRtStatusOk &&
+                LiteRtGetTensorBufferType(h->in_buffers[i], &buf_type) == kLiteRtStatusOk &&
+                LiteRtGetTensorBufferRequirementsStrides(reqs, &num_strides, &strides) == kLiteRtStatusOk) {
+                h->in_sparse[i].eligible = voice_litert::is_sparse_input_buffer_eligible(
+                    total_bytes,
+                    packed_bytes,
+                    hw_bytes,
+                    num_strides,
+                    static_cast<uint32_t>(buf_type),
+                    static_cast<uint32_t>(kLiteRtTensorBufferTypeHostMemory),
+                    static_cast<uint32_t>(kLiteRtTensorBufferTypeAhwb));
+            }
         }
         h->out_buffers.resize(n_out, nullptr);
+        h->out_packed_bytes.resize(n_out, 0u);
         for (size_t i = 0; i < n_out; ++i) {
             LiteRtTensorBufferRequirements reqs = nullptr;
             st = LiteRtGetCompiledModelOutputBufferRequirements(
@@ -945,16 +1050,38 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
                     VOICE_ACCEL_ERR_RUNTIME,
                     err.empty() ? litert_err("LiteRtGetCompiledModelOutputBufferRequirements", st) : err);
             }
+            size_t packed_bytes = 0u;
+            st = LiteRtGetTensorBufferPackedSize(h->out_buffers[i], &packed_bytes);
+            const size_t total_elems = h->plan.outputs[i].numel;
+            if (st != kLiteRtStatusOk ||
+                total_elems > (std::numeric_limits<size_t>::max() / sizeof(float)) ||
+                packed_bytes < total_elems * sizeof(float)) {
+                return h->fail(
+                    VOICE_ACCEL_ERR_RUNTIME,
+                    "open_v3: output buffer size insufficient for '" + h->plan.outputs[i].name + "'");
+            }
+            h->out_packed_bytes[i] = packed_bytes;
         }
+
+        h->reg_api = resolve_tensor_buffer_reg_api();
+        (void)voice_litert::register_tensor_buffers_paired(
+            h->reg_api.available(),
+            h->in_buffers,
+            h->in_reg_states,
+            h->out_buffers,
+            h->out_reg_states,
+            [&](LiteRtTensorBuffer b) noexcept {
+                return h->reg_api.register_fn(h->compiled, b) == kLiteRtStatusOk;
+            },
+            [&](LiteRtTensorBuffer b) noexcept {
+                return h->reg_api.unregister_fn(h->compiled, b) == kLiteRtStatusOk;
+            });
 
         h->in_slot_map.resize(n_in, 0u);
         h->out_slot_map.resize(n_out, 0u);
         h->in_copy_elems.resize(n_in, 0u);
         h->out_copy_elems.resize(n_out, 0u);
-        h->out_staging.resize(n_out);
-        for (size_t s = 0; s < h->plan.outputs.size(); ++s) {
-            h->out_staging[s].resize(h->plan.outputs[s].numel, 0.0f);
-        }
+        h->out_mapped.resize(n_out, nullptr);
         h->delegate_name = voice_litert::delegate_name_for_target(kind);
 
         // Compilation, non-CPU acceleration checks, and I/O requirement reflection are complete.
@@ -1003,41 +1130,68 @@ VOICE_EXPORT int32_t voice_accel_run_v3(
             return h->fail(VOICE_ACCEL_ERR_INVALID, "run_v3: " + err);
         }
 
-        // Validate input finiteness and copy into LiteRT input tensor buffers.
+        // Validate input finiteness and synchronize into LiteRT input tensor buffers
+        // (1-pass fused NEON copy+check, with auto-adaptive sparse XOR diff for large
+        // persistent unstrided tensors such as autoregressive KV caches).
         for (size_t s = 0; s < h->plan.inputs.size(); ++s) {
             const auto& src = inputs[h->in_slot_map[s]];
             const size_t copy_elems = h->in_copy_elems[s];
             const size_t total_elems = h->plan.inputs[s].numel;
-            if (!voice_litert::all_finite_f32(src.data, copy_elems)) {
-                return h->fail(VOICE_ACCEL_ERR_INVALID,
-                               "run_v3: non-finite (NaN/Inf) value in input '" +
-                                   h->plan.inputs[s].name + "'");
-            }
-            size_t packed_bytes = 0u;
-            LiteRtStatus st = LiteRtGetTensorBufferPackedSize(h->in_buffers[s], &packed_bytes);
             const size_t total_bytes = total_elems * sizeof(float);
-            const size_t copy_bytes = copy_elems * sizeof(float);
-            if (st != kLiteRtStatusOk || packed_bytes < total_bytes) {
+            if (h->in_packed_bytes[s] < total_bytes) {
                 return h->fail(VOICE_ACCEL_ERR_RUNTIME,
                                "run_v3: input buffer size insufficient for '" +
                                    h->plan.inputs[s].name + "'");
             }
-            void* mapped = nullptr;
-            st = LiteRtLockTensorBuffer(h->in_buffers[s], &mapped, kLiteRtTensorBufferLockModeWrite);
-            if (st != kLiteRtStatusOk) {
-                return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtLockTensorBuffer(in)", st));
-            }
-            if (mapped == nullptr) {
-                (void)LiteRtUnlockTensorBuffer(h->in_buffers[s]);
-                return h->fail(VOICE_ACCEL_ERR_RUNTIME, "LiteRtLockTensorBuffer(in) returned null pointer");
-            }
-            std::memcpy(mapped, src.data, copy_bytes);
-            if (copy_bytes < total_bytes) {
-                std::memset(static_cast<uint8_t*>(mapped) + copy_bytes, 0, total_bytes - copy_bytes);
-            }
-            st = LiteRtUnlockTensorBuffer(h->in_buffers[s]);
-            if (st != kLiteRtStatusOk) {
-                return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtUnlockTensorBuffer(in)", st));
+
+            LiteRtStatus lock_st = kLiteRtStatusOk;
+            LiteRtStatus unlock_st = kLiteRtStatusOk;
+            bool null_mapped = false;
+            const auto outcome = voice_litert::sync_input_buffer(
+                h->in_sparse[s],
+                src.data,
+                copy_elems,
+                total_elems,
+                [&](void** out_mapped) -> bool {
+                    lock_st = LiteRtLockTensorBuffer(
+                        h->in_buffers[s], out_mapped, kLiteRtTensorBufferLockModeWrite);
+                    if (lock_st != kLiteRtStatusOk) {
+                        return false;
+                    }
+                    if (*out_mapped == nullptr) {
+                        null_mapped = true;
+                        (void)LiteRtUnlockTensorBuffer(h->in_buffers[s]);
+                        return false;
+                    }
+                    return true;
+                },
+                [&]() -> bool {
+                    unlock_st = LiteRtUnlockTensorBuffer(h->in_buffers[s]);
+                    return unlock_st == kLiteRtStatusOk;
+                });
+
+            if (outcome != voice_litert::InputSyncOutcome::Ok) {
+                switch (outcome) {
+                    case voice_litert::InputSyncOutcome::NonFinite:
+                        return h->fail(VOICE_ACCEL_ERR_INVALID,
+                                       "run_v3: non-finite (NaN/Inf) value in input '" +
+                                           h->plan.inputs[s].name + "'");
+                    case voice_litert::InputSyncOutcome::InvalidArg:
+                        return h->fail(VOICE_ACCEL_ERR_INVALID,
+                                       "run_v3: invalid input buffer descriptor for '" +
+                                           h->plan.inputs[s].name + "'");
+                    case voice_litert::InputSyncOutcome::LockError:
+                        return h->fail(
+                            VOICE_ACCEL_ERR_RUNTIME,
+                            null_mapped
+                                ? std::string("LiteRtLockTensorBuffer(in) returned null pointer")
+                                : litert_err("LiteRtLockTensorBuffer(in)", lock_st));
+                    case voice_litert::InputSyncOutcome::UnlockError:
+                        return h->fail(VOICE_ACCEL_ERR_RUNTIME,
+                                       litert_err("LiteRtUnlockTensorBuffer(in)", unlock_st));
+                    case voice_litert::InputSyncOutcome::Ok:
+                        break;
+                }
             }
         }
 
@@ -1049,50 +1203,60 @@ VOICE_EXPORT int32_t voice_accel_run_v3(
             h->out_buffers.size(), h->out_buffers.data());
         const auto run_t1 = prof ? PerfClock::now() : PerfClock::time_point{};
         if (st != kLiteRtStatusOk) {
+            for (auto& sp : h->in_sparse) {
+                sp.invalidate();
+            }
             return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtRunCompiledModel", st));
         }
 
-        // Pass 1: stage ALL outputs into pre-allocated handle buffers and verify size,
-        // lock/unlock status, and finiteness BEFORE mutating any caller output buffer.
-        for (size_t s = 0; s < h->plan.outputs.size(); ++s) {
-            const size_t copy_elems = h->out_copy_elems[s];
-            const size_t copy_bytes = copy_elems * sizeof(float);
-            size_t packed_bytes = 0u;
-            st = LiteRtGetTensorBufferPackedSize(h->out_buffers[s], &packed_bytes);
-            if (st != kLiteRtStatusOk || packed_bytes < copy_bytes) {
-                return h->fail(VOICE_ACCEL_ERR_RUNTIME,
-                               "run_v3: output buffer size insufficient for '" +
-                                   h->plan.outputs[s].name + "'");
-            }
-            void* mapped = nullptr;
-            st = LiteRtLockTensorBuffer(h->out_buffers[s], &mapped, kLiteRtTensorBufferLockModeRead);
-            if (st != kLiteRtStatusOk) {
-                return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtLockTensorBuffer(out)", st));
-            }
-            if (mapped == nullptr) {
-                (void)LiteRtUnlockTensorBuffer(h->out_buffers[s]);
-                return h->fail(VOICE_ACCEL_ERR_RUNTIME, "LiteRtLockTensorBuffer(out) returned null pointer");
-            }
-            if (copy_elems > 0u) {
-                std::memcpy(h->out_staging[s].data(), mapped, copy_bytes);
-            }
-            st = LiteRtUnlockTensorBuffer(h->out_buffers[s]);
-            if (st != kLiteRtStatusOk) {
-                return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtUnlockTensorBuffer(out)", st));
-            }
-            if (!voice_litert::all_finite_f32(h->out_staging[s].data(), copy_elems)) {
-                return h->fail(VOICE_ACCEL_ERR_RUNTIME,
-                               "run_v3: non-finite (NaN/Inf) value in output '" +
-                                   h->plan.outputs[s].name + "'");
-            }
-        }
-
-        // Pass 2: commit all validated outputs atomically into caller buffers.
-        for (size_t s = 0; s < h->plan.outputs.size(); ++s) {
-            auto& dst = outputs[h->out_slot_map[s]];
-            const size_t copy_elems = h->out_copy_elems[s];
-            if (copy_elems > 0u) {
-                std::memcpy(dst.data, h->out_staging[s].data(), copy_elems * sizeof(float));
+        // Zero-double-copy transactional output commit: lock all outputs (Read) and validate
+        // finiteness with NEON BEFORE mutating any caller output buffer (pre-commit errors
+        // leave caller buffers untouched); then copy directly from locked buffers and unlock
+        // every output cleanly (post-commit unlock failures still return VOICE_ACCEL_ERR_RUNTIME).
+        LiteRtStatus out_lock_st = kLiteRtStatusOk;
+        LiteRtStatus out_unlock_st = kLiteRtStatusOk;
+        size_t failed_out_slot = 0u;
+        const auto out_outcome = voice_litert::commit_outputs_transactional(
+            h->plan.outputs.size(),
+            outputs,
+            h->out_slot_map.data(),
+            h->out_copy_elems.data(),
+            h->out_packed_bytes.data(),
+            h->out_mapped.data(),
+            [&](size_t s, void** mapped) -> bool {
+                out_lock_st = LiteRtLockTensorBuffer(
+                    h->out_buffers[s], mapped, kLiteRtTensorBufferLockModeRead);
+                return out_lock_st == kLiteRtStatusOk;
+            },
+            [&](size_t s) -> bool {
+                const LiteRtStatus ust = LiteRtUnlockTensorBuffer(h->out_buffers[s]);
+                if (ust != kLiteRtStatusOk && out_unlock_st == kLiteRtStatusOk) {
+                    out_unlock_st = ust;
+                }
+                return ust == kLiteRtStatusOk;
+            },
+            &failed_out_slot);
+        if (out_outcome != voice_litert::OutputCommitOutcome::Ok) {
+            switch (out_outcome) {
+                case voice_litert::OutputCommitOutcome::SizeInsufficient:
+                    return h->fail(VOICE_ACCEL_ERR_RUNTIME,
+                                   "run_v3: output buffer size insufficient for '" +
+                                       h->plan.outputs[failed_out_slot].name + "'");
+                case voice_litert::OutputCommitOutcome::LockError:
+                    return h->fail(VOICE_ACCEL_ERR_RUNTIME,
+                                   litert_err("LiteRtLockTensorBuffer(out)", out_lock_st));
+                case voice_litert::OutputCommitOutcome::NullMapped:
+                    return h->fail(VOICE_ACCEL_ERR_RUNTIME,
+                                   "LiteRtLockTensorBuffer(out) returned null pointer");
+                case voice_litert::OutputCommitOutcome::NonFinite:
+                    return h->fail(VOICE_ACCEL_ERR_RUNTIME,
+                                   "run_v3: non-finite (NaN/Inf) value in output '" +
+                                       h->plan.outputs[failed_out_slot].name + "'");
+                case voice_litert::OutputCommitOutcome::UnlockError:
+                    return h->fail(VOICE_ACCEL_ERR_RUNTIME,
+                                   litert_err("LiteRtUnlockTensorBuffer(out)", out_unlock_st));
+                case voice_litert::OutputCommitOutcome::Ok:
+                    break;
             }
         }
 
