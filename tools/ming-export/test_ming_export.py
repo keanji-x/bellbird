@@ -195,6 +195,39 @@ def test_build_basic_prompt_and_voice_manifest(tmp_path: Path):
     with pytest.raises(ValueError, match="unknown top-level"):
         pack_mod.load_voice_manifest(bad_manifest)
 
+    # Non-string preview_text / language_tag / null seed / duplicate JSON keys fail closed.
+    for payload_str, err_match in [
+        (
+            json.dumps({"voices": [{"voice_id": "v1", "display_name": "V1", "preview_text": 123}]}),
+            "preview_text must be a string",
+        ),
+        (
+            json.dumps({"voices": [{"voice_id": "v1", "display_name": "V1", "language_tag": None}]}),
+            "language_tag must be a string",
+        ),
+        (
+            json.dumps({"seed": None, "voices": [{"voice_id": "v1", "display_name": "V1"}]}),
+            "seed must fit in u64",
+        ),
+        (
+            json.dumps({"seed": True, "voices": [{"voice_id": "v1", "display_name": "V1"}]}),
+            "seed must fit in u64",
+        ),
+        (
+            '{"voices": [{"voice_id": "v1", "display_name": "V1", "display_name": "V2"}]}',
+            "duplicate JSON key",
+        ),
+    ]:
+        p = tmp_path / "bad_case.json"
+        p.write_text(payload_str, encoding="utf-8")
+        with pytest.raises(ValueError, match=err_match):
+            pack_mod.load_voice_manifest(p)
+
+    # Explicit build_model_config(..., language="English") remains honored for default VoiceSpec.
+    tok_en = _FakeTokenizer()
+    pack_mod.build_model_config(tok_en, (pack_mod.VoiceSpec("v_en", "EN", "EN"),), language="English")
+    assert any("Target language: English." in t for t in tok_en.encoded_texts)
+
 
 def test_frame_export_adds_rank1_time_squeeze(tmp_path: Path):
     onnx = pytest.importorskip("onnx")

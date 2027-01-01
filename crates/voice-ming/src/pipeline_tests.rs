@@ -1225,7 +1225,7 @@ fn write_sparse_ming_qtts_with_config(
     sample_rate: u32,
     voices: serde_json::Value,
     model_config: serde_json::Value,
-    extra_f32_tensors: &[(&str, &[f32])],
+    extra_f32_tensors: &[(&str, &[u64], &[f32])],
 ) {
     use std::io::{Seek, SeekFrom, Write};
 
@@ -1304,13 +1304,14 @@ fn write_sparse_ming_qtts_with_config(
         specs.push(spec(format!("layers.{i}.down"), 5, 2, WIDTH, FF, WIDTH as usize * (FF as usize + 4), Some(WIDTH as usize)));
     }
     let mut raw_writes: Vec<(usize, Vec<u8>)> = Vec::new();
-    for &(name, vals) in extra_f32_tensors {
+    for &(name, shape, vals) in extra_f32_tensors {
+        assert!((1..=2).contains(&shape.len()));
         specs.push(spec(
             name.into(),
             0,
-            1,
-            vals.len() as u64,
-            0,
+            shape.len() as u16,
+            shape[0],
+            shape.get(1).copied().unwrap_or(0),
             vals.len() * 4,
             None,
         ));
@@ -1332,7 +1333,7 @@ fn write_sparse_ming_qtts_with_config(
             scale_writes.push((off, rows));
         }
         if idx >= extra_start {
-            let vals = extra_f32_tensors[idx - extra_start].1;
+            let vals = extra_f32_tensors[idx - extra_start].2;
             let mut bytes = Vec::with_capacity(vals.len() * 4);
             for &v in vals {
                 bytes.extend_from_slice(&v.to_le_bytes());
@@ -1430,7 +1431,7 @@ fn backbone_load_resolves_and_validates_optional_speaker_embed_tensors() {
         44100,
         voices.clone(),
         cfg.clone(),
-        &[("voices.v_spk.spk_embed", &spk_vec)],
+        &[("voices.v_spk.spk_embed", &[896], &spk_vec)],
     );
     let pkg = WeightPackage::open(&voice_contract::ModelSource::FilePath(
         ok_path.to_str().unwrap().into(),
@@ -1464,7 +1465,7 @@ fn backbone_load_resolves_and_validates_optional_speaker_embed_tensors() {
         44100,
         voices.clone(),
         cfg.clone(),
-        &[("voices.v_spk.spk_embed", &nan_vec)],
+        &[("voices.v_spk.spk_embed", &[896], &nan_vec)],
     );
     let pkg_nan = WeightPackage::open(&voice_contract::ModelSource::FilePath(
         nan_path.to_str().unwrap().into(),
@@ -1481,9 +1482,9 @@ fn backbone_load_resolves_and_validates_optional_speaker_embed_tensors() {
     write_sparse_ming_qtts_with_config(
         &short_path,
         44100,
-        voices,
-        cfg,
-        &[("voices.v_spk.spk_embed", &short_vec)],
+        voices.clone(),
+        cfg.clone(),
+        &[("voices.v_spk.spk_embed", &[128], &short_vec)],
     );
     let pkg_short = WeightPackage::open(&voice_contract::ModelSource::FilePath(
         short_path.to_str().unwrap().into(),
@@ -1491,6 +1492,43 @@ fn backbone_load_resolves_and_validates_optional_speaker_embed_tensors() {
     .unwrap();
     assert!(matches!(
         Backbone::load(&pkg_short),
+        Err(TtsError::InvalidModel(_))
+    ));
+
+    // 5. Wrong rank/shape [2, 448] (same 896 element count) fails closed.
+    let bad_shape_path = base.join("bad_shape.qtts");
+    write_sparse_ming_qtts_with_config(
+        &bad_shape_path,
+        44100,
+        voices.clone(),
+        cfg.clone(),
+        &[("voices.v_spk.spk_embed", &[2, 448], &spk_vec)],
+    );
+    let pkg_bad_shape = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+        bad_shape_path.to_str().unwrap().into(),
+    ))
+    .unwrap();
+    assert!(matches!(
+        Backbone::load(&pkg_bad_shape),
+        Err(TtsError::InvalidModel(_))
+    ));
+
+    // 6. All-zero speaker_embed fails closed.
+    let zero_vec = vec![0.0f32; 896];
+    let zero_path = base.join("zero.qtts");
+    write_sparse_ming_qtts_with_config(
+        &zero_path,
+        44100,
+        voices,
+        cfg,
+        &[("voices.v_spk.spk_embed", &[896], &zero_vec)],
+    );
+    let pkg_zero = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+        zero_path.to_str().unwrap().into(),
+    ))
+    .unwrap();
+    assert!(matches!(
+        Backbone::load(&pkg_zero),
         Err(TtsError::InvalidModel(_))
     ));
 

@@ -60,7 +60,7 @@ struct ResolvedPrompt {
     prefix: Vec<usize>,
     suffix: Vec<usize>,
     speaker_pad: usize,
-    speaker_embed: Option<Hidden>,
+    speaker_embed: Option<Box<Hidden>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -126,8 +126,23 @@ fn resolve_prompt(
     validate_prompt(&prompt, vocab_rows)?;
     let speaker_embed = match prompt.speaker_embed.as_deref() {
         Some(name) => {
+            let (entry, _) = pkg
+                .tensor_bytes(name)
+                .ok_or_else(|| TtsError::InvalidModel(format!("missing tensor: {name}")))?;
+            if entry.ndim != 1 || entry.shape[0] != WIDTH as u64 {
+                return Err(TtsError::InvalidModel(format!(
+                    "Ming speaker_embed {name} must have shape [{WIDTH}], got ndim={} shape={:?}",
+                    entry.ndim,
+                    &entry.shape[..usize::from(entry.ndim).min(4)]
+                )));
+            }
             let v = finite_vec(name, pkg.tensor_f32_vec_checked(name, WIDTH)?)?;
-            let mut arr = [0.0f32; WIDTH];
+            if !v.iter().any(|&x| x != 0.0) {
+                return Err(TtsError::InvalidModel(format!(
+                    "Ming speaker_embed {name} must be non-zero"
+                )));
+            }
+            let mut arr = Box::new([0.0f32; WIDTH]);
             arr.copy_from_slice(&v);
             Some(arr)
         }
@@ -423,7 +438,7 @@ impl<'a> Backbone<'a> {
         ids.enumerate()
             .map(|(j, id)| {
                 if j == p.speaker_pad {
-                    Ok(p.speaker_embed.unwrap_or([0.; WIDTH]))
+                    Ok(p.speaker_embed.as_deref().copied().unwrap_or([0.; WIDTH]))
                 } else {
                     let mut x = [0.; WIDTH];
                     self.table.lookup(id, &mut x)?;
@@ -984,7 +999,7 @@ pub(super) mod tests {
             [0.0, 0.0],
         );
         let custom_spk = [0.25f32; WIDTH];
-        backbone.prompts.get_mut("lingxiaorou").unwrap().speaker_embed = Some(custom_spk);
+        backbone.prompts.get_mut("lingxiaorou").unwrap().speaker_embed = Some(Box::new(custom_spk));
         let seq = backbone.prompt_for("lingxiaorou", "A").unwrap();
         assert_eq!(seq[0], custom_spk);
         assert_eq!(seq[1], [0.0f32; WIDTH]);

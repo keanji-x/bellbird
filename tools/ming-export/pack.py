@@ -33,6 +33,29 @@ SPECIAL_TOKENS = (
 )
 
 
+def _validate_seed(seed: object) -> int:
+    if not isinstance(seed, int) or isinstance(seed, bool) or not (0 <= seed <= (1 << 64) - 1):
+        raise ValueError(f"seed must fit in u64 [0, {(1 << 64) - 1}], got {seed!r}")
+    return seed
+
+
+def _require_str(value: object, field_name: str, *, allow_empty: bool = False) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string, got {type(value).__name__}")
+    if not allow_empty and not value.strip():
+        raise ValueError(f"{field_name} must be non-empty")
+    return value
+
+
+def _no_duplicate_keys_object_pairs_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key in voice manifest: {k!r}")
+        out[k] = v
+    return out
+
+
 def default_prompt_language(language_tag: str) -> str:
     return "English" if language_tag.strip().lower().startswith("en") else "Chinese"
 
@@ -55,11 +78,17 @@ class VoiceSpec:
     volume: str | None = None
 
     def __post_init__(self) -> None:
-        if not self.voice_id or not self.voice_id.strip():
-            raise ValueError("voice_id must be non-empty")
-        if not self.display_name or not self.display_name.strip():
-            raise ValueError("display_name must be non-empty")
+        _require_str(self.voice_id, "voice_id")
+        _require_str(self.display_name, "display_name")
+        _require_str(self.language_tag, f"voice {self.voice_id!r}: language_tag")
+        _require_str(self.preview_text, f"voice {self.voice_id!r}: preview_text")
+        if self.language is not None:
+            _require_str(self.language, f"voice {self.voice_id!r}: language")
         if self.speaker_embed is not None:
+            if not isinstance(self.speaker_embed, Path):
+                raise ValueError(
+                    f"voice {self.voice_id!r}: speaker_embed must be a Path, got {type(self.speaker_embed).__name__}"
+                )
             if self.ip_name is not None:
                 raise ValueError(
                     f"voice {self.voice_id!r}: cannot combine speaker_embed with ip_name (IP+BASIC is OOD)"
@@ -69,28 +98,25 @@ class VoiceSpec:
                 ("pitch", self.pitch),
                 ("volume", self.volume),
             ):
-                if val is not None and not val.strip():
-                    raise ValueError(
-                        f"voice {self.voice_id!r}: {field_name} must be non-empty when set"
-                    )
+                if val is not None:
+                    _require_str(val, f"voice {self.voice_id!r}: {field_name}")
         else:
-            if not self.ip_name or not self.ip_name.strip():
+            if self.ip_name is None:
                 raise ValueError(
                     f"voice {self.voice_id!r}: ip_name must be non-empty when speaker_embed is unset"
                 )
+            _require_str(self.ip_name, f"voice {self.voice_id!r}: ip_name")
             if any(v is not None for v in (self.speed, self.pitch, self.volume)):
                 raise ValueError(
                     f"voice {self.voice_id!r}: BASIC prosody fields require speaker_embed (mixing IP+BASIC is OOD)"
                 )
 
-    def resolved_language(self, fallback: str = "Chinese") -> str:
+    def resolved_language(self, override: str | None = None) -> str:
         if self.language is not None:
-            if not self.language.strip():
-                raise ValueError(f"voice {self.voice_id!r}: language must be non-empty")
             return self.language.strip()
-        if self.language_tag:
-            return default_prompt_language(self.language_tag)
-        return fallback
+        if override is not None:
+            return _require_str(override, "language").strip()
+        return default_prompt_language(self.language_tag)
 
 
 DEFAULT_VOICES = (VoiceSpec("lingxiaorou", "灵小柔", "灵小柔"),)
@@ -140,7 +166,10 @@ def parse_voice_spec(raw: str) -> VoiceSpec:
 
 def load_voice_manifest(path: Path) -> tuple[tuple[VoiceSpec, ...], int | None]:
     """Load declarative multi-voice config JSON (list of voice dicts or `{seed?, voices: [...]}`)."""
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw = json.loads(
+        path.read_text(encoding="utf-8"),
+        object_pairs_hook=_no_duplicate_keys_object_pairs_hook,
+    )
     seed_override: int | None = None
     if isinstance(raw, dict):
         allowed_top = {"seed", "voices"}
@@ -148,7 +177,7 @@ def load_voice_manifest(path: Path) -> tuple[tuple[VoiceSpec, ...], int | None]:
         if extra_top:
             raise ValueError(f"unknown top-level voice manifest keys: {sorted(extra_top)}")
         if "seed" in raw:
-            seed_override = raw["seed"]
+            seed_override = _validate_seed(raw["seed"])
         entries = raw.get("voices")
     elif isinstance(raw, list):
         entries = raw
@@ -177,6 +206,8 @@ def load_voice_manifest(path: Path) -> tuple[tuple[VoiceSpec, ...], int | None]:
         extra = set(entry.keys()) - allowed_voice_keys
         if extra:
             raise ValueError(f"unknown voice manifest keys: {sorted(extra)}")
+        if "voice_id" not in entry or "display_name" not in entry:
+            raise ValueError("voice manifest entry requires 'voice_id' and 'display_name'")
         spk_raw = entry.get("speaker_embed")
         spk_path: Path | None = None
         if spk_raw is not None:
@@ -185,15 +216,15 @@ def load_voice_manifest(path: Path) -> tuple[tuple[VoiceSpec, ...], int | None]:
             p = Path(spk_raw)
             spk_path = p if p.is_absolute() else (base_dir / p)
         ip_raw = entry.get("ip_name")
-        if spk_path is None and ip_raw is None:
-            ip_raw = entry.get("display_name")
+        if spk_path is None and "ip_name" not in entry:
+            ip_raw = entry["display_name"]
         specs.append(
             VoiceSpec(
                 voice_id=entry["voice_id"],
                 display_name=entry["display_name"],
                 ip_name=ip_raw,
-                language_tag=entry.get("language_tag", "zh-CN"),
-                preview_text=entry.get("preview_text", "你好，欢迎来到青石镇。"),
+                language_tag=entry["language_tag"] if "language_tag" in entry else "zh-CN",
+                preview_text=entry["preview_text"] if "preview_text" in entry else "你好，欢迎来到青石镇。",
                 language=entry.get("language"),
                 speaker_embed=spk_path,
                 speed=entry.get("speed"),
@@ -335,8 +366,8 @@ def build_basic_prompt(
     )
 
 
-def _build_voice_prompt(tokenizer, voice: VoiceSpec, *, default_language: str) -> dict:
-    lang = voice.resolved_language(default_language)
+def _build_voice_prompt(tokenizer, voice: VoiceSpec, *, language_override: str | None) -> dict:
+    lang = voice.resolved_language(language_override)
     if voice.speaker_embed is not None:
         return build_basic_prompt(
             tokenizer,
@@ -355,10 +386,11 @@ def build_model_config(
     voices: tuple[VoiceSpec, ...],
     *,
     seed: int = DEFAULT_SEED,
-    language: str = "Chinese",
+    language: str | None = None,
 ) -> dict:
-    if not isinstance(seed, int) or isinstance(seed, bool) or not (0 <= seed <= (1 << 64) - 1):
-        raise ValueError(f"seed must fit in u64 [0, {(1 << 64) - 1}], got {seed!r}")
+    _validate_seed(seed)
+    if language is not None:
+        _require_str(language, "language")
     if not voices:
         raise ValueError("at least one voice is required")
     seen: set[str] = set()
@@ -368,11 +400,11 @@ def build_model_config(
         seen.add(v.voice_id)
     if len(voices) == 1 and seed == DEFAULT_SEED and voices[0].speaker_embed is None:
         # Preserve legacy single-voice flat format for byte-exact backward compatibility.
-        return _build_voice_prompt(tokenizer, voices[0], default_language=language)
+        return _build_voice_prompt(tokenizer, voices[0], language_override=language)
     return {
         "seed": seed,
         "prompts": {
-            v.voice_id: _build_voice_prompt(tokenizer, v, default_language=language)
+            v.voice_id: _build_voice_prompt(tokenizer, v, language_override=language)
             for v in voices
         },
     }
