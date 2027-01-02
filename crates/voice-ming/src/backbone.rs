@@ -12,6 +12,9 @@ const WIDTH: usize = 896;
 const FF: usize = 4864;
 pub(super) const CONTEXT: usize = 1024;
 const LAYERS: usize = 24;
+const LATENT_DIM: usize = 64;
+pub(super) const MAX_PROMPT_AUDIO_FRAMES: usize = 64;
+const MAX_PROMPT_TOKENS: usize = 384;
 
 fn reserve_to<T>(vec: &mut Vec<T>, target: usize) {
     if vec.capacity() < target {
@@ -60,6 +63,10 @@ struct Prompt {
     speaker_pad: usize,
     #[serde(default, deserialize_with = "deserialize_non_null_string")]
     speaker_embed: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_non_null_string")]
+    prompt_audio_embeds: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_non_null_string")]
+    prompt_last_latent: Option<String>,
 }
 
 #[derive(Clone)]
@@ -68,6 +75,8 @@ struct ResolvedPrompt {
     suffix: Vec<usize>,
     speaker_pad: usize,
     speaker_embed: Option<Box<Hidden>>,
+    prompt_audio_embeds: Vec<Hidden>,
+    prompt_last_latent: Option<super::Latent>,
 }
 
 #[derive(serde::Deserialize)]
@@ -113,6 +122,16 @@ fn validate_prompt(prompt: &Prompt, vocab_rows: usize) -> Result<(), TtsError> {
             .as_deref()
             .is_some_and(str::is_empty)
         || prompt
+            .prompt_audio_embeds
+            .as_deref()
+            .is_some_and(str::is_empty)
+        || prompt
+            .prompt_last_latent
+            .as_deref()
+            .is_some_and(str::is_empty)
+        || prompt.prompt_audio_embeds.is_some() != prompt.prompt_last_latent.is_some()
+        || (prompt.prompt_audio_embeds.is_some() && prompt.speaker_embed.is_none())
+        || prompt
             .prefix
             .iter()
             .chain(&prompt.suffix)
@@ -125,6 +144,75 @@ fn validate_prompt(prompt: &Prompt, vocab_rows: usize) -> Result<(), TtsError> {
     Ok(())
 }
 
+fn load_checked_f32_vec(
+    pkg: &WeightPackage,
+    name: &str,
+    label: &str,
+    expected_elems: usize,
+) -> Result<Vec<f32>, TtsError> {
+    let v = finite_vec(name, pkg.tensor_f32_vec_checked(name, expected_elems)?)?;
+    if !v.iter().any(|&x| x != 0.0) {
+        return Err(TtsError::InvalidModel(format!(
+            "Ming {label} {name} must be non-zero"
+        )));
+    }
+    Ok(v)
+}
+
+fn require_f32_shape(
+    pkg: &WeightPackage,
+    name: &str,
+    label: &str,
+) -> Result<(u16, [u64; 4]), TtsError> {
+    let (entry, _) = pkg
+        .tensor_bytes(name)
+        .ok_or_else(|| TtsError::InvalidModel(format!("missing tensor: {name}")))?;
+    if entry.dtype != QuantDType::F32 {
+        return Err(TtsError::InvalidModel(format!(
+            "Ming {label} {name} must have dtype F32, got {:?}",
+            entry.dtype
+        )));
+    }
+    Ok((entry.ndim, entry.shape))
+}
+
+fn load_checked_f32_1d<const N: usize>(
+    pkg: &WeightPackage,
+    name: &str,
+    label: &str,
+) -> Result<[f32; N], TtsError> {
+    let (ndim, shape) = require_f32_shape(pkg, name, label)?;
+    if ndim != 1 || shape[0] != N as u64 {
+        return Err(TtsError::InvalidModel(format!(
+            "Ming {label} {name} must have shape [{N}], got ndim={ndim} shape={:?}",
+            &shape[..usize::from(ndim).min(4)]
+        )));
+    }
+    let v = load_checked_f32_vec(pkg, name, label, N)?;
+    let mut arr = [0.0f32; N];
+    arr.copy_from_slice(&v);
+    Ok(arr)
+}
+
+fn load_checked_prompt_audio_embeds(
+    pkg: &WeightPackage,
+    name: &str,
+) -> Result<Vec<Hidden>, TtsError> {
+    let (ndim, shape) = require_f32_shape(pkg, name, "prompt_audio_embeds")?;
+    if ndim != 2
+        || shape[1] != WIDTH as u64
+        || !(1..=MAX_PROMPT_AUDIO_FRAMES as u64).contains(&shape[0])
+    {
+        return Err(TtsError::InvalidModel(format!(
+            "Ming prompt_audio_embeds {name} must have shape [1..={MAX_PROMPT_AUDIO_FRAMES}, {WIDTH}], got ndim={ndim} shape={:?}",
+            &shape[..usize::from(ndim).min(4)]
+        )));
+    }
+    let frames = shape[0] as usize;
+    let v = load_checked_f32_vec(pkg, name, "prompt_audio_embeds", frames * WIDTH)?;
+    Ok(v.as_chunks::<WIDTH>().0.to_vec())
+}
+
 fn resolve_prompt(
     pkg: &WeightPackage,
     prompt: Prompt,
@@ -132,40 +220,41 @@ fn resolve_prompt(
 ) -> Result<ResolvedPrompt, TtsError> {
     validate_prompt(&prompt, vocab_rows)?;
     let speaker_embed = match prompt.speaker_embed.as_deref() {
-        Some(name) => {
-            let (entry, _) = pkg
-                .tensor_bytes(name)
-                .ok_or_else(|| TtsError::InvalidModel(format!("missing tensor: {name}")))?;
-            if entry.dtype != QuantDType::F32 {
-                return Err(TtsError::InvalidModel(format!(
-                    "Ming speaker_embed {name} must have dtype F32, got {:?}",
-                    entry.dtype
-                )));
-            }
-            if entry.ndim != 1 || entry.shape[0] != WIDTH as u64 {
-                return Err(TtsError::InvalidModel(format!(
-                    "Ming speaker_embed {name} must have shape [{WIDTH}], got ndim={} shape={:?}",
-                    entry.ndim,
-                    &entry.shape[..usize::from(entry.ndim).min(4)]
-                )));
-            }
-            let v = finite_vec(name, pkg.tensor_f32_vec_checked(name, WIDTH)?)?;
-            if !v.iter().any(|&x| x != 0.0) {
-                return Err(TtsError::InvalidModel(format!(
-                    "Ming speaker_embed {name} must be non-zero"
-                )));
-            }
-            let mut arr = Box::new([0.0f32; WIDTH]);
-            arr.copy_from_slice(&v);
-            Some(arr)
-        }
+        Some(name) => Some(Box::new(load_checked_f32_1d::<WIDTH>(
+            pkg,
+            name,
+            "speaker_embed",
+        )?)),
         None => None,
     };
+    let (prompt_audio_embeds, prompt_last_latent) = match (
+        prompt.prompt_audio_embeds.as_deref(),
+        prompt.prompt_last_latent.as_deref(),
+    ) {
+        (Some(audio_name), Some(last_name)) => (
+            load_checked_prompt_audio_embeds(pkg, audio_name)?,
+            Some(load_checked_f32_1d::<LATENT_DIM>(
+                pkg,
+                last_name,
+                "prompt_last_latent",
+            )?),
+        ),
+        (None, None) => (Vec::new(), None),
+        _ => unreachable!("validate_prompt enforces strict pairing"),
+    };
+    if prompt.prefix.len() + prompt.suffix.len() + prompt_audio_embeds.len() >= MAX_PROMPT_TOKENS {
+        return Err(TtsError::InvalidModel(
+            "Ming prompt prefix + suffix + prompt_audio_embeds leaves no room for text tokens"
+                .into(),
+        ));
+    }
     Ok(ResolvedPrompt {
         prefix: prompt.prefix,
         suffix: prompt.suffix,
         speaker_pad: prompt.speaker_pad,
         speaker_embed,
+        prompt_audio_embeds,
+        prompt_last_latent,
     })
 }
 
@@ -403,16 +492,20 @@ impl<'a> Backbone<'a> {
             })
             .sum();
         let rope_bytes = (CONTEXT * 64) as u64 * f32_bytes; // cos + sin tables ([CONTEXT, head_dim/2] each)
-        let spk_embed_bytes = (self
+        let voice_embed_bytes = self
             .prompts
             .values()
-            .filter(|p| p.speaker_embed.is_some())
-            .count()
-            * WIDTH) as u64
+            .map(|p| {
+                let spk = usize::from(p.speaker_embed.is_some()) * WIDTH;
+                let audio = p.prompt_audio_embeds.len() * WIDTH;
+                let last = usize::from(p.prompt_last_latent.is_some()) * LATENT_DIM;
+                (spk + audio + last) as u64
+            })
+            .sum::<u64>()
             * f32_bytes;
         (per_layer_f32 + (self.norm.len() + self.stop.len() + self.bias.len()) as u64) * f32_bytes
             + rope_bytes
-            + spk_embed_bytes
+            + voice_embed_bytes
             + self.tokenizer.heap_bytes()
     }
 
@@ -429,6 +522,14 @@ impl<'a> Backbone<'a> {
             .ok_or_else(|| TtsError::UnknownVoice(voice_id.to_string()))
     }
 
+    /// Initial acoustic history latent for DiT step 0 (zeros for IP/BASIC, tail frame for TTS anchor).
+    pub(super) fn initial_latent_for(&self, voice_id: &str) -> Result<super::Latent, TtsError> {
+        self.prompts
+            .get(voice_id)
+            .map(|p| p.prompt_last_latent.unwrap_or([0.; LATENT_DIM]))
+            .ok_or_else(|| TtsError::UnknownVoice(voice_id.to_string()))
+    }
+
     pub fn prompt(&self, text: &str) -> Result<Vec<Hidden>, TtsError> {
         self.prompt_for(&self.default_voice, text)
     }
@@ -439,26 +540,28 @@ impl<'a> Backbone<'a> {
             .get(voice_id)
             .ok_or_else(|| TtsError::UnknownVoice(voice_id.to_string()))?;
         let body = self.tokenizer.encode_plain_text(text);
-        if body.is_empty() || body.len() + p.prefix.len() + p.suffix.len() > 384 {
+        let total = p.prefix.len() + body.len() + p.suffix.len() + p.prompt_audio_embeds.len();
+        if body.is_empty() || total > MAX_PROMPT_TOKENS {
             return Err(TtsError::InvalidArgument("Ming prompt length".into()));
         }
+        let mut seq = Vec::with_capacity(total);
         let ids = p
             .prefix
             .iter()
             .copied()
             .chain(body.into_iter().map(|i| i as usize))
             .chain(p.suffix.iter().copied());
-        ids.enumerate()
-            .map(|(j, id)| {
-                if j == p.speaker_pad {
-                    Ok(p.speaker_embed.as_deref().copied().unwrap_or([0.; WIDTH]))
-                } else {
-                    let mut x = [0.; WIDTH];
-                    self.table.lookup(id, &mut x)?;
-                    Ok(x)
-                }
-            })
-            .collect()
+        for (j, id) in ids.enumerate() {
+            if j == p.speaker_pad {
+                seq.push(p.speaker_embed.as_deref().copied().unwrap_or([0.; WIDTH]));
+            } else {
+                let mut x = [0.; WIDTH];
+                self.table.lookup(id, &mut x)?;
+                seq.push(x);
+            }
+        }
+        seq.extend_from_slice(&p.prompt_audio_embeds);
+        Ok(seq)
     }
 
     pub fn step(
@@ -719,6 +822,8 @@ pub(super) mod tests {
                 suffix: vec![0; suffix_len],
                 speaker_pad: 0,
                 speaker_embed: None,
+                prompt_audio_embeds: Vec::new(),
+                prompt_last_latent: None,
             },
         );
         let vocab_rows = embed_bytes.len() / (WIDTH * 2);
@@ -799,6 +904,8 @@ pub(super) mod tests {
                 suffix: vec![0],
                 speaker_pad: 0,
                 speaker_embed: None,
+                prompt_audio_embeds: Vec::new(),
+                prompt_last_latent: None,
             },
         );
         Backbone {
@@ -993,6 +1100,8 @@ pub(super) mod tests {
             suffix: vec![3],
             speaker_pad: 0,
             speaker_embed: Some(String::new()),
+            prompt_audio_embeds: None,
+            prompt_last_latent: None,
         };
         assert!(matches!(
             validate_prompt(&empty_spk, 10),

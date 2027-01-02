@@ -1,4 +1,4 @@
-"""Self-contained QTTS packer for Ming 3.0 TTS 0.5B dense (IP or speaker-embedded BASIC voices)."""
+"""Self-contained QTTS packer for Ming 3.0 TTS 0.5B dense (IP, BASIC, or TTS acoustic-anchor voices)."""
 
 from __future__ import annotations
 
@@ -27,6 +27,9 @@ from qtts_packer.vocab_prune import PrunedVocab
 
 DEFAULT_SEED = 1234
 SPEAKER_EMBED_DIM = 896
+LATENT_DIM = 64
+MAX_PROMPT_AUDIO_FRAMES = 64
+MAX_PROMPT_TOKENS = 384
 DEFAULT_BASIC_SPEED = "中速"
 DEFAULT_BASIC_PITCH = "中"
 DEFAULT_BASIC_VOLUME = "中"
@@ -62,6 +65,14 @@ def speaker_embed_tensor_name(voice_id: str) -> str:
     return f"voices.{voice_id}.spk_embed"
 
 
+def prompt_audio_embeds_tensor_name(voice_id: str) -> str:
+    return f"voices.{voice_id}.prompt_audio_embeds"
+
+
+def prompt_last_latent_tensor_name(voice_id: str) -> str:
+    return f"voices.{voice_id}.prompt_last_latent"
+
+
 @dataclass(frozen=True)
 class VoiceSpec:
     voice_id: str
@@ -74,6 +85,13 @@ class VoiceSpec:
     speed: str | None = None
     pitch: str | None = None
     volume: str | None = None
+    prompt_text: str | None = None
+    prompt_audio_embeds: Path | None = None
+    prompt_last_latent: Path | None = None
+
+    @property
+    def is_tts_anchor(self) -> bool:
+        return self.prompt_audio_embeds is not None
 
     def __post_init__(self) -> None:
         _require_str(self.voice_id, "voice_id")
@@ -82,6 +100,34 @@ class VoiceSpec:
         _require_str(self.preview_text, f"voice {self.voice_id!r}: preview_text")
         if self.language is not None:
             _require_str(self.language, f"voice {self.voice_id!r}: language")
+        anchor_fields = (self.prompt_text, self.prompt_audio_embeds, self.prompt_last_latent)
+        has_any_anchor = any(v is not None for v in anchor_fields)
+        if has_any_anchor:
+            if not all(v is not None for v in anchor_fields):
+                raise ValueError(
+                    f"voice {self.voice_id!r}: prompt_text, prompt_audio_embeds, and prompt_last_latent must all be set together"
+                )
+            _require_str(self.prompt_text, f"voice {self.voice_id!r}: prompt_text")
+            if not isinstance(self.prompt_audio_embeds, Path):
+                raise ValueError(
+                    f"voice {self.voice_id!r}: prompt_audio_embeds must be a Path, got {type(self.prompt_audio_embeds).__name__}"
+                )
+            if not isinstance(self.prompt_last_latent, Path):
+                raise ValueError(
+                    f"voice {self.voice_id!r}: prompt_last_latent must be a Path, got {type(self.prompt_last_latent).__name__}"
+                )
+            if self.speaker_embed is None:
+                raise ValueError(
+                    f"voice {self.voice_id!r}: TTS anchor requires speaker_embed"
+                )
+            if self.ip_name is not None:
+                raise ValueError(
+                    f"voice {self.voice_id!r}: cannot combine TTS anchor with ip_name (OOD)"
+                )
+            if any(v is not None for v in (self.speed, self.pitch, self.volume)):
+                raise ValueError(
+                    f"voice {self.voice_id!r}: cannot combine TTS anchor with BASIC prosody fields (OOD)"
+                )
         if self.speaker_embed is not None:
             if not isinstance(self.speaker_embed, Path):
                 raise ValueError(
@@ -120,44 +166,78 @@ class VoiceSpec:
 DEFAULT_VOICES = (VoiceSpec("lingxiaorou", "灵小柔", "灵小柔"),)
 
 
-def load_speaker_embed(path: Path) -> np.ndarray:
-    """Load and validate an 896-d float32 speaker embedding from `.npy` or raw LE `.f32`/`.bin`."""
+def _validate_f32_array(arr: np.ndarray, path: Path, *, label: str) -> np.ndarray:
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(f"{label} {path} contains non-finite values")
+    if not np.any(arr != 0):
+        raise ValueError(f"{label} {path} must be non-zero")
+    return np.ascontiguousarray(arr, dtype="<f4")
+
+
+def _load_npy_f32(path: Path, *, label: str) -> np.ndarray:
+    arr = np.load(path, allow_pickle=False)
+    if not np.issubdtype(arr.dtype, np.floating):
+        raise ValueError(f"{label} {path} must have floating dtype, got {arr.dtype}")
+    return np.asarray(arr, dtype="<f4")
+
+
+def _load_f32_1d(path: Path, *, dim: int, label: str) -> np.ndarray:
+    """Load and validate a 1D float32 tensor from `.npy` or raw LE `.f32`/`.bin`."""
     if not path.is_file():
-        raise ValueError(f"speaker_embed file not found: {path}")
+        raise ValueError(f"{label} file not found: {path}")
     suffix = path.suffix.lower()
     if suffix == ".npy":
-        arr = np.load(path, allow_pickle=False)
-        if not np.issubdtype(arr.dtype, np.floating):
-            raise ValueError(
-                f"speaker_embed {path} must have floating dtype, got {arr.dtype}"
-            )
-        arr = np.asarray(arr, dtype="<f4")
+        arr = _load_npy_f32(path, label=label)
     elif suffix in (".f32", ".bin"):
-        expected_bytes = SPEAKER_EMBED_DIM * 4
+        expected_bytes = dim * 4
         file_size = path.stat().st_size
         if file_size != expected_bytes:
             raise ValueError(
-                f"raw speaker_embed {path} must be {expected_bytes} bytes ({SPEAKER_EMBED_DIM} f32), got {file_size}"
+                f"raw {label} {path} must be {expected_bytes} bytes ({dim} f32), got {file_size}"
             )
         raw = path.read_bytes()
         if len(raw) != expected_bytes:
             raise ValueError(
-                f"raw speaker_embed {path} must be {expected_bytes} bytes ({SPEAKER_EMBED_DIM} f32), got {len(raw)}"
+                f"raw {label} {path} must be {expected_bytes} bytes ({dim} f32), got {len(raw)}"
             )
         arr = np.frombuffer(raw, dtype="<f4").copy()
     else:
         raise ValueError(
-            f"unsupported speaker_embed suffix {path.suffix!r} for {path}; expected .npy, .f32, or .bin"
+            f"unsupported {label} suffix {path.suffix!r} for {path}; expected .npy, .f32, or .bin"
         )
-    if arr.shape != (SPEAKER_EMBED_DIM,):
+    if arr.shape != (dim,):
+        raise ValueError(f"{label} {path} must have shape ({dim},), got {arr.shape}")
+    return _validate_f32_array(arr, path, label=label)
+
+
+def load_speaker_embed(path: Path) -> np.ndarray:
+    """Load and validate an 896-d float32 speaker embedding from `.npy` or raw LE `.f32`/`.bin`."""
+    return _load_f32_1d(path, dim=SPEAKER_EMBED_DIM, label="speaker_embed")
+
+
+def load_prompt_last_latent(path: Path) -> np.ndarray:
+    """Load and validate a 64-d float32 tail acoustic latent from `.npy` or raw LE `.f32`/`.bin`."""
+    return _load_f32_1d(path, dim=LATENT_DIM, label="prompt_last_latent")
+
+
+def load_prompt_audio_embeds(path: Path) -> np.ndarray:
+    """Load and validate a [T, 896] float32 projected prompt-latent tensor from `.npy`."""
+    if not path.is_file():
+        raise ValueError(f"prompt_audio_embeds file not found: {path}")
+    if path.suffix.lower() != ".npy":
         raise ValueError(
-            f"speaker_embed {path} must have shape ({SPEAKER_EMBED_DIM},), got {arr.shape}"
+            f"unsupported prompt_audio_embeds suffix {path.suffix!r} for {path}; expected .npy"
         )
-    if not np.all(np.isfinite(arr)):
-        raise ValueError(f"speaker_embed {path} contains non-finite values")
-    if not np.any(arr != 0):
-        raise ValueError(f"speaker_embed {path} must be non-zero")
-    return arr
+    arr = _load_npy_f32(path, label="prompt_audio_embeds")
+    if (
+        arr.ndim != 2
+        or arr.shape[1] != SPEAKER_EMBED_DIM
+        or not (1 <= arr.shape[0] <= MAX_PROMPT_AUDIO_FRAMES)
+    ):
+        raise ValueError(
+            f"prompt_audio_embeds {path} must have shape (1..={MAX_PROMPT_AUDIO_FRAMES}, {SPEAKER_EMBED_DIM}), got {arr.shape}"
+        )
+    return _validate_f32_array(arr, path, label="prompt_audio_embeds")
 
 
 def parse_voice_spec(raw: str) -> VoiceSpec:
@@ -205,9 +285,22 @@ def load_voice_manifest(path: Path) -> tuple[tuple[VoiceSpec, ...], int | None]:
         "speed",
         "pitch",
         "volume",
+        "prompt_text",
+        "prompt_audio_embeds",
+        "prompt_last_latent",
     }
     base_dir = path.parent
     specs: list[VoiceSpec] = []
+
+    def _resolve_opt_path(entry: dict, key: str) -> Path | None:
+        if key not in entry:
+            return None
+        val = entry[key]
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"{key} must be a non-empty path string")
+        p = Path(val)
+        return p if p.is_absolute() else (base_dir / p)
+
     for entry in entries:
         if not isinstance(entry, dict):
             raise ValueError("each voice manifest entry must be a JSON object")
@@ -216,15 +309,20 @@ def load_voice_manifest(path: Path) -> tuple[tuple[VoiceSpec, ...], int | None]:
             raise ValueError(f"unknown voice manifest keys: {sorted(extra)}")
         if "voice_id" not in entry or "display_name" not in entry:
             raise ValueError("voice manifest entry requires 'voice_id' and 'display_name'")
-        spk_path: Path | None = None
-        if "speaker_embed" in entry:
-            spk_raw = entry["speaker_embed"]
-            if not isinstance(spk_raw, str) or not spk_raw.strip():
-                raise ValueError("speaker_embed must be a non-empty path string")
-            p = Path(spk_raw)
-            spk_path = p if p.is_absolute() else (base_dir / p)
+        spk_path = _resolve_opt_path(entry, "speaker_embed")
+        audio_embeds_path = _resolve_opt_path(entry, "prompt_audio_embeds")
+        last_latent_path = _resolve_opt_path(entry, "prompt_last_latent")
+        prompt_text_val: str | None = None
+        if "prompt_text" in entry:
+            prompt_text_val = _require_str(entry["prompt_text"], "prompt_text")
         ip_raw = entry.get("ip_name")
-        if spk_path is None and "ip_name" not in entry:
+        if (
+            spk_path is None
+            and audio_embeds_path is None
+            and last_latent_path is None
+            and prompt_text_val is None
+            and "ip_name" not in entry
+        ):
             ip_raw = entry["display_name"]
         specs.append(
             VoiceSpec(
@@ -238,6 +336,9 @@ def load_voice_manifest(path: Path) -> tuple[tuple[VoiceSpec, ...], int | None]:
                 speed=entry.get("speed"),
                 pitch=entry.get("pitch"),
                 volume=entry.get("volume"),
+                prompt_text=prompt_text_val,
+                prompt_audio_embeds=audio_embeds_path,
+                prompt_last_latent=last_latent_path,
             )
         )
     return tuple(specs), seed_override
@@ -252,6 +353,10 @@ def _build_prompt(
     pitch: str | None,
     volume: str | None,
     speaker_embed_tensor: str | None,
+    prompt_text: str | None = None,
+    prompt_audio_embeds_tensor: str | None = None,
+    prompt_last_latent_tensor: str | None = None,
+    include_instruction: bool = True,
 ) -> dict:
     specials = {}
     for tok in SPECIAL_TOKENS:
@@ -281,44 +386,55 @@ def _build_prompt(
         specials["<|vision_end|>"],
         *enc("\n Text input:\n"),
     ]
+    if prompt_text is not None:
+        prefix.extend(enc(prompt_text))
     pad_slots = [i for i, tid in enumerate(prefix) if tid == specials["<|vision_pad|>"]]
     if len(pad_slots) != 1:
         raise ValueError("expected exactly one <|vision_pad|> slot in Ming prompt prefix")
 
-    instruction = json.dumps(
-        {
-            "audio_sequence": [
-                {
-                    "序号": 1,
-                    "说话人": "speaker_1",
-                    "方言": None,
-                    "风格": None,
-                    "语速": speed,
-                    "基频": pitch,
-                    "音量": volume,
-                    "情感": None,
-                    "BGM": {
-                        "Genre": None,
-                        "Mood": None,
-                        "Instrument": None,
-                        "Theme": None,
-                        "ENV": None,
-                        "SNR": None,
-                    },
-                    "IP": ip_name,
-                }
-            ]
-        },
-        ensure_ascii=False,
-    )
-    suffix = [
-        specials["<|im_end|>"],
-        *enc("\n"),
-        specials["<|im_start|>"],
-        *enc(f"assistant\n{instruction}"),
-        specials["<|im_end|>"],
-        specials["<audio>"],
-    ]
+    if include_instruction:
+        instruction = json.dumps(
+            {
+                "audio_sequence": [
+                    {
+                        "序号": 1,
+                        "说话人": "speaker_1",
+                        "方言": None,
+                        "风格": None,
+                        "语速": speed,
+                        "基频": pitch,
+                        "音量": volume,
+                        "情感": None,
+                        "BGM": {
+                            "Genre": None,
+                            "Mood": None,
+                            "Instrument": None,
+                            "Theme": None,
+                            "ENV": None,
+                            "SNR": None,
+                        },
+                        "IP": ip_name,
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        )
+        suffix = [
+            specials["<|im_end|>"],
+            *enc("\n"),
+            specials["<|im_start|>"],
+            *enc(f"assistant\n{instruction}"),
+            specials["<|im_end|>"],
+            specials["<audio>"],
+        ]
+    else:
+        suffix = [
+            specials["<|im_end|>"],
+            *enc("\n"),
+            specials["<|im_start|>"],
+            *enc("assistant\n"),
+            specials["<audio>"],
+        ]
     out: dict = {
         "prefix": prefix,
         "suffix": suffix,
@@ -326,6 +442,10 @@ def _build_prompt(
     }
     if speaker_embed_tensor is not None:
         out["speaker_embed"] = speaker_embed_tensor
+    if prompt_audio_embeds_tensor is not None:
+        out["prompt_audio_embeds"] = prompt_audio_embeds_tensor
+    if prompt_last_latent_tensor is not None:
+        out["prompt_last_latent"] = prompt_last_latent_tensor
     return out
 
 
@@ -374,8 +494,47 @@ def build_basic_prompt(
     )
 
 
+def build_tts_anchor_prompt(
+    tokenizer,
+    *,
+    prompt_text: str,
+    speaker_embed_tensor: str,
+    prompt_audio_embeds_tensor: str,
+    prompt_last_latent_tensor: str,
+    language: str = "Chinese",
+) -> dict:
+    """Build an in-distribution Ming 3.0 TTS acoustic-anchor prompt (no instruction JSON)."""
+    _require_str(prompt_text, "prompt_text")
+    _require_str(speaker_embed_tensor, "speaker_embed_tensor")
+    _require_str(prompt_audio_embeds_tensor, "prompt_audio_embeds_tensor")
+    _require_str(prompt_last_latent_tensor, "prompt_last_latent_tensor")
+    return _build_prompt(
+        tokenizer,
+        language=language,
+        ip_name=None,
+        speed=None,
+        pitch=None,
+        volume=None,
+        speaker_embed_tensor=speaker_embed_tensor,
+        prompt_text=prompt_text,
+        prompt_audio_embeds_tensor=prompt_audio_embeds_tensor,
+        prompt_last_latent_tensor=prompt_last_latent_tensor,
+        include_instruction=False,
+    )
+
+
 def _build_voice_prompt(tokenizer, voice: VoiceSpec, *, language_override: str | None) -> dict:
     lang = voice.resolved_language(language_override)
+    if voice.is_tts_anchor:
+        assert voice.prompt_text is not None
+        return build_tts_anchor_prompt(
+            tokenizer,
+            prompt_text=voice.prompt_text,
+            speaker_embed_tensor=speaker_embed_tensor_name(voice.voice_id),
+            prompt_audio_embeds_tensor=prompt_audio_embeds_tensor_name(voice.voice_id),
+            prompt_last_latent_tensor=prompt_last_latent_tensor_name(voice.voice_id),
+            language=lang,
+        )
     if voice.speaker_embed is not None:
         return build_basic_prompt(
             tokenizer,
@@ -418,6 +577,21 @@ def build_model_config(
     }
 
 
+def validate_prompt_token_budget(
+    voice_id: str,
+    prompt_obj: dict,
+    *,
+    audio_frames: int = 0,
+) -> None:
+    """Reject prompts whose fixed tokens + audio frames leave zero room for text tokens."""
+    total_fixed = len(prompt_obj["prefix"]) + len(prompt_obj["suffix"]) + audio_frames
+    if total_fixed >= MAX_PROMPT_TOKENS:
+        raise ValueError(
+            f"voice {voice_id!r}: prompt prefix+suffix+audio_frames ({total_fixed}) "
+            f"leaves no room for text tokens (max {MAX_PROMPT_TOKENS})"
+        )
+
+
 def pack(
     root: Path,
     output: Path,
@@ -440,13 +614,15 @@ def pack(
     if any(cfg[k] != v for k, v in expected.items()):
         raise ValueError("only the 0.5B dense architecture is supported")
     tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
+    model_cfg = build_model_config(tokenizer, voices, seed=seed)
+    prompts_by_id = model_cfg["prompts"] if "prompts" in model_cfg else {voices[0].voice_id: model_cfg}
     metadata = {
         "model_arch": "ming_dense",
         "model_id": "ming-3.0-tts-0.5b",
         "preset": "ming_dense",
         "sample_rate": 44100,
         "frame_rate_hz": 12.5,
-        "model_config": build_model_config(tokenizer, voices, seed=seed),
+        "model_config": model_cfg,
         "voices": [
             {
                 "voice_id": v.voice_id,
@@ -472,8 +648,20 @@ def pack(
         )
 
     for v in voices:
+        prompt_obj = prompts_by_id[v.voice_id]
         if v.speaker_embed is not None:
             add(speaker_embed_tensor_name(v.voice_id), load_speaker_embed(v.speaker_embed))
+        audio_frames = 0
+        if v.prompt_audio_embeds is not None:
+            audio_arr = load_prompt_audio_embeds(v.prompt_audio_embeds)
+            audio_frames = int(audio_arr.shape[0])
+            add(prompt_audio_embeds_tensor_name(v.voice_id), audio_arr)
+        validate_prompt_token_budget(v.voice_id, prompt_obj, audio_frames=audio_frames)
+        if v.prompt_last_latent is not None:
+            add(
+                prompt_last_latent_tensor_name(v.voice_id),
+                load_prompt_last_latent(v.prompt_last_latent),
+            )
 
     lm = {}
     for key, a, _ in iter_safetensors_file(root / "model.safetensors"):
@@ -527,7 +715,7 @@ if __name__ == "__main__":
         "--voice-manifest",
         type=Path,
         default=None,
-        help="JSON manifest defining multi-voice IP or speaker_embed+BASIC entries (mutually exclusive with --voice)",
+        help="JSON manifest defining multi-voice IP, speaker_embed+BASIC, or TTS acoustic-anchor entries (mutually exclusive with --voice)",
     )
     parser.add_argument(
         "--seed",
