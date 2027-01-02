@@ -43,42 +43,45 @@ fn push_unity_sample(s: f32, out: &mut Vec<f32>) {
 
 struct LevelerCore {
     frame_len: usize,
+    silence_hold_samples: usize,
     active_frames: u32,
-    silent_frames: u32,
+    silent_samples: usize,
     mean_sq: f64,
     estimated_gain_db: f32,
     applied_gain_db: f32,
-    prev_linear_gain: f32,
 }
 
 impl LevelerCore {
     fn new(sample_rate: usize) -> Self {
         let frame_len = (sample_rate / 50).clamp(1, MAX_FRAME_LEN); // 20 ms frame, bounded
+        let silence_hold_samples = (SILENCE_HOLD_FRAMES as usize).saturating_mul(frame_len);
         Self {
             frame_len,
+            silence_hold_samples,
             active_frames: 0,
-            silent_frames: 0,
+            silent_samples: 0,
             mean_sq: 0.0,
             estimated_gain_db: 0.0,
             applied_gain_db: 0.0,
-            prev_linear_gain: 1.0,
         }
     }
 
     fn reset(&mut self) {
         self.active_frames = 0;
-        self.silent_frames = 0;
+        self.silent_samples = 0;
         self.mean_sq = 0.0;
         self.estimated_gain_db = 0.0;
         self.applied_gain_db = 0.0;
-        self.prev_linear_gain = 1.0;
     }
 
-    fn apply_ramp(slice: &[f32], start_gain: f32, end_gain: f32, out: &mut Vec<f32>) {
+    /// Apply a dB-uniform (geometric) gain ramp from `start_db` to `end_db` across `slice`,
+    /// guaranteeing exact per-sample dB slew `<= 25.0 dB/s` with a single multiply per sample.
+    fn apply_ramp(slice: &[f32], start_db: f32, end_db: f32, out: &mut Vec<f32>) {
         if slice.is_empty() {
             return;
         }
-        if (start_gain - end_gain).abs() < 1e-6 {
+        let end_gain = 10.0_f64.powf(end_db as f64 / 20.0) as f32;
+        if (end_db - start_db).abs() < 1e-6 {
             if (end_gain - 1.0).abs() < 1e-6 {
                 for &s in slice {
                     push_unity_sample(s, out);
@@ -91,18 +94,19 @@ impl LevelerCore {
             }
             return;
         }
-        let inv_len = 1.0 / (slice.len() as f32);
-        let span = end_gain - start_gain;
-        for (i, &s) in slice.iter().enumerate() {
-            let g = start_gain + span * ((i + 1) as f32 * inv_len);
+        let mut gain = 10.0_f64.powf(start_db as f64 / 20.0);
+        let step_mul =
+            10.0_f64.powf((end_db as f64 - start_db as f64) / (20.0 * slice.len() as f64));
+        for &s in slice {
+            gain *= step_mul;
             let finite = if s.is_finite() { s } else { 0.0 };
-            out.push(soft_limit_sample(finite * g));
+            out.push(soft_limit_sample(finite * (gain as f32)));
         }
     }
 
     /// Unified processor for both full 20 ms frames and trailing `< 20 ms` flush slices.
-    /// Gain slew is strictly bounded to `<= AUDIOBOOK_SLEW_DB_PER_FRAME` (`25 dB/s`) across
-    /// every speech, pause, and chunk-flush transition.
+    /// Gain slew is strictly bounded to `<= 25.0 dB/s` in the dB domain across every speech,
+    /// silence-release, and chunk-flush transition.
     fn process_slice(&mut self, slice: &[f32], out: &mut Vec<f32>) {
         if slice.is_empty() {
             return;
@@ -115,10 +119,10 @@ impl LevelerCore {
             }
         }
         let msq = sum_sq / (slice.len() as f64);
-        let max_step = AUDIOBOOK_SLEW_DB_PER_FRAME * (slice.len() as f32 / self.frame_len as f32);
+        let start_db = self.applied_gain_db;
 
         if msq >= ACTIVE_GATE_MEAN_SQ {
-            self.silent_frames = 0;
+            self.silent_samples = 0;
             if slice.len() == self.frame_len || self.active_frames == 0 {
                 if self.active_frames < AUDIOBOOK_WARMUP_ACTIVE_FRAMES {
                     self.active_frames += 1;
@@ -131,25 +135,33 @@ impl LevelerCore {
                 self.estimated_gain_db = (AUDIOBOOK_TARGET_RMS_DBFS - est_db)
                     .clamp(-AUDIOBOOK_MAX_GAIN_DB, AUDIOBOOK_MAX_GAIN_DB);
             }
+            let max_step =
+                AUDIOBOOK_SLEW_DB_PER_FRAME * (slice.len() as f32 / self.frame_len as f32);
             let delta = (self.estimated_gain_db - self.applied_gain_db).clamp(-max_step, max_step);
             self.applied_gain_db = (self.applied_gain_db + delta)
                 .clamp(-AUDIOBOOK_MAX_GAIN_DB, AUDIOBOOK_MAX_GAIN_DB);
+            Self::apply_ramp(slice, start_db, self.applied_gain_db, out);
         } else {
-            if slice.len() == self.frame_len {
-                self.silent_frames = self.silent_frames.saturating_add(1);
-            }
-            // Hold steady across brief intra-word consonant closures and breaths (`<= 200 ms`),
-            // then slowly release positive boost back toward unity (`25 dB/s`) during sustained
-            // silence while keeping `estimated_gain_db` intact for the next speech segment.
-            if self.silent_frames > SILENCE_HOLD_FRAMES && self.applied_gain_db > 0.0 {
-                self.applied_gain_db = (self.applied_gain_db - max_step).max(0.0);
+            // Accumulate below-gate duration by sample count so repeated short flushes cannot
+            // hold positive boost indefinitely. Hold steady within the 200 ms hangover window
+            // and release only the portion beyond 200 ms at <= 25 dB/s.
+            let prev_silent = self.silent_samples;
+            self.silent_samples = prev_silent.saturating_add(slice.len());
+            let hold_part = slice
+                .len()
+                .min(self.silence_hold_samples.saturating_sub(prev_silent));
+            let release_part = slice.len() - hold_part;
+
+            Self::apply_ramp(&slice[..hold_part], start_db, start_db, out);
+            if release_part > 0 {
+                if self.applied_gain_db > 0.0 {
+                    let rel_step = AUDIOBOOK_SLEW_DB_PER_FRAME
+                        * (release_part as f32 / self.frame_len as f32);
+                    self.applied_gain_db = (self.applied_gain_db - rel_step).max(0.0);
+                }
+                Self::apply_ramp(&slice[hold_part..], start_db, self.applied_gain_db, out);
             }
         }
-
-        let start_gain = self.prev_linear_gain;
-        let end_gain = 10.0_f32.powf(self.applied_gain_db / 20.0);
-        Self::apply_ramp(slice, start_gain, end_gain, out);
-        self.prev_linear_gain = end_gain;
     }
 }
 
@@ -369,6 +381,86 @@ mod tests {
         );
         // After 200 ms hold + 240 ms release = 440 ms, noise tail stays bit-exact at -50 dBFS.
         assert_eq!(&noise_out[ms(500)..], &sustained_noise[ms(500)..]);
+    }
+
+    #[test]
+    fn db_slew_rate_never_exceeds_25_db_per_sec_across_all_slice_lengths_and_chunks() {
+        let sr = 24_000usize;
+        let amp = 0.04_f32; // -28 dBFS constant active signal -> demands +6 dB boost
+        let max_db_per_sample = 25.0_f64 / sr as f64;
+
+        // Exercise 1-sample flush, 10 ms flush, full 20 ms frame, and cross-chunk boundary.
+        let mut lvl = BoundedLoudnessLeveler::new(sr);
+        let mut out = Vec::new();
+        for len in [1usize, sr / 100, sr / 50, sr / 50, sr / 100, 1] {
+            let chunk = vec![amp; len];
+            out.extend(lvl.push(&chunk));
+            out.extend(lvl.flush_chunk());
+        }
+        assert!(lvl.current_gain_db() > 1.0);
+
+        let mut prev_gain = 1.0_f64;
+        for (i, &y) in out.iter().enumerate() {
+            let gain = (y as f64) / (amp as f64);
+            let step_db = (20.0 * (gain / prev_gain).log10()).abs();
+            assert!(
+                step_db <= max_db_per_sample + 1e-4,
+                "sample {i} exceeded 25 dB/s: {:.4} dB/s",
+                step_db * sr as f64
+            );
+            prev_gain = gain;
+        }
+    }
+
+    #[test]
+    fn sample_accurate_hangover_releases_across_short_flushes_and_10_frame_tail() {
+        let sr = 24_000usize;
+        let frame_len = sr / 50; // 20 ms
+        let quiet_speech = sine(sr, 600, 220.0, -27.0);
+
+        // 1. Exact 10 silent frames (200 ms) + 10 ms silent flush tail must begin releasing
+        // smoothly by 0.25 dB on the trailing 10 ms tail.
+        let mut lvl1 = BoundedLoudnessLeveler::new(sr);
+        let _ = lvl1.push(&quiet_speech);
+        let warm_db = lvl1.current_gain_db();
+        assert!(warm_db > 5.5);
+
+        let ten_silent_frames = sine(sr, 200, 180.0, -50.0);
+        assert_eq!(ten_silent_frames.len(), 10 * frame_len);
+        let _ = lvl1.push(&ten_silent_frames);
+        assert!(
+            (lvl1.current_gain_db() - warm_db).abs() < 1e-5,
+            "first 200 ms should stay held"
+        );
+        let tail_10ms = sine(sr, 10, 180.0, -50.0);
+        let _ = lvl1.push(&tail_10ms);
+        let _ = lvl1.flush_chunk();
+        let expected_after_tail = (warm_db - 0.25).max(0.0);
+        assert!(
+            (lvl1.current_gain_db() - expected_after_tail).abs() < 1e-3,
+            "expected {expected_after_tail:.3} dB after 10ms tail beyond 200ms hold, got {:.3}",
+            lvl1.current_gain_db()
+        );
+        assert!(lvl1.estimated_gain_db() > 5.5);
+
+        // 2. Repeated 10 ms silent flush_chunk calls (60 * 10 ms = 600 ms) must not hold
+        // positive boost forever; they must release smoothly to 0.0 dB after 440 ms.
+        let mut lvl2 = BoundedLoudnessLeveler::new(sr);
+        let _ = lvl2.push(&quiet_speech);
+        assert!(lvl2.current_gain_db() > 5.5);
+        for _ in 0..60 {
+            let _ = lvl2.push(&tail_10ms);
+            let _ = lvl2.flush_chunk();
+        }
+        assert_eq!(
+            lvl2.current_gain_db(),
+            0.0,
+            "repeated 10 ms silent flushes must release positive boost to 0 dB"
+        );
+        assert!(
+            lvl2.estimated_gain_db() > 5.5,
+            "estimated_gain_db must survive repeated silent flushes"
+        );
     }
 
     #[test]
