@@ -1166,7 +1166,7 @@ impl Resident {
             false
         };
         let params = AccelRunParams::new(1, hint.to_abi());
-        let mut prev = [0.; 64];
+        let mut prev = lm.initial_latent_for(voice_id)?;
         for i in 0..640 {
             let (cond, stop) = lm.condition(cpu, hidden)?;
             let mut noise = [0.; 64];

@@ -254,6 +254,7 @@ struct RecordedCalls {
     prefill_ids: Vec<String>,
     prefill0_past: Vec<Vec<f32>>,
     dec_calls: Vec<(String, usize)>,
+    dit_previous: Vec<Vec<f32>>,
 }
 
 struct RecordingBackend {
@@ -309,6 +310,13 @@ impl CompiledSubgraph for RecordingSubgraph {
                 .push((self.id.clone(), pos));
             outputs[0].data.fill(0.0);
             outputs[1].data.fill(0.0);
+        } else if self.id == "ming.dit" {
+            if let Some(prev) = inputs.iter().find(|t| t.name.to_str() == Ok("previous")) {
+                self.calls.lock().unwrap().dit_previous.push(prev.data.to_vec());
+            }
+            for out in outputs {
+                out.data.fill(0.0);
+            }
         } else {
             for out in outputs {
                 out.data.fill(0.0);
@@ -1418,22 +1426,22 @@ fn write_sparse_ming_qtts_with_config(
     file.flush().unwrap();
 }
 
+fn f32_le_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b
+}
+
 #[test]
 fn backbone_load_resolves_and_validates_optional_speaker_embed_tensors() {
     let base = std::env::temp_dir().join(format!("ming-spk-embed-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
 
-    let f32_bytes = |vals: &[f32]| -> Vec<u8> {
-        let mut b = Vec::with_capacity(vals.len() * 4);
-        for &v in vals {
-            b.extend_from_slice(&v.to_le_bytes());
-        }
-        b
-    };
-
     let spk_vec: Vec<f32> = (0..896).map(|i| (i as f32 - 448.0) * 0.001).collect();
-    let spk_bytes = f32_bytes(&spk_vec);
+    let spk_bytes = f32_le_bytes(&spk_vec);
     let voices = serde_json::json!([
         { "voice_id": "v_ip", "display_name": "IP", "language_tag": "zh-CN", "preview_text": "p" },
         { "voice_id": "v_spk", "display_name": "SPK", "language_tag": "zh-CN", "preview_text": "p" }
@@ -1487,7 +1495,7 @@ fn backbone_load_resolves_and_validates_optional_speaker_embed_tensors() {
     // 3. Non-finite speaker_embed fails closed.
     let mut nan_vec = spk_vec.clone();
     nan_vec[42] = f32::NAN;
-    let nan_bytes = f32_bytes(&nan_vec);
+    let nan_bytes = f32_le_bytes(&nan_vec);
     let nan_path = base.join("nan.qtts");
     write_sparse_ming_qtts_with_config(
         &nan_path,
@@ -1507,7 +1515,7 @@ fn backbone_load_resolves_and_validates_optional_speaker_embed_tensors() {
     ));
 
     // 4. Wrong-dimension speaker_embed fails closed.
-    let short_bytes = f32_bytes(&vec![1.0f32; 128]);
+    let short_bytes = f32_le_bytes(&vec![1.0f32; 128]);
     let short_path = base.join("short.qtts");
     write_sparse_ming_qtts_with_config(
         &short_path,
@@ -1546,7 +1554,7 @@ fn backbone_load_resolves_and_validates_optional_speaker_embed_tensors() {
     ));
 
     // 6. All-zero speaker_embed fails closed.
-    let zero_bytes = f32_bytes(&vec![0.0f32; 896]);
+    let zero_bytes = f32_le_bytes(&vec![0.0f32; 896]);
     let zero_path = base.join("zero.qtts");
     write_sparse_ming_qtts_with_config(
         &zero_path,
@@ -1592,8 +1600,8 @@ fn backbone_load_resolves_and_validates_optional_speaker_embed_tensors() {
     // prefixes and warm re-entry returns bit-exact per-voice cached prefixes without pollution.
     let spk_a: Vec<f32> = (0..896).map(|i| 0.05 + (i % 7) as f32 * 0.01).collect();
     let spk_b: Vec<f32> = (0..896).map(|i| -0.08 - (i % 5) as f32 * 0.01).collect();
-    let spk_a_bytes = f32_bytes(&spk_a);
-    let spk_b_bytes = f32_bytes(&spk_b);
+    let spk_a_bytes = f32_le_bytes(&spk_a);
+    let spk_b_bytes = f32_le_bytes(&spk_b);
     let prefix40 = vec![0usize; prefill::PREFIX_LEN];
     let iso_voices = serde_json::json!([
         { "voice_id": "voice_a", "display_name": "A", "language_tag": "zh-CN", "preview_text": "p" },
@@ -1679,6 +1687,426 @@ fn backbone_load_resolves_and_validates_optional_speaker_embed_tensors() {
     assert_ne!(runs[0], runs[1], "voice_a and voice_b must not share prefix KV");
     assert_eq!(runs[2], runs[0], "warm voice_a must hit bit-exact voice_a prefix KV");
     assert_eq!(runs[3], runs[1], "warm voice_b must hit bit-exact voice_b prefix KV");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn backbone_load_and_stream_validate_optional_prompt_latent_anchors() {
+    let base = std::env::temp_dir().join(format!("ming-prompt-anchor-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let spk_vec: Vec<f32> = (0..896).map(|i| 0.02 + (i % 9) as f32 * 0.005).collect();
+    let audio_frames = 3usize;
+    let audio_vec: Vec<f32> = (0..audio_frames * 896)
+        .map(|i| -0.04 + (i % 13) as f32 * 0.007)
+        .collect();
+    let last_latent: Vec<f32> = (0..64).map(|i| 0.1 + i as f32 * 0.01).collect();
+
+    let spk_bytes = f32_le_bytes(&spk_vec);
+    let audio_bytes = f32_le_bytes(&audio_vec);
+    let last_bytes = f32_le_bytes(&last_latent);
+
+    let prefix40 = vec![0usize; prefill::PREFIX_LEN];
+    let voices = serde_json::json!([
+        { "voice_id": "v_ip", "display_name": "IP", "language_tag": "zh-CN", "preview_text": "p" },
+        { "voice_id": "v_tts", "display_name": "TTS", "language_tag": "zh-CN", "preview_text": "p" }
+    ]);
+    let ok_cfg = serde_json::json!({
+        "seed": 1234,
+        "prompts": {
+            "v_ip": { "prefix": prefix40, "suffix": [0], "speaker_pad": 34 },
+            "v_tts": {
+                "prefix": prefix40,
+                "suffix": [0],
+                "speaker_pad": 34,
+                "speaker_embed": "voices.v_tts.spk_embed",
+                "prompt_audio_embeds": "voices.v_tts.prompt_audio_embeds",
+                "prompt_last_latent": "voices.v_tts.prompt_last_latent"
+            }
+        }
+    });
+
+    let ok_dir = base.join("ok");
+    std::fs::create_dir_all(&ok_dir).unwrap();
+    write_full_ming_manifest(&ok_dir);
+    let ok_path = ok_dir.join("ok.qtts");
+    write_sparse_ming_qtts_with_config(
+        &ok_path,
+        44100,
+        voices.clone(),
+        ok_cfg.clone(),
+        &[
+            ("voices.v_tts.spk_embed", 0, &[896], &spk_bytes),
+            ("voices.v_tts.prompt_audio_embeds", 0, &[audio_frames as u64, 896], &audio_bytes),
+            ("voices.v_tts.prompt_last_latent", 0, &[64], &last_bytes),
+        ],
+        true,
+    );
+
+    let pkg = Arc::new(
+        WeightPackage::open(&voice_contract::ModelSource::FilePath(
+            ok_path.to_str().unwrap().into(),
+        ))
+        .unwrap(),
+    );
+    let lm = Backbone::load(&pkg).unwrap();
+
+    // 1. Happy path: prompt_for appends [T, 896] after suffix; initial_latent_for returns prompt_last_latent.
+    let seq_ip = lm.prompt_for("v_ip", "a").unwrap();
+    let seq_tts = lm.prompt_for("v_tts", "a").unwrap();
+    assert_eq!(seq_tts.len(), seq_ip.len() + audio_frames);
+    assert_eq!(&seq_tts[34][..], &spk_vec[..]);
+    for t in 0..audio_frames {
+        assert_eq!(
+            &seq_tts[seq_ip.len() + t][..],
+            &audio_vec[t * 896..(t + 1) * 896]
+        );
+    }
+    assert_eq!(lm.initial_latent_for("v_ip").unwrap(), [0.0f32; 64]);
+    assert_eq!(&lm.initial_latent_for("v_tts").unwrap()[..], &last_latent[..]);
+
+    // heap_bytes accounts for speaker_embed + prompt_audio_embeds + prompt_last_latent.
+    let ip_only_path = base.join("ip_only.qtts");
+    write_sparse_ming_qtts_with_config(
+        &ip_only_path,
+        44100,
+        voices.clone(),
+        serde_json::json!({
+            "seed": 1234,
+            "prompts": {
+                "v_ip": { "prefix": prefix40, "suffix": [0], "speaker_pad": 34 },
+                "v_tts": { "prefix": prefix40, "suffix": [0], "speaker_pad": 34 }
+            }
+        }),
+        &[],
+        true,
+    );
+    let ip_only_pkg = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+        ip_only_path.to_str().unwrap().into(),
+    ))
+    .unwrap();
+    let ip_only_lm = Backbone::load(&ip_only_pkg).unwrap();
+    let expected_delta = ((896 + audio_frames * 896 + 64) * std::mem::size_of::<f32>()) as u64;
+    assert_eq!(lm.heap_bytes() - ip_only_lm.heap_bytes(), expected_delta);
+
+    // prompt_for rejects when prompt_audio_embeds pushes total length > 384.
+    let fixed_ip = seq_ip.len() - 1;
+    let long_text = "a".repeat(384 - fixed_ip + 1);
+    assert!(lm.prompt_for("v_ip", &long_text).is_err());
+    let edge_text = "a".repeat(384 - fixed_ip);
+    assert!(lm.prompt_for("v_ip", &edge_text).is_ok());
+    assert!(matches!(
+        lm.prompt_for("v_tts", &edge_text),
+        Err(TtsError::InvalidArgument(_))
+    ));
+
+    // 2. Real streaming path: TTS(anchor) -> IP -> TTS(anchor) verifies both step-0 dit_previous
+    // (no fallback to zeros on warm return) and per-voice KV prefix cache isolation.
+    let calls = Arc::new(Mutex::new(RecordedCalls::default()));
+    let backend: Arc<dyn AccelBackend> = Arc::new(RecordingBackend {
+        health: Arc::new(AccelBackendHealth::new()),
+        calls: calls.clone(),
+    });
+    let resident = Resident::open(&pkg, backend.as_ref(), &ok_dir, PerfHint::Balanced, 1).unwrap();
+    let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0]);
+    let cpu = PoolCpuBackend::new(&pool);
+    let mut state = State::default();
+    let mut wave = Fragment::new(resident.wave.clone(), PerfHint::Balanced);
+    assert!(!resident.prefill.has_cached_prefix("v_tts"));
+    assert!(!resident.prefill.has_cached_prefix("v_ip"));
+    for (turn, (voice_id, expected_prev)) in [
+        ("v_tts", last_latent.as_slice()),
+        ("v_ip", &[0.0f32; 64][..]),
+        ("v_tts", last_latent.as_slice()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        calls.lock().unwrap().dit_previous.clear();
+        state.reset();
+        wave.reset();
+        let cancel = CancelToken::new();
+        let mut rng = SplitMix64::new(1234);
+        let mut stats = PieceStats::default();
+        let mut stop_after_first = 0usize;
+        let cancel_after = cancel.clone();
+        let _ = resident.generate_streaming_with_stats(
+            &lm,
+            &cpu,
+            &mut state,
+            &mut wave,
+            voice_id,
+            "a",
+            &mut rng,
+            PerfHint::Balanced,
+            PerfHint::Eco,
+            false,
+            &cancel,
+            &mut stats,
+            &mut || {
+                stop_after_first += 1;
+                cancel_after.cancel();
+            },
+            &mut |_| Ok(()),
+        );
+        assert_eq!(stop_after_first, 1);
+        let prevs = &calls.lock().unwrap().dit_previous;
+        assert_eq!(prevs.len(), 1);
+        assert_eq!(
+            &prevs[0][..],
+            expected_prev,
+            "unexpected step-0 previous on turn {turn} ({voice_id})"
+        );
+    }
+    assert!(resident.prefill.has_cached_prefix("v_tts"));
+    assert!(resident.prefill.has_cached_prefix("v_ip"));
+    let pasts = &calls.lock().unwrap().prefill0_past;
+    assert_eq!(pasts.len(), 3);
+    assert!(pasts[0].iter().any(|&v| v != 0.0));
+    assert_ne!(
+        pasts[0], pasts[1],
+        "v_tts and v_ip must not share prefix KV cache"
+    );
+    assert_eq!(
+        pasts[2], pasts[0],
+        "TTS -> IP -> TTS warm return must reuse bit-exact v_tts prefix KV"
+    );
+
+    // 3. Fail-closed negative cases: null, unpaired, missing speaker_embed, bad dtype, bad shape, T=0, T>64, NaN, zero.
+    let single_voice = serde_json::json!([
+        { "voice_id": "v_tts", "display_name": "TTS", "language_tag": "zh-CN", "preview_text": "p" }
+    ]);
+    let bad_configs: Vec<(&str, serde_json::Value)> = vec![
+        (
+            "null_audio",
+            serde_json::json!({
+                "seed": 1234,
+                "prompts": { "v_tts": {
+                    "prefix": [1, 2], "suffix": [3], "speaker_pad": 1,
+                    "speaker_embed": "voices.v_tts.spk_embed",
+                    "prompt_audio_embeds": null,
+                    "prompt_last_latent": "voices.v_tts.prompt_last_latent"
+                }}
+            }),
+        ),
+        (
+            "null_last",
+            serde_json::json!({
+                "seed": 1234,
+                "prompts": { "v_tts": {
+                    "prefix": [1, 2], "suffix": [3], "speaker_pad": 1,
+                    "speaker_embed": "voices.v_tts.spk_embed",
+                    "prompt_audio_embeds": "voices.v_tts.prompt_audio_embeds",
+                    "prompt_last_latent": null
+                }}
+            }),
+        ),
+        (
+            "unpaired_audio_only",
+            serde_json::json!({
+                "seed": 1234,
+                "prompts": { "v_tts": {
+                    "prefix": [1, 2], "suffix": [3], "speaker_pad": 1,
+                    "speaker_embed": "voices.v_tts.spk_embed",
+                    "prompt_audio_embeds": "voices.v_tts.prompt_audio_embeds"
+                }}
+            }),
+        ),
+        (
+            "unpaired_last_only",
+            serde_json::json!({
+                "seed": 1234,
+                "prompts": { "v_tts": {
+                    "prefix": [1, 2], "suffix": [3], "speaker_pad": 1,
+                    "speaker_embed": "voices.v_tts.spk_embed",
+                    "prompt_last_latent": "voices.v_tts.prompt_last_latent"
+                }}
+            }),
+        ),
+        (
+            "missing_spk_embed",
+            serde_json::json!({
+                "seed": 1234,
+                "prompts": { "v_tts": {
+                    "prefix": [1, 2], "suffix": [3], "speaker_pad": 1,
+                    "prompt_audio_embeds": "voices.v_tts.prompt_audio_embeds",
+                    "prompt_last_latent": "voices.v_tts.prompt_last_latent"
+                }}
+            }),
+        ),
+        (
+            "empty_audio_name",
+            serde_json::json!({
+                "seed": 1234,
+                "prompts": { "v_tts": {
+                    "prefix": [1, 2], "suffix": [3], "speaker_pad": 1,
+                    "speaker_embed": "voices.v_tts.spk_embed",
+                    "prompt_audio_embeds": "",
+                    "prompt_last_latent": "voices.v_tts.prompt_last_latent"
+                }}
+            }),
+        ),
+        (
+            "empty_last_name",
+            serde_json::json!({
+                "seed": 1234,
+                "prompts": { "v_tts": {
+                    "prefix": [1, 2], "suffix": [3], "speaker_pad": 1,
+                    "speaker_embed": "voices.v_tts.spk_embed",
+                    "prompt_audio_embeds": "voices.v_tts.prompt_audio_embeds",
+                    "prompt_last_latent": ""
+                }}
+            }),
+        ),
+        (
+            "prompt_budget_exhausted_at_load",
+            serde_json::json!({
+                "seed": 1234,
+                "prompts": { "v_tts": {
+                    "prefix": vec![1usize; 380], "suffix": [3], "speaker_pad": 1,
+                    "speaker_embed": "voices.v_tts.spk_embed",
+                    "prompt_audio_embeds": "voices.v_tts.prompt_audio_embeds",
+                    "prompt_last_latent": "voices.v_tts.prompt_last_latent"
+                }}
+            }),
+        ),
+    ];
+    for (label, bad_cfg) in bad_configs {
+        let p = base.join(format!("bad_cfg_{label}.qtts"));
+        write_sparse_ming_qtts_with_config(
+            &p,
+            44100,
+            single_voice.clone(),
+            bad_cfg,
+            &[
+                ("voices.v_tts.spk_embed", 0, &[896], &spk_bytes),
+                ("voices.v_tts.prompt_audio_embeds", 0, &[audio_frames as u64, 896], &audio_bytes),
+                ("voices.v_tts.prompt_last_latent", 0, &[64], &last_bytes),
+            ],
+            false,
+        );
+        let res = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+            p.to_str().unwrap().into(),
+        ))
+        .and_then(|bad_pkg| Backbone::load(&bad_pkg).map(|_| ()));
+        assert!(
+            matches!(res, Err(TtsError::InvalidModel(_))),
+            "expected InvalidModel for {label}"
+        );
+    }
+
+    let valid_single_cfg = serde_json::json!({
+        "seed": 1234,
+        "prompts": { "v_tts": {
+            "prefix": [1, 2], "suffix": [3], "speaker_pad": 1,
+            "speaker_embed": "voices.v_tts.spk_embed",
+            "prompt_audio_embeds": "voices.v_tts.prompt_audio_embeds",
+            "prompt_last_latent": "voices.v_tts.prompt_last_latent"
+        }}
+    });
+    let zero_audio = f32_le_bytes(&vec![0.0f32; audio_frames * 896]);
+    let zero_last = f32_le_bytes(&vec![0.0f32; 64]);
+    let mut nan_audio = audio_vec.clone();
+    nan_audio[5] = f32::NAN;
+    let nan_audio_bytes = f32_le_bytes(&nan_audio);
+    let over_frames = super::backbone::MAX_PROMPT_AUDIO_FRAMES + 1;
+    let over_audio_bytes = f32_le_bytes(&vec![0.1f32; over_frames * 896]);
+    let f16_audio = vec![0x3Cu8; audio_frames * 896 * 2];
+    let f16_last = vec![0x3Cu8; 64 * 2];
+    let empty_bytes: Vec<u8> = Vec::new();
+
+    type TensorSpec<'a> = (&'a str, u16, Vec<u64>, &'a [u8]);
+    let bad_tensors: Vec<(&str, Vec<TensorSpec<'_>>)> = vec![
+        (
+            "audio_zero_frames",
+            vec![
+                ("voices.v_tts.spk_embed", 0, vec![896], &spk_bytes),
+                ("voices.v_tts.prompt_audio_embeds", 0, vec![0, 896], &empty_bytes),
+                ("voices.v_tts.prompt_last_latent", 0, vec![64], &last_bytes),
+            ],
+        ),
+        (
+            "audio_f16",
+            vec![
+                ("voices.v_tts.spk_embed", 0, vec![896], &spk_bytes),
+                ("voices.v_tts.prompt_audio_embeds", 1, vec![audio_frames as u64, 896], &f16_audio),
+                ("voices.v_tts.prompt_last_latent", 0, vec![64], &last_bytes),
+            ],
+        ),
+        (
+            "audio_zero",
+            vec![
+                ("voices.v_tts.spk_embed", 0, vec![896], &spk_bytes),
+                ("voices.v_tts.prompt_audio_embeds", 0, vec![audio_frames as u64, 896], &zero_audio),
+                ("voices.v_tts.prompt_last_latent", 0, vec![64], &last_bytes),
+            ],
+        ),
+        (
+            "audio_nan",
+            vec![
+                ("voices.v_tts.spk_embed", 0, vec![896], &spk_bytes),
+                ("voices.v_tts.prompt_audio_embeds", 0, vec![audio_frames as u64, 896], &nan_audio_bytes),
+                ("voices.v_tts.prompt_last_latent", 0, vec![64], &last_bytes),
+            ],
+        ),
+        (
+            "audio_too_many_frames",
+            vec![
+                ("voices.v_tts.spk_embed", 0, vec![896], &spk_bytes),
+                ("voices.v_tts.prompt_audio_embeds", 0, vec![over_frames as u64, 896], &over_audio_bytes),
+                ("voices.v_tts.prompt_last_latent", 0, vec![64], &last_bytes),
+            ],
+        ),
+        (
+            "audio_wrong_rank",
+            vec![
+                ("voices.v_tts.spk_embed", 0, vec![896], &spk_bytes),
+                ("voices.v_tts.prompt_audio_embeds", 0, vec![(audio_frames * 896) as u64], &audio_bytes),
+                ("voices.v_tts.prompt_last_latent", 0, vec![64], &last_bytes),
+            ],
+        ),
+        (
+            "last_zero",
+            vec![
+                ("voices.v_tts.spk_embed", 0, vec![896], &spk_bytes),
+                ("voices.v_tts.prompt_audio_embeds", 0, vec![audio_frames as u64, 896], &audio_bytes),
+                ("voices.v_tts.prompt_last_latent", 0, vec![64], &zero_last),
+            ],
+        ),
+        (
+            "last_f16",
+            vec![
+                ("voices.v_tts.spk_embed", 0, vec![896], &spk_bytes),
+                ("voices.v_tts.prompt_audio_embeds", 0, vec![audio_frames as u64, 896], &audio_bytes),
+                ("voices.v_tts.prompt_last_latent", 1, vec![64], &f16_last),
+            ],
+        ),
+    ];
+    for (label, extra) in bad_tensors {
+        let p = base.join(format!("bad_tensor_{label}.qtts"));
+        let refs: Vec<(&str, u16, &[u64], &[u8])> = extra
+            .iter()
+            .map(|(n, dt, sh, b)| (*n, *dt, sh.as_slice(), *b))
+            .collect();
+        write_sparse_ming_qtts_with_config(
+            &p,
+            44100,
+            single_voice.clone(),
+            valid_single_cfg.clone(),
+            &refs,
+            false,
+        );
+        let res = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+            p.to_str().unwrap().into(),
+        ))
+        .and_then(|bad_pkg| Backbone::load(&bad_pkg).map(|_| ()));
+        assert!(
+            matches!(res, Err(TtsError::InvalidModel(_))),
+            "expected InvalidModel for {label}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&base);
 }

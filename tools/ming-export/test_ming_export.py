@@ -256,6 +256,168 @@ def test_build_basic_prompt_and_voice_manifest(tmp_path: Path):
     assert any("Target language: English." in t for t in tok_en.encoded_texts)
 
 
+def test_build_tts_anchor_prompt_and_manifest_validation(tmp_path: Path):
+    spk = tmp_path / "duoer_spk.npy"
+    audio = tmp_path / "duoer_audio.npy"
+    last = tmp_path / "duoer_last.npy"
+    np.save(spk, np.linspace(-0.2, 0.2, pack_mod.SPEAKER_EMBED_DIM, dtype=np.float32))
+    np.save(audio, np.linspace(-0.1, 0.1, 4 * pack_mod.SPEAKER_EMBED_DIM, dtype=np.float32).reshape(4, pack_mod.SPEAKER_EMBED_DIM))
+    np.save(last, np.linspace(0.05, 0.5, pack_mod.LATENT_DIM, dtype=np.float32))
+
+    loaded_audio = pack_mod.load_prompt_audio_embeds(audio)
+    assert loaded_audio.shape == (4, pack_mod.SPEAKER_EMBED_DIM)
+    assert loaded_audio.dtype == np.dtype("<f4")
+    loaded_last = pack_mod.load_prompt_last_latent(last)
+    assert loaded_last.shape == (pack_mod.LATENT_DIM,)
+
+    # Reject bad prompt_audio_embeds shapes, frames > MAX, zero, NaN, bad suffix.
+    for name, arr, err in [
+        ("zero_rows.npy", np.zeros((0, pack_mod.SPEAKER_EMBED_DIM), dtype=np.float32), "shape"),
+        ("too_many.npy", np.ones((pack_mod.MAX_PROMPT_AUDIO_FRAMES + 1, pack_mod.SPEAKER_EMBED_DIM), dtype=np.float32), "shape"),
+        ("bad_dim.npy", np.ones((2, 128), dtype=np.float32), "shape"),
+        ("all_zero.npy", np.zeros((2, pack_mod.SPEAKER_EMBED_DIM), dtype=np.float32), "non-zero"),
+        ("has_nan.npy", np.full((2, pack_mod.SPEAKER_EMBED_DIM), np.nan, dtype=np.float32), "non-finite"),
+        ("bad_int.npy", np.ones((2, pack_mod.SPEAKER_EMBED_DIM), dtype=np.int32), "float32 dtype"),
+        ("bad_f16.npy", np.ones((2, pack_mod.SPEAKER_EMBED_DIM), dtype=np.float16), "float32 dtype"),
+        ("bad_f64.npy", np.ones((2, pack_mod.SPEAKER_EMBED_DIM), dtype=np.float64), "float32 dtype"),
+    ]:
+        p = tmp_path / name
+        np.save(p, arr)
+        with pytest.raises(ValueError, match=err):
+            pack_mod.load_prompt_audio_embeds(p)
+
+    # Reject non-f32 dtypes (f16, f64, i32) on prompt_last_latent while keeping speaker_embed backward-compatible.
+    for dt_name, dt in [("f16", np.float16), ("f64", np.float64), ("i32", np.int32)]:
+        p = tmp_path / f"last_{dt_name}.npy"
+        np.save(p, np.ones((pack_mod.LATENT_DIM,), dtype=dt))
+        with pytest.raises(ValueError, match="float32 dtype"):
+            pack_mod.load_prompt_last_latent(p)
+
+    bad_suf = tmp_path / "audio.bin"
+    bad_suf.write_bytes(b"\x01" * 16)
+    with pytest.raises(ValueError, match="unsupported prompt_audio_embeds suffix"):
+        pack_mod.load_prompt_audio_embeds(bad_suf)
+
+    # Reject partial anchor fields or OOD mixing with ip_name / BASIC controls.
+    with pytest.raises(ValueError, match="must all be set together"):
+        pack_mod.VoiceSpec(
+            voice_id="v",
+            display_name="V",
+            speaker_embed=spk,
+            prompt_text="你好。",
+            prompt_audio_embeds=audio,
+        )
+    with pytest.raises(ValueError, match="requires speaker_embed"):
+        pack_mod.VoiceSpec(
+            voice_id="v",
+            display_name="V",
+            prompt_text="你好。",
+            prompt_audio_embeds=audio,
+            prompt_last_latent=last,
+        )
+    with pytest.raises(ValueError, match="OOD"):
+        pack_mod.VoiceSpec(
+            voice_id="v",
+            display_name="V",
+            speaker_embed=spk,
+            prompt_text="你好。",
+            prompt_audio_embeds=audio,
+            prompt_last_latent=last,
+            speed="中速",
+        )
+
+    # Mixed manifest: IP + BASIC + TTS anchor.
+    manifest = tmp_path / "mixed_v6.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "seed": 1234,
+                "voices": [
+                    {
+                        "voice_id": "lingduoer",
+                        "display_name": "灵朵儿",
+                        "language_tag": "zh-CN",
+                        "speaker_embed": "duoer_spk.npy",
+                        "prompt_text": "午后的阳光洒在青石路上，微风轻轻拂过。",
+                        "prompt_audio_embeds": "duoer_audio.npy",
+                        "prompt_last_latent": "duoer_last.npy",
+                    },
+                    {
+                        "voice_id": "lingkai",
+                        "display_name": "灵楷",
+                        "language_tag": "zh-CN",
+                        "speaker_embed": "duoer_spk.npy",
+                    },
+                    {
+                        "voice_id": "us_emma",
+                        "display_name": "Emma",
+                        "language_tag": "en-US",
+                        "ip_name": "Emma",
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    specs, seed = pack_mod.load_voice_manifest(manifest)
+    assert seed == 1234
+    assert specs[0].is_tts_anchor
+    assert not specs[1].is_tts_anchor
+    assert not specs[2].is_tts_anchor
+
+    tok = _FakeTokenizer()
+    cfg = pack_mod.build_model_config(tok, specs, seed=seed)
+    p_tts = cfg["prompts"]["lingduoer"]
+    assert p_tts["speaker_embed"] == "voices.lingduoer.spk_embed"
+    assert p_tts["prompt_audio_embeds"] == "voices.lingduoer.prompt_audio_embeds"
+    assert p_tts["prompt_last_latent"] == "voices.lingduoer.prompt_last_latent"
+    # TTS anchor suffix must match upstream prompt_contract: assistant\n directly followed by <audio> (no instruction <|im_end|>).
+    assert p_tts["suffix"][-1] == 151706
+    assert p_tts["suffix"][-2] != 151645
+    assert "午后的阳光洒在青石路上，微风轻轻拂过。" in tok.encoded_texts
+
+    # Explicit null anchor fields in JSON fail closed.
+    for key in ("prompt_text", "prompt_audio_embeds", "prompt_last_latent"):
+        bad_m = tmp_path / f"null_{key}.json"
+        bad_m.write_text(
+            json.dumps({"voices": [{"voice_id": "v1", "display_name": "V1", key: None}]}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError):
+            pack_mod.load_voice_manifest(bad_m)
+
+    # load_prompt_last_latent rejects bad dim, zero, NaN, and wrong raw .f32 byte length.
+    bad_last_dim = tmp_path / "bad_last_dim.npy"
+    np.save(bad_last_dim, np.ones(32, dtype=np.float32))
+    with pytest.raises(ValueError, match="shape"):
+        pack_mod.load_prompt_last_latent(bad_last_dim)
+
+    bad_last_zero = tmp_path / "bad_last_zero.f32"
+    bad_last_zero.write_bytes(np.zeros(pack_mod.LATENT_DIM, dtype="<f4").tobytes())
+    with pytest.raises(ValueError, match="non-zero"):
+        pack_mod.load_prompt_last_latent(bad_last_zero)
+
+    bad_last_nan = tmp_path / "bad_last_nan.npy"
+    np.save(bad_last_nan, np.full(pack_mod.LATENT_DIM, np.nan, dtype=np.float32))
+    with pytest.raises(ValueError, match="non-finite"):
+        pack_mod.load_prompt_last_latent(bad_last_nan)
+
+    bad_last_raw = tmp_path / "bad_last_raw.f32"
+    bad_last_raw.write_bytes(b"\x01" * 16)
+    with pytest.raises(ValueError, match="must be 256 bytes"):
+        pack_mod.load_prompt_last_latent(bad_last_raw)
+
+    # Prompt token budget check prevents packing an unloadable .qtts.
+    pack_mod.validate_prompt_token_budget(
+        "ok", {"prefix": [1] * 300, "suffix": [2] * 20}, audio_frames=63
+    )
+    with pytest.raises(ValueError, match="leaves no room for text tokens"):
+        pack_mod.validate_prompt_token_budget(
+            "too_long", {"prefix": [1] * 300, "suffix": [2] * 20}, audio_frames=64
+        )
+
+
 def test_frame_export_adds_rank1_time_squeeze(tmp_path: Path):
     onnx = pytest.importorskip("onnx")
     from onnx import TensorProto, helper
