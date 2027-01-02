@@ -63,10 +63,8 @@ impl LevelerCore {
         let max_slew_db_per_sample = MAX_SLEW_DB_PER_SEC / (effective_sr as f64);
         // Ceiling division guarantees hold window is always >= 200 ms even on non-divisible rates
         // (e.g. 11,025 Hz -> 2,205 samples instead of truncated 10 * 220 = 2,200).
-        let silence_hold_samples = ((effective_sr as u64)
-            .saturating_mul(SILENCE_HOLD_MS)
-            .saturating_add(999)
-            / 1000) as usize;
+        let silence_hold_samples =
+            (effective_sr as u64).saturating_mul(SILENCE_HOLD_MS).div_ceil(1000) as usize;
         Self {
             frame_len,
             max_slew_db_per_sample,
