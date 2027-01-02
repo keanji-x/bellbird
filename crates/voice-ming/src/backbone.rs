@@ -76,7 +76,7 @@ struct ResolvedPrompt {
     speaker_pad: usize,
     speaker_embed: Option<Box<Hidden>>,
     prompt_audio_embeds: Vec<Hidden>,
-    prompt_last_latent: Option<super::Latent>,
+    prompt_last_latent: Option<Box<super::Latent>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -233,11 +233,11 @@ fn resolve_prompt(
     ) {
         (Some(audio_name), Some(last_name)) => (
             load_checked_prompt_audio_embeds(pkg, audio_name)?,
-            Some(load_checked_f32_1d::<LATENT_DIM>(
+            Some(Box::new(load_checked_f32_1d::<LATENT_DIM>(
                 pkg,
                 last_name,
                 "prompt_last_latent",
-            )?),
+            )?)),
         ),
         (None, None) => (Vec::new(), None),
         _ => unreachable!("validate_prompt enforces strict pairing"),
@@ -526,7 +526,12 @@ impl<'a> Backbone<'a> {
     pub(super) fn initial_latent_for(&self, voice_id: &str) -> Result<super::Latent, TtsError> {
         self.prompts
             .get(voice_id)
-            .map(|p| p.prompt_last_latent.unwrap_or([0.; LATENT_DIM]))
+            .map(|p| {
+                p.prompt_last_latent
+                    .as_deref()
+                    .copied()
+                    .unwrap_or([0.; LATENT_DIM])
+            })
             .ok_or_else(|| TtsError::UnknownVoice(voice_id.to_string()))
     }
 

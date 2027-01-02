@@ -277,12 +277,21 @@ def test_build_tts_anchor_prompt_and_manifest_validation(tmp_path: Path):
         ("bad_dim.npy", np.ones((2, 128), dtype=np.float32), "shape"),
         ("all_zero.npy", np.zeros((2, pack_mod.SPEAKER_EMBED_DIM), dtype=np.float32), "non-zero"),
         ("has_nan.npy", np.full((2, pack_mod.SPEAKER_EMBED_DIM), np.nan, dtype=np.float32), "non-finite"),
-        ("bad_int.npy", np.ones((2, pack_mod.SPEAKER_EMBED_DIM), dtype=np.int32), "floating dtype"),
+        ("bad_int.npy", np.ones((2, pack_mod.SPEAKER_EMBED_DIM), dtype=np.int32), "float32 dtype"),
+        ("bad_f16.npy", np.ones((2, pack_mod.SPEAKER_EMBED_DIM), dtype=np.float16), "float32 dtype"),
+        ("bad_f64.npy", np.ones((2, pack_mod.SPEAKER_EMBED_DIM), dtype=np.float64), "float32 dtype"),
     ]:
         p = tmp_path / name
         np.save(p, arr)
         with pytest.raises(ValueError, match=err):
             pack_mod.load_prompt_audio_embeds(p)
+
+    # Reject non-f32 dtypes (f16, f64, i32) on prompt_last_latent while keeping speaker_embed backward-compatible.
+    for dt_name, dt in [("f16", np.float16), ("f64", np.float64), ("i32", np.int32)]:
+        p = tmp_path / f"last_{dt_name}.npy"
+        np.save(p, np.ones((pack_mod.LATENT_DIM,), dtype=dt))
+        with pytest.raises(ValueError, match="float32 dtype"):
+            pack_mod.load_prompt_last_latent(p)
 
     bad_suf = tmp_path / "audio.bin"
     bad_suf.write_bytes(b"\x01" * 16)

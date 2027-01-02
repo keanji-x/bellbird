@@ -1802,7 +1802,8 @@ fn backbone_load_and_stream_validate_optional_prompt_latent_anchors() {
         Err(TtsError::InvalidArgument(_))
     ));
 
-    // 2. Real streaming path: step 0 of ming.dit receives prompt_last_latent for v_tts and zeros for v_ip.
+    // 2. Real streaming path: TTS(anchor) -> IP -> TTS(anchor) verifies both step-0 dit_previous
+    // (no fallback to zeros on warm return) and per-voice KV prefix cache isolation.
     let calls = Arc::new(Mutex::new(RecordedCalls::default()));
     let backend: Arc<dyn AccelBackend> = Arc::new(RecordingBackend {
         health: Arc::new(AccelBackendHealth::new()),
@@ -1813,7 +1814,16 @@ fn backbone_load_and_stream_validate_optional_prompt_latent_anchors() {
     let cpu = PoolCpuBackend::new(&pool);
     let mut state = State::default();
     let mut wave = Fragment::new(resident.wave.clone(), PerfHint::Balanced);
-    for (voice_id, expected_prev) in [("v_tts", last_latent.as_slice()), ("v_ip", &[0.0f32; 64][..])] {
+    assert!(!resident.prefill.has_cached_prefix("v_tts"));
+    assert!(!resident.prefill.has_cached_prefix("v_ip"));
+    for (turn, (voice_id, expected_prev)) in [
+        ("v_tts", last_latent.as_slice()),
+        ("v_ip", &[0.0f32; 64][..]),
+        ("v_tts", last_latent.as_slice()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         calls.lock().unwrap().dit_previous.clear();
         state.reset();
         wave.reset();
@@ -1844,8 +1854,25 @@ fn backbone_load_and_stream_validate_optional_prompt_latent_anchors() {
         assert_eq!(stop_after_first, 1);
         let prevs = &calls.lock().unwrap().dit_previous;
         assert_eq!(prevs.len(), 1);
-        assert_eq!(&prevs[0][..], expected_prev, "unexpected step-0 previous for {voice_id}");
+        assert_eq!(
+            &prevs[0][..],
+            expected_prev,
+            "unexpected step-0 previous on turn {turn} ({voice_id})"
+        );
     }
+    assert!(resident.prefill.has_cached_prefix("v_tts"));
+    assert!(resident.prefill.has_cached_prefix("v_ip"));
+    let pasts = &calls.lock().unwrap().prefill0_past;
+    assert_eq!(pasts.len(), 3);
+    assert!(pasts[0].iter().any(|&v| v != 0.0));
+    assert_ne!(
+        pasts[0], pasts[1],
+        "v_tts and v_ip must not share prefix KV cache"
+    );
+    assert_eq!(
+        pasts[2], pasts[0],
+        "TTS -> IP -> TTS warm return must reuse bit-exact v_tts prefix KV"
+    );
 
     // 3. Fail-closed negative cases: null, unpaired, missing speaker_embed, bad dtype, bad shape, T=0, T>64, NaN, zero.
     let single_voice = serde_json::json!([

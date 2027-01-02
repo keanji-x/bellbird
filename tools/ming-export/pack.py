@@ -174,20 +174,23 @@ def _validate_f32_array(arr: np.ndarray, path: Path, *, label: str) -> np.ndarra
     return np.ascontiguousarray(arr, dtype="<f4")
 
 
-def _load_npy_f32(path: Path, *, label: str) -> np.ndarray:
+def _load_npy_f32(path: Path, *, label: str, strict_f32: bool = False) -> np.ndarray:
     arr = np.load(path, allow_pickle=False)
-    if not np.issubdtype(arr.dtype, np.floating):
+    if strict_f32:
+        if arr.dtype != np.float32:
+            raise ValueError(f"{label} {path} must have float32 dtype, got {arr.dtype}")
+    elif not np.issubdtype(arr.dtype, np.floating):
         raise ValueError(f"{label} {path} must have floating dtype, got {arr.dtype}")
     return np.asarray(arr, dtype="<f4")
 
 
-def _load_f32_1d(path: Path, *, dim: int, label: str) -> np.ndarray:
+def _load_f32_1d(path: Path, *, dim: int, label: str, strict_f32: bool = False) -> np.ndarray:
     """Load and validate a 1D float32 tensor from `.npy` or raw LE `.f32`/`.bin`."""
     if not path.is_file():
         raise ValueError(f"{label} file not found: {path}")
     suffix = path.suffix.lower()
     if suffix == ".npy":
-        arr = _load_npy_f32(path, label=label)
+        arr = _load_npy_f32(path, label=label, strict_f32=strict_f32)
     elif suffix in (".f32", ".bin"):
         expected_bytes = dim * 4
         file_size = path.stat().st_size
@@ -217,7 +220,7 @@ def load_speaker_embed(path: Path) -> np.ndarray:
 
 def load_prompt_last_latent(path: Path) -> np.ndarray:
     """Load and validate a 64-d float32 tail acoustic latent from `.npy` or raw LE `.f32`/`.bin`."""
-    return _load_f32_1d(path, dim=LATENT_DIM, label="prompt_last_latent")
+    return _load_f32_1d(path, dim=LATENT_DIM, label="prompt_last_latent", strict_f32=True)
 
 
 def load_prompt_audio_embeds(path: Path) -> np.ndarray:
@@ -228,7 +231,7 @@ def load_prompt_audio_embeds(path: Path) -> np.ndarray:
         raise ValueError(
             f"unsupported prompt_audio_embeds suffix {path.suffix!r} for {path}; expected .npy"
         )
-    arr = _load_npy_f32(path, label="prompt_audio_embeds")
+    arr = _load_npy_f32(path, label="prompt_audio_embeds", strict_f32=True)
     if (
         arr.ndim != 2
         or arr.shape[1] != SPEAKER_EMBED_DIM
