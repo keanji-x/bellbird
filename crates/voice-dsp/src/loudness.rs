@@ -22,11 +22,15 @@ pub const AUDIOBOOK_SLEW_DB_PER_FRAME: f32 = 0.5;
 pub const AUDIOBOOK_EMA_ALPHA: f64 = 0.06;
 /// Initial active frames using cumulative mean for fast, overshoot-free sentence lock (`240 ms`).
 pub const AUDIOBOOK_WARMUP_ACTIVE_FRAMES: u32 = 12;
-/// Broadcast hangover before releasing positive boost on below-gate pauses (`10 * 20 ms = 200 ms`),
+/// Broadcast hangover duration before releasing positive boost on below-gate pauses (`200 ms`),
 /// covering intra-word plosive closures, stop consonants, and brief breaths without gain pumping.
-const SILENCE_HOLD_FRAMES: u32 = 10;
+const SILENCE_HOLD_MS: u64 = 200;
+/// Maximum gain slew rate in dB per second (`0.5 dB / 20 ms = 25.0 dB/s`).
+const MAX_SLEW_DB_PER_SEC: f64 = (AUDIOBOOK_SLEW_DB_PER_FRAME as f64) * 50.0;
 /// Upper bound on 20 ms frame length (384 kHz -> 7,680 samples) to prevent OOM on adversarial inputs.
 const MAX_FRAME_LEN: usize = 7_680;
+/// Upper bound on effective sample rate matching `MAX_FRAME_LEN` (384 kHz).
+const MAX_SAMPLE_RATE: usize = MAX_FRAME_LEN * 50;
 
 const ACTIVE_GATE_MEAN_SQ: f64 =
     (AUDIOBOOK_ACTIVE_GATE_RMS as f64) * (AUDIOBOOK_ACTIVE_GATE_RMS as f64);
@@ -43,20 +47,29 @@ fn push_unity_sample(s: f32, out: &mut Vec<f32>) {
 
 struct LevelerCore {
     frame_len: usize,
+    max_slew_db_per_sample: f64,
     silence_hold_samples: usize,
     active_frames: u32,
     silent_samples: usize,
     mean_sq: f64,
-    estimated_gain_db: f32,
-    applied_gain_db: f32,
+    estimated_gain_db: f64,
+    applied_gain_db: f64,
 }
 
 impl LevelerCore {
     fn new(sample_rate: usize) -> Self {
-        let frame_len = (sample_rate / 50).clamp(1, MAX_FRAME_LEN); // 20 ms frame, bounded
-        let silence_hold_samples = (SILENCE_HOLD_FRAMES as usize).saturating_mul(frame_len);
+        let effective_sr = sample_rate.clamp(1, MAX_SAMPLE_RATE);
+        let frame_len = (effective_sr / 50).clamp(1, MAX_FRAME_LEN); // ~20 ms frame, bounded
+        let max_slew_db_per_sample = MAX_SLEW_DB_PER_SEC / (effective_sr as f64);
+        // Ceiling division guarantees hold window is always >= 200 ms even on non-divisible rates
+        // (e.g. 11,025 Hz -> 2,205 samples instead of truncated 10 * 220 = 2,200).
+        let silence_hold_samples = ((effective_sr as u64)
+            .saturating_mul(SILENCE_HOLD_MS)
+            .saturating_add(999)
+            / 1000) as usize;
         Self {
             frame_len,
+            max_slew_db_per_sample,
             silence_hold_samples,
             active_frames: 0,
             silent_samples: 0,
@@ -76,12 +89,12 @@ impl LevelerCore {
 
     /// Apply a dB-uniform (geometric) gain ramp from `start_db` to `end_db` across `slice`,
     /// guaranteeing exact per-sample dB slew `<= 25.0 dB/s` with a single multiply per sample.
-    fn apply_ramp(slice: &[f32], start_db: f32, end_db: f32, out: &mut Vec<f32>) {
+    fn apply_ramp(slice: &[f32], start_db: f64, end_db: f64, out: &mut Vec<f32>) {
         if slice.is_empty() {
             return;
         }
-        let end_gain = 10.0_f64.powf(end_db as f64 / 20.0) as f32;
-        if (end_db - start_db).abs() < 1e-6 {
+        let end_gain = 10.0_f64.powf(end_db / 20.0) as f32;
+        if (end_db - start_db).abs() < 1e-12 {
             if (end_gain - 1.0).abs() < 1e-6 {
                 for &s in slice {
                     push_unity_sample(s, out);
@@ -94,9 +107,8 @@ impl LevelerCore {
             }
             return;
         }
-        let mut gain = 10.0_f64.powf(start_db as f64 / 20.0);
-        let step_mul =
-            10.0_f64.powf((end_db as f64 - start_db as f64) / (20.0 * slice.len() as f64));
+        let mut gain = 10.0_f64.powf(start_db / 20.0);
+        let step_mul = 10.0_f64.powf((end_db - start_db) / (20.0 * slice.len() as f64));
         for &s in slice {
             gain *= step_mul;
             let finite = if s.is_finite() { s } else { 0.0 };
@@ -120,6 +132,7 @@ impl LevelerCore {
         }
         let msq = sum_sq / (slice.len() as f64);
         let start_db = self.applied_gain_db;
+        let max_gain = AUDIOBOOK_MAX_GAIN_DB as f64;
 
         if msq >= ACTIVE_GATE_MEAN_SQ {
             self.silent_samples = 0;
@@ -131,20 +144,18 @@ impl LevelerCore {
                     self.mean_sq =
                         (1.0 - AUDIOBOOK_EMA_ALPHA) * self.mean_sq + AUDIOBOOK_EMA_ALPHA * msq;
                 }
-                let est_db = (10.0 * self.mean_sq.max(1e-12).log10()) as f32;
-                self.estimated_gain_db = (AUDIOBOOK_TARGET_RMS_DBFS - est_db)
-                    .clamp(-AUDIOBOOK_MAX_GAIN_DB, AUDIOBOOK_MAX_GAIN_DB);
+                let est_db = 10.0 * self.mean_sq.max(1e-12).log10();
+                self.estimated_gain_db =
+                    (AUDIOBOOK_TARGET_RMS_DBFS as f64 - est_db).clamp(-max_gain, max_gain);
             }
-            let max_step =
-                AUDIOBOOK_SLEW_DB_PER_FRAME * (slice.len() as f32 / self.frame_len as f32);
+            let max_step = self.max_slew_db_per_sample * (slice.len() as f64);
             let delta = (self.estimated_gain_db - self.applied_gain_db).clamp(-max_step, max_step);
-            self.applied_gain_db = (self.applied_gain_db + delta)
-                .clamp(-AUDIOBOOK_MAX_GAIN_DB, AUDIOBOOK_MAX_GAIN_DB);
+            self.applied_gain_db = (self.applied_gain_db + delta).clamp(-max_gain, max_gain);
             Self::apply_ramp(slice, start_db, self.applied_gain_db, out);
         } else {
             // Accumulate below-gate duration by sample count so repeated short flushes cannot
-            // hold positive boost indefinitely. Hold steady within the 200 ms hangover window
-            // and release only the portion beyond 200 ms at <= 25 dB/s.
+            // hold positive boost indefinitely. Hold steady within the >= 200 ms hangover window
+            // and release only the portion beyond 200 ms at <= 25.0 dB/s.
             let prev_silent = self.silent_samples;
             self.silent_samples = prev_silent.saturating_add(slice.len());
             let hold_part = slice
@@ -155,8 +166,7 @@ impl LevelerCore {
             Self::apply_ramp(&slice[..hold_part], start_db, start_db, out);
             if release_part > 0 {
                 if self.applied_gain_db > 0.0 {
-                    let rel_step = AUDIOBOOK_SLEW_DB_PER_FRAME
-                        * (release_part as f32 / self.frame_len as f32);
+                    let rel_step = self.max_slew_db_per_sample * (release_part as f64);
                     self.applied_gain_db = (self.applied_gain_db - rel_step).max(0.0);
                 }
                 Self::apply_ramp(&slice[hold_part..], start_db, self.applied_gain_db, out);
@@ -183,12 +193,12 @@ impl BoundedLoudnessLeveler {
     /// Current applied smoothed gain in dB (always finite and within
     /// `[-AUDIOBOOK_MAX_GAIN_DB, +AUDIOBOOK_MAX_GAIN_DB]`).
     pub fn current_gain_db(&self) -> f32 {
-        self.core.applied_gain_db
+        self.core.applied_gain_db as f32
     }
 
     /// Learned active-speech target gain in dB (persisted across pauses and chunks).
     pub fn estimated_gain_db(&self) -> f32 {
-        self.core.estimated_gain_db
+        self.core.estimated_gain_db as f32
     }
 
     /// Process streaming mono f32 samples, returning leveled samples for every complete 20 ms
@@ -384,36 +394,82 @@ mod tests {
     }
 
     #[test]
-    fn db_slew_rate_never_exceeds_25_db_per_sec_across_all_slice_lengths_and_chunks() {
-        let sr = 24_000usize;
-        let amp = 0.04_f32; // -28 dBFS constant active signal -> demands +6 dB boost
-        let max_db_per_sample = 25.0_f64 / sr as f64;
+    fn db_slew_rate_never_exceeds_25_db_per_sec_rising_and_falling_including_non_divisible_sr() {
+        let amp_active = 0.04_f32; // -28 dBFS constant active signal -> demands +6 dB boost
+        let amp_below = 0.003_f32; // -50.5 dBFS constant below-gate signal
 
-        // Exercise 1-sample flush, 10 ms flush, full 20 ms frame, and cross-chunk boundary.
-        let mut lvl = BoundedLoudnessLeveler::new(sr);
-        let mut out = Vec::new();
-        for len in [1usize, sr / 100, sr / 50, sr / 50, sr / 100, 1] {
-            let chunk = vec![amp; len];
-            out.extend(lvl.push(&chunk));
-            out.extend(lvl.flush_chunk());
-        }
-        assert!(lvl.current_gain_db() > 1.0);
+        for sr in [24_000usize, 11_025] {
+            let max_db_per_sample = MAX_SLEW_DB_PER_SEC / (sr as f64);
+            let mut lvl = BoundedLoudnessLeveler::new(sr);
+            let mut rising_out = Vec::new();
+            let mut prev_internal_db = lvl.core.applied_gain_db;
 
-        let mut prev_gain = 1.0_f64;
-        for (i, &y) in out.iter().enumerate() {
-            let gain = (y as f64) / (amp as f64);
-            let step_db = (20.0 * (gain / prev_gain).log10()).abs();
-            assert!(
-                step_db <= max_db_per_sample + 1e-4,
-                "sample {i} exceeded 25 dB/s: {:.4} dB/s",
-                step_db * sr as f64
-            );
-            prev_gain = gain;
+            // 1. Rising (attack) direction across 1-sample, 10 ms, full frame, and cross-chunk.
+            for len in [1usize, sr / 100, sr / 50, sr / 50, sr / 100, 1] {
+                let chunk = vec![amp_active; len];
+                rising_out.extend(lvl.push(&chunk));
+                rising_out.extend(lvl.flush_chunk());
+                let cur_db = lvl.core.applied_gain_db;
+                let step_db = (cur_db - prev_internal_db).abs() / (len as f64);
+                assert!(
+                    step_db <= max_db_per_sample + 1e-12,
+                    "sr={sr} rising internal slew exceeded 25 dB/s: {:.6} dB/s",
+                    step_db * sr as f64
+                );
+                prev_internal_db = cur_db;
+            }
+            assert!(lvl.current_gain_db() > 1.0);
+
+            let mut prev_gain = 1.0_f64;
+            for (i, &y) in rising_out.iter().enumerate() {
+                let gain = (y as f64) / (amp_active as f64);
+                let rate_db_per_sec = (20.0 * (gain / prev_gain).log10()).abs() * (sr as f64);
+                assert!(
+                    rate_db_per_sec <= 25.1,
+                    "sr={sr} rising sample {i} exceeded 25.1 dB/s: {rate_db_per_sec:.4} dB/s"
+                );
+                prev_gain = gain;
+            }
+
+            // 2. Falling (silence release) direction crossing the exact >= 200 ms hold boundary,
+            // including a single frame straddling the boundary on non-divisible 11,025 Hz.
+            let warm_len = sr / 2;
+            let _ = lvl.push(&vec![amp_active; warm_len]);
+            let _ = lvl.flush_chunk();
+            assert!(lvl.current_gain_db() > 5.5);
+            let mut prev_rel_db = lvl.core.applied_gain_db;
+            let mut prev_rel_gain = 10.0_f64.powf(prev_rel_db / 20.0);
+
+            let frame_len = lvl.core.frame_len;
+            let mut falling_out = Vec::new();
+            for _ in 0..35 {
+                let frame = vec![amp_below; frame_len];
+                falling_out.extend(lvl.push(&frame));
+                let cur_db = lvl.core.applied_gain_db;
+                let step_db = (cur_db - prev_rel_db).abs() / (frame_len as f64);
+                assert!(
+                    step_db <= max_db_per_sample + 1e-12,
+                    "sr={sr} falling internal slew exceeded 25 dB/s: {:.6} dB/s",
+                    step_db * sr as f64
+                );
+                prev_rel_db = cur_db;
+            }
+            assert_eq!(lvl.current_gain_db(), 0.0);
+
+            for (i, &y) in falling_out.iter().enumerate() {
+                let gain = (y as f64) / (amp_below as f64);
+                let rate_db_per_sec = (20.0 * (gain / prev_rel_gain).log10()).abs() * (sr as f64);
+                assert!(
+                    rate_db_per_sec <= 25.1,
+                    "sr={sr} falling sample {i} exceeded 25.1 dB/s: {rate_db_per_sec:.4} dB/s"
+                );
+                prev_rel_gain = gain;
+            }
         }
     }
 
     #[test]
-    fn sample_accurate_hangover_releases_across_short_flushes_and_10_frame_tail() {
+    fn sample_accurate_hangover_releases_across_short_flushes_10_frame_tail_and_straddling_slice() {
         let sr = 24_000usize;
         let frame_len = sr / 50; // 20 ms
         let quiet_speech = sine(sr, 600, 220.0, -27.0);
@@ -460,6 +516,37 @@ mod tests {
         assert!(
             lvl2.estimated_gain_db() > 5.5,
             "estimated_gain_db must survive repeated silent flushes"
+        );
+
+        // 3. Non-divisible sample rate (11,025 Hz): frame_len = 220, exact 200 ms hold = 2,205
+        // samples. Pushing 10 frames (2,200 samples) must keep gain 100% held; the 11th frame
+        // (220 samples) straddles the 2,205-sample boundary (5 held + 215 released at 25 dB/s).
+        let sr_nd = 11_025usize;
+        let mut lvl3 = BoundedLoudnessLeveler::new(sr_nd);
+        assert_eq!(lvl3.core.frame_len, 220);
+        assert_eq!(lvl3.core.silence_hold_samples, 2_205);
+        let _ = lvl3.push(&vec![0.04_f32; 40 * 220]);
+        let warm3 = lvl3.core.applied_gain_db;
+        assert!(warm3 > 5.5);
+
+        let _ = lvl3.push(&vec![0.003_f32; 10 * 220]);
+        assert!(
+            (lvl3.core.applied_gain_db - warm3).abs() < 1e-12,
+            "2,200 samples at 11,025 Hz (< 200 ms) must stay held"
+        );
+        let straddle_out = lvl3.push(&vec![0.003_f32; 220]);
+        let expected_gain_start = 10.0_f64.powf(warm3 / 20.0) as f32;
+        // First 5 samples of the straddling frame remain held at warm3.
+        for &y in &straddle_out[..5] {
+            assert!((y - 0.003_f32 * expected_gain_start).abs() < 1e-6);
+        }
+        // Remaining 215 samples release by exact 215 * (25 / 11025) dB.
+        let expected_after_straddle = warm3 - 215.0 * (25.0 / 11_025.0);
+        assert!(
+            (lvl3.core.applied_gain_db - expected_after_straddle).abs() < 1e-12,
+            "straddling release mismatch: got {:.9}, expected {:.9}",
+            lvl3.core.applied_gain_db,
+            expected_after_straddle
         );
     }
 
